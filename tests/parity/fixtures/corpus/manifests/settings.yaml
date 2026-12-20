@@ -1,0 +1,7 @@
+# This file is managed by SLV. Please avoid editing this file manually.
+allowChanges: true
+allowCreateEnv: true
+allowCreateGroup: false
+syncInterval: 3600
+allowGroups: false
+allowVaultSharing: true

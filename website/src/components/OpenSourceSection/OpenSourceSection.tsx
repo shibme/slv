@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import Link from '@docusaurus/Link';
+import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import styles from './OpenSourceSection.module.css';
 import { GITHUB_STATS } from './githubStats';
 
@@ -9,6 +10,9 @@ interface GitHubStats {
 }
 
 export default function OpenSourceSection(): React.JSX.Element {
+  const {siteConfig} = useDocusaurusContext();
+  const repository = String(siteConfig.customFields?.repository ?? 'local/slv');
+  const repositoryUrl = String(siteConfig.customFields?.repositoryUrl ?? `https://github.com/${repository}`);
   const [isVisible, setIsVisible] = useState(false);
   const [stats, setStats] = useState<GitHubStats>({ 
     stars: GITHUB_STATS.stars, 
@@ -21,7 +25,7 @@ export default function OpenSourceSection(): React.JSX.Element {
     const fetchStats = async () => {
       try {
         // Fetch repository info for stars
-        const repoResponse = await fetch('https://api.github.com/repos/amagioss/slv');
+        const repoResponse = await fetch(`https://api.github.com/repos/${repository}`);
         
         if (repoResponse.status === 403) {
           // Rate limited - use build-time values
@@ -42,7 +46,7 @@ export default function OpenSourceSection(): React.JSX.Element {
 
         while (hasMore && page <= 10) {
           const contributorsResponse = await fetch(
-            `https://api.github.com/repos/amagioss/slv/contributors?per_page=100&page=${page}`
+            `https://api.github.com/repos/${repository}/contributors?per_page=100&page=${page}`
           );
           
           if (contributorsResponse.status === 403) {
@@ -163,7 +167,7 @@ export default function OpenSourceSection(): React.JSX.Element {
 
         <div className={styles.repoLink}>
           <a
-            href="https://github.com/amagioss/slv"
+            href={repositoryUrl}
             target="_blank"
             rel="noopener noreferrer"
             className={styles.repoButton}>

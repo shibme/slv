@@ -3,198 +3,366 @@ name: Test Builds
 on:
   push:
     paths:
-    - '**/*.go'
-    - 'go.mod'
-    - 'go.sum'
-    - '.goreleaser.yaml'
-    - 'Dockerfile'
-    - '.github/workflows/test-builds.yaml'
+      - 'crates/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'xtask/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'deny.toml'
+      - '.cargo/**'
+      - 'Dockerfile'
+      - '.github/workflows/test-builds.yaml'
+      - '.github/workflows/release.yaml'
     branches:
-    - main
+      - main
   pull_request:
     paths:
-    - '**/*.go'
-    - 'go.mod'
-    - 'go.sum'
-    - '.goreleaser.yaml'
-    - 'Dockerfile'
-    - '.github/workflows/test-builds.yaml'
+      - 'crates/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'xtask/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'rust-toolchain.toml'
+      - 'deny.toml'
+      - '.cargo/**'
+      - 'Dockerfile'
+      - '.github/workflows/test-builds.yaml'
+      - '.github/workflows/release.yaml'
   workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to inject (without v prefix)'
+        required: false
+        default: '777.77.77'
   workflow_call:
+    inputs:
+      version:
+        description: 'Version to inject (without v prefix)'
+        required: false
+        type: string
+        default: '777.77.77'
 
 jobs:
 
-  test-shared-lib-builds:
-    name: Test Build Shared Lib - ${{ matrix.goos }}/${{ matrix.goarch }}
+  rust-checks:
+    name: Rust Checks
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      packages: read
-    strategy:
-      matrix:
-        include:
-          - goos: darwin
-            goarch: amd64
-          - goos: darwin
-            goarch: arm64
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-          - goos: linux
-            goarch: arm
-          - goos: windows
-            goarch: amd64
-          - goos: windows
-            goarch: arm64
     steps:
-    - name: Free disk space
-      run: |
-        sudo rm -rf /usr/share/dotnet \
-                    /usr/local/lib/android \
-                    /opt/ghc \
-                    /opt/hostedtoolcache/CodeQL \
-                    /usr/local/share/boost \
-                    "$AGENT_TOOLSDIRECTORY"
-        sudo docker image prune --all --force >/dev/null
-        df -h /
-    - name: Checkout
-      uses: actions/checkout@v7
-    - name: Login to GHCR
-      uses: docker/login-action@v4
-      with:
-        registry: ghcr.io
-        username: ${{ github.actor }}
-        password: ${{ secrets.GITHUB_TOKEN }}
-    - name: Download llvm-mingw
-      env:
-        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      run: |
-        ASSET_NAME=$(gh release view --repo mstorsjo/llvm-mingw --json assets -q '.assets[].name | select(test("ucrt-ubuntu.*x86_64\\.tar\\.xz$"))')
-        gh release download --repo mstorsjo/llvm-mingw --pattern "$ASSET_NAME" --dir "$RUNNER_TEMP"
-        mkdir -p "$RUNNER_TEMP/llvm-mingw"
-        tar -xf "$RUNNER_TEMP/$ASSET_NAME" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
-    - name: Build shared library
-      run: |
-        docker run --rm \
-        -w /workspace \
-        -v $PWD:/workspace \
-        -v $RUNNER_TEMP/llvm-mingw:/llvm-mingw \
-        ghcr.io/goreleaser/goreleaser-cross:latest \
-        build --clean --snapshot --id slv-shared-lib-${{ matrix.goos }}-${{ matrix.goarch }}
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+      - name: Format
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --workspace
+      - name: Build
+        run: cargo build --workspace
+      - name: TUI and CLI PTY smoke
+        run: |
+          python3 tests/parity/tui_pty_smoke.py target/debug/slv
+          python3 tests/parity/cli_pty_smoke.py target/debug/slv
 
-  test-app-builds:
-    name: Test Build App Binary - ${{ matrix.goos }}/${{ matrix.goarch }}
+  host-release-artifacts:
+    name: Host Release Artifacts
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+      - name: Build release artifacts
+        env:
+          SLV_VERSION: "${{ inputs.version || '777.77.77' }}"
+          SLV_DIST_DIR: ${{ github.workspace }}/target/release-dist
+        run: scripts/build-release.sh
+      - name: Validate release artifact layout and smoke binary
+        env:
+          EXPECTED_VERSION: "${{ inputs.version || '777.77.77' }}"
+          SLV_DIST_DIR: ${{ github.workspace }}/target/release-dist
+        run: |
+          scripts/test-artifacts.sh
+          expected="${EXPECTED_VERSION#v}"
+          tmp="$(mktemp -d)"
+          trap 'rm -rf "$tmp"' EXIT
+          unzip -q "$SLV_DIST_DIR/slv_linux_amd64.zip" slv -d "$tmp"
+          chmod +x "$tmp/slv"
+          "$tmp/slv" version | tee "$tmp/version.txt"
+          grep -q "SLV Version" "$tmp/version.txt"
+          grep -q "v${expected}" "$tmp/version.txt"
+
+  app-builds:
+    name: App Build - ${{ matrix.os }}/${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
     permissions:
       contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - goos: darwin
-            goarch: amd64
-          - goos: darwin
-            goarch: arm64
-          - goos: linux
-            goarch: amd64
-          - goos: linux
-            goarch: arm64
-          - goos: linux
-            goarch: arm
-          - goos: windows
-            goarch: amd64
-          - goos: windows
-            goarch: arm64
+          - { os: darwin, arch: amd64, runner: macos-15-intel, target: x86_64-apple-darwin, tool: cargo }
+          - { os: darwin, arch: arm64, runner: macos-14, target: aarch64-apple-darwin, tool: cargo }
+          - { os: linux, arch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl, tool: zigbuild }
+          - { os: linux, arch: arm64, runner: ubuntu-latest, target: aarch64-unknown-linux-musl, tool: zigbuild }
+          - { os: linux, arch: arm, runner: ubuntu-latest, target: armv7-unknown-linux-musleabihf, tool: zigbuild }
+          - { os: windows, arch: amd64, runner: ubuntu-latest, target: x86_64-pc-windows-gnullvm, tool: mingw, prefix: x86_64-w64-mingw32 }
+          - { os: windows, arch: arm64, runner: ubuntu-latest, target: aarch64-pc-windows-gnullvm, tool: mingw, prefix: aarch64-w64-mingw32 }
     steps:
-    - name: Checkout
-      uses: actions/checkout@v7
-    - name: Set up Go
-      uses: actions/setup-go@v7
-      with:
-        go-version-file: go.mod
-        cache: true
-    - name: Build app
-      env:
-        GOOS: ${{ matrix.goos }}
-        GOARCH: ${{ matrix.goarch }}
-        CGO_ENABLED: "0"
-      run: |
-        set -euo pipefail
-        ext=""
-        if [ "$GOOS" = "windows" ]; then ext=".exe"; fi
-        out="dist/slv_${GOOS}_${GOARCH}/slv${ext}"
-        mkdir -p "$(dirname "$out")"
-        commit_date="$(git log -1 --format=%cI)"
-        go build \
-          -trimpath \
-          -mod=readonly \
-          -ldflags="-s -w \
-            -X slv.sh/slv/internal/core/config.version=0-dev-${GITHUB_SHA::7} \
-            -X slv.sh/slv/internal/core/config.commitDate=${commit_date} \
-            -X slv.sh/slv/internal/core/config.fullCommit=${GITHUB_SHA} \
-            -X slv.sh/slv/internal/core/config.releaseURL=" \
-          -o "$out" \
-          ./internal/app
-        ls -lh "$out"
-        file "$out" || true
-    - name: Upload artifact
-      uses: actions/upload-artifact@v7
-      with:
-        name: slv-${{ matrix.goos }}-${{ matrix.goarch }}
-        path: dist/slv_${{ matrix.goos }}_${{ matrix.goarch }}/*
-        if-no-files-found: error
-        retention-days: 7
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune --all --force >/dev/null
+          df -h /
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: app-${{ matrix.target }}
+      - name: Install zigbuild toolchain
+        if: matrix.tool == 'zigbuild'
+        run: |
+          python3 -m pip install --user ziglang cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install nfpm
+        if: matrix.os == 'linux'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          ASSET_NAME=$(gh release view --repo goreleaser/nfpm --json assets -q '.assets[].name | select(test("Linux_x86_64\\.tar\\.gz$"))' | head -n 1)
+          test -n "$ASSET_NAME"
+          gh release download --repo goreleaser/nfpm --pattern "$ASSET_NAME" --dir "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/nfpm-bin"
+          tar -xzf "$RUNNER_TEMP/$ASSET_NAME" -C "$RUNNER_TEMP/nfpm-bin" nfpm
+          chmod +x "$RUNNER_TEMP/nfpm-bin/nfpm"
+          echo "$RUNNER_TEMP/nfpm-bin" >> "$GITHUB_PATH"
+      - name: Download llvm-mingw
+        if: matrix.tool == 'mingw'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(gh release view --repo mstorsjo/llvm-mingw --json assets -q '.assets[].name | select(test("^llvm-mingw-ucrt-ubuntu.*x86_64\\.tar\\.xz$"))')
+          test "${#assets[@]}" -eq 1
+          ASSET_NAME="${assets[0]}"
+          gh release download --repo mstorsjo/llvm-mingw --pattern "$ASSET_NAME" --dir "$RUNNER_TEMP" --clobber
+          archive="$RUNNER_TEMP/$ASSET_NAME"
+          test -f "$archive"
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xf "$archive" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+          test -x "$RUNNER_TEMP/llvm-mingw/bin/${{ matrix.prefix }}-clang"
+      - name: Configure Windows cross linker
+        if: matrix.tool == 'mingw'
+        run: |
+          TARGET="${{ matrix.target }}"
+          U="${TARGET//-/_}"
+          UPPER="$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')"
+          BIN="$RUNNER_TEMP/llvm-mingw/bin/${{ matrix.prefix }}"
+          {
+            echo "CC_${U}=${BIN}-clang"
+            echo "CXX_${U}=${BIN}-clang++"
+            echo "AR_${U}=${BIN}-ar"
+            echo "CARGO_TARGET_${UPPER}_LINKER=${BIN}-clang"
+          } >> "$GITHUB_ENV"
+      - name: Build app and Linux packages
+        env:
+          SLV_VERSION: "${{ inputs.version || '777.77.77' }}"
+          SLV_TARGETS: "${{ matrix.os }}:${{ matrix.arch }}:${{ matrix.target }}"
+          SLV_SKIP_SHARED: "1"
+          SLV_NFPM: ${{ matrix.os == 'linux' && '1' || '0' }}
+          SLV_DIST_DIR: ${{ github.workspace }}/target/release-dist
+          SLV_CARGO_BUILDER: ${{ matrix.tool == 'zigbuild' && 'zigbuild' || 'build' }}
+        run: scripts/build-release.sh
+      - name: Validate artifacts
+        env:
+          SLV_DIST_DIR: ${{ github.workspace }}/target/release-dist
+        run: |
+          set -euo pipefail
+          ls -lh "$SLV_DIST_DIR"
+          python3 - "$SLV_DIST_DIR" "${{ matrix.os }}" "${{ matrix.arch }}" <<'PY'
+          import os, sys, zipfile
+          dist, os_name, arch = sys.argv[1:]
+          zip_name = f"slv_{os_name}_{arch}.zip"
+          path = os.path.join(dist, zip_name)
+          assert os.path.exists(path), f"missing {zip_name}"
+          with zipfile.ZipFile(path) as zf:
+              names = sorted(zf.namelist())
+              expected = ["LICENSE", "README.md", "slv.exe"] if os_name == "windows" else ["LICENSE", "README.md", "slv"]
+              assert names == expected, names
+          if os_name == "linux":
+              package_arch = "armv6" if arch == "arm" else arch
+              for ext in ("apk", "deb", "rpm"):
+                  package = os.path.join(dist, f"slv_linux_{package_arch}.{ext}")
+                  assert os.path.exists(package), f"missing {package}"
+          print("ok")
+          PY
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-app-${{ matrix.os }}-${{ matrix.arch }}
+          path: target/release-dist/
+          if-no-files-found: error
 
-  test-image-builds:
-    name: Test Build Image
+  shared-lib-builds:
+    name: Shared Lib Build - ${{ matrix.os }}/${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: darwin, arch: amd64, runner: macos-15-intel, target: x86_64-apple-darwin, tool: cargo }
+          - { os: darwin, arch: arm64, runner: macos-14, target: aarch64-apple-darwin, tool: cargo }
+          - { os: linux, arch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, tool: zigbuild }
+          - { os: linux, arch: arm64, runner: ubuntu-latest, target: aarch64-unknown-linux-gnu, tool: zigbuild }
+          - { os: linux, arch: arm, runner: ubuntu-latest, target: armv7-unknown-linux-gnueabihf, tool: zigbuild }
+          - { os: windows, arch: amd64, runner: ubuntu-latest, target: x86_64-pc-windows-gnullvm, tool: mingw, prefix: x86_64-w64-mingw32 }
+          - { os: windows, arch: arm64, runner: ubuntu-latest, target: aarch64-pc-windows-gnullvm, tool: mingw, prefix: aarch64-w64-mingw32 }
+    steps:
+      - name: Free disk space
+        if: runner.os == 'Linux'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost "$AGENT_TOOLSDIRECTORY"
+          sudo docker image prune --all --force >/dev/null
+          df -h /
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+          targets: ${{ matrix.target }}
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+          key: sharedlib-${{ matrix.target }}
+      - name: Install zigbuild toolchain
+        if: matrix.tool == 'zigbuild'
+        run: |
+          python3 -m pip install --user ziglang cargo-zigbuild
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Download llvm-mingw
+        if: matrix.tool == 'mingw'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mapfile -t assets < <(gh release view --repo mstorsjo/llvm-mingw --json assets -q '.assets[].name | select(test("^llvm-mingw-ucrt-ubuntu.*x86_64\\.tar\\.xz$"))')
+          test "${#assets[@]}" -eq 1
+          ASSET_NAME="${assets[0]}"
+          gh release download --repo mstorsjo/llvm-mingw --pattern "$ASSET_NAME" --dir "$RUNNER_TEMP" --clobber
+          archive="$RUNNER_TEMP/$ASSET_NAME"
+          test -f "$archive"
+          mkdir -p "$RUNNER_TEMP/llvm-mingw"
+          tar -xf "$archive" --strip-components=1 -C "$RUNNER_TEMP/llvm-mingw"
+          test -x "$RUNNER_TEMP/llvm-mingw/bin/${{ matrix.prefix }}-clang"
+      - name: Configure Windows cross linker
+        if: matrix.tool == 'mingw'
+        run: |
+          TARGET="${{ matrix.target }}"
+          U="${TARGET//-/_}"
+          UPPER="$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')"
+          BIN="$RUNNER_TEMP/llvm-mingw/bin/${{ matrix.prefix }}"
+          {
+            echo "CC_${U}=${BIN}-clang"
+            echo "CXX_${U}=${BIN}-clang++"
+            echo "AR_${U}=${BIN}-ar"
+            echo "CARGO_TARGET_${UPPER}_LINKER=${BIN}-clang"
+          } >> "$GITHUB_ENV"
+      - name: Build shared library
+        env:
+          SLV_VERSION: "${{ inputs.version || '777.77.77' }}"
+          SLV_TARGETS: "${{ matrix.os }}:${{ matrix.arch }}:${{ matrix.target }}"
+          SLV_SKIP_APP: "1"
+          SLV_DIST_DIR: ${{ github.workspace }}/target/release-dist
+          SLV_CARGO_BUILDER: ${{ matrix.tool == 'zigbuild' && 'zigbuild' || 'build' }}
+        run: scripts/build-release.sh
+      - name: Validate artifacts
+        env:
+          SLV_DIST_DIR: ${{ github.workspace }}/target/release-dist
+        run: |
+          ls -lh "$SLV_DIST_DIR"
+          scripts/test-artifacts.sh
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: rust-shared-lib-${{ matrix.os }}-${{ matrix.arch }}
+          path: target/release-dist/slv-shared-lib_${{ matrix.os }}_${{ matrix.arch }}.zip
+          if-no-files-found: error
+
+  image-builds:
+    name: Container Image Build
     runs-on: ubuntu-latest
-    needs: test-app-builds
+    needs: app-builds
     permissions:
       contents: read
     steps:
-    - name: Checkout
-      uses: actions/checkout@v7
-    - name: Download linux/amd64 binary
-      uses: actions/download-artifact@v8
-      with:
-        name: slv-linux-amd64
-        path: dist/slv_linux_amd64_v1
-    - name: Download linux/arm64 binary
-      uses: actions/download-artifact@v8
-      with:
-        name: slv-linux-arm64
-        path: dist/slv_linux_arm64_v8.0
-    - name: Make binaries executable
-      run: |
-        chmod +x dist/slv_linux_amd64_v1/slv dist/slv_linux_arm64_v8.0/slv
-        ls -lh dist/slv_linux_amd64_v1/slv dist/slv_linux_arm64_v8.0/slv
-    - name: Set up QEMU
-      uses: docker/setup-qemu-action@v4
-    - name: Set up Docker Buildx
-      uses: docker/setup-buildx-action@v4
-    - name: Build multi-arch image (no push)
-      uses: docker/build-push-action@v7
-      with:
-        platforms: linux/amd64,linux/arm64
-        context: .
-        push: false
-        tags: slv:test
-    - name: Load linux/amd64 image
-      uses: docker/build-push-action@v7
-      with:
-        platforms: linux/amd64
-        context: .
-        load: true
-        tags: slv:test-amd64
-    - name: Test linux/amd64 image
-      run: docker run --rm --platform linux/amd64 slv:test-amd64 version
-    - name: Load linux/arm64 image
-      uses: docker/build-push-action@v7
-      with:
-        platforms: linux/arm64
-        context: .
-        load: true
-        tags: slv:test-arm64
-    - name: Test linux/arm64 image
-      run: docker run --rm --platform linux/arm64 slv:test-arm64 version
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Download Linux app artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: rust-app-linux-*
+          path: staging
+          merge-multiple: true
+      - name: Stage binaries in Dockerfile layout
+        run: |
+          set -euo pipefail
+          for arch in amd64 arm64; do
+            mkdir -p "dist/slv_linux_${arch}"
+            unzip -o "staging/slv_linux_${arch}.zip" slv -d "dist/slv_linux_${arch}"
+            chmod +x "dist/slv_linux_${arch}/slv"
+          done
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+      - name: Build multi-arch image (no push)
+        uses: docker/build-push-action@v7
+        with:
+          platforms: linux/amd64,linux/arm64
+          context: .
+          push: false
+          tags: slv:test
+      - name: Build and smoke linux/amd64 image
+        run: |
+          docker buildx build --platform linux/amd64 --load -t slv:test-amd64 .
+          docker run --rm --platform linux/amd64 slv:test-amd64 version | grep -q "SLV Version"
+      - name: Build and smoke linux/arm64 image
+        run: |
+          docker buildx build --platform linux/arm64 --load -t slv:test-arm64 .
+          docker run --rm --platform linux/arm64 slv:test-arm64 version | grep -q "SLV Version"

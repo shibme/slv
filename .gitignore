@@ -1,7 +1,15 @@
 local_test
-dist/*
+/dist/
+/target/
 .DS_Store
 slv-dev
 .vscode
-internal/k8s/bin/*
 .ignore/*
+/tests/parity/tmp
+.claude/
+action/node_modules/
+website/node_modules/
+website/build/
+website/.docusaurus/
+**/__pycache__/
+*.pyc

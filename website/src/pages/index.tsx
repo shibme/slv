@@ -1,4 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react';
+import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
 import Layout from '@theme/Layout';
 import Link from '@docusaurus/Link';
 import HomepageFeatures from '@site/src/components/HomepageFeatures/HomepageFeatures';
@@ -6,6 +7,8 @@ import OpenSourceSection from '@site/src/components/OpenSourceSection/OpenSource
 import styles from './index.module.css';
 
 export default function Home(): ReactNode {
+  const {siteConfig} = useDocusaurusContext();
+  const repositoryUrl = String(siteConfig.customFields?.repositoryUrl ?? 'https://github.com/local/slv');
   const featuresRef = useRef<HTMLDivElement>(null);
   const openSourceRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -156,7 +159,7 @@ export default function Home(): ReactNode {
                 Get Started
               </Link>
               <a
-                href="https://github.com/amagioss/slv"
+                href={repositoryUrl}
                 className={styles.githubButton}
                 target="_blank"
                 rel="noopener noreferrer"

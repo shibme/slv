@@ -23,10 +23,27 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      - name: Render repository references
+        run: |
+          python3 - <<'PYREF'
+          import os
+          from pathlib import Path
+          repository = os.environ["GITHUB_REPOSITORY"]
+          owner = repository.split("/", 1)[0]
+          for root in (Path("website/docs"), Path("website/src"), Path("pages")):
+              for path in root.rglob("*"):
+                  if not path.is_file() or path.suffix not in {".md", ".tsx", ".ts", ".html", ".sh", ".ps1"}:
+                      continue
+                  text = path.read_text()
+                  rendered = text.replace("ghcr.io/__SLV_REPOSITORY__", f"ghcr.io/{repository.lower()}")
+                  rendered = rendered.replace("__SLV_REPOSITORY__", repository).replace("__SLV_OWNER__", owner)
+                  if rendered != text:
+                      path.write_text(rendered)
+          PYREF
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: '24'
+          node-version: '26'
       - name: Fetch GitHub Stats
         run: |
           set -e
@@ -110,7 +127,7 @@ jobs:
         uses: actions/configure-pages@v6
       - name: Pull Helm charts
         run: |
-          CHARTS_REPO_BASE="ghcr.io/${{ github.repository }}/charts"
+          CHARTS_REPO_BASE="ghcr.io/${GITHUB_REPOSITORY,,}/charts"
           HELM_PAGES_DIR="pages/charts"
           mkdir -p "${HELM_PAGES_DIR}"
           OPERATOR_VERSIONS=$(oras repo tags "${CHARTS_REPO_BASE}/slv-operator" | sort -Vu)
@@ -125,7 +142,7 @@ jobs:
         shell: bash
       - name: Add Kubernetes samples
         run: |
-          CHARTS_REPO_BASE="ghcr.io/${{ github.repository }}/charts"
+          CHARTS_REPO_BASE="ghcr.io/${GITHUB_REPOSITORY,,}/charts"
           mkdir -p pages/k8s/samples/deploy
           LATEST_OPERATOR_CHART_VERSION=$(oras repo tags "${CHARTS_REPO_BASE}/slv-operator" | sort -Vu | tail -n 1)
           helm pull "oci://${CHARTS_REPO_BASE}/slv-operator" --version $LATEST_OPERATOR_CHART_VERSION --untar -d ./.charts
@@ -133,8 +150,8 @@ jobs:
           LATEST_JOB_CHART_VERSION=$(oras repo tags "${CHARTS_REPO_BASE}/slv-job" | sort -Vu | tail -n 1)
           helm pull "oci://${CHARTS_REPO_BASE}/slv-job" --version $LATEST_JOB_CHART_VERSION --untar -d ./.charts
           helm template slv ./.charts/slv-job --namespace slv > pages/k8s/samples/deploy/job.yaml
-          cp internal/k8s/config/crd/bases/slv.sh_slvs.yaml pages/k8s/crd.yaml
-          cp internal/k8s/config/samples/slv_v1_slv.yaml pages/k8s/samples/pets.slv.yaml
+          cp k8s/crd/slv.sh_slvs.yaml pages/k8s/crd.yaml
+          cp k8s/samples/slv_v1_slv.yaml pages/k8s/samples/pets.slv.yaml
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
         with:

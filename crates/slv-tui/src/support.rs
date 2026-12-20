@@ -1,0 +1,157 @@
+//! Clipboard and recent-vault persistence helpers.
+
+use base64::Engine;
+use slv_core::config;
+use std::fs;
+use std::io::{self, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub mod clipboard {
+    use super::*;
+
+    fn run_copy_cmd(text: &str) -> bool {
+        let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+            &[("pbcopy", &[])]
+        } else if cfg!(target_os = "windows") {
+            &[("clip", &[])]
+        } else {
+            &[
+                ("wl-copy", &[]),
+                ("xclip", &["-selection", "clipboard"]),
+                ("xsel", &["--clipboard", "--input"]),
+            ]
+        };
+        for (cmd, args) in candidates {
+            if let Ok(mut child) = Command::new(cmd)
+                .args(*args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                if child.wait().is_ok_and(|status| status.success()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn run_paste_cmd() -> Option<String> {
+        let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
+            ("pbpaste", &[])
+        } else if cfg!(target_os = "windows") {
+            ("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])
+        } else {
+            ("xclip", &["-selection", "clipboard", "-o"])
+        };
+        let output = Command::new(cmd).args(args).output().ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
+    }
+
+    pub fn write(text: &str) {
+        if run_copy_cmd(text) {
+            return;
+        }
+        emit_osc52(text);
+    }
+
+    pub fn emit_osc52(text: &str) {
+        if !io::stderr().is_terminal() {
+            return;
+        }
+        let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        let mut seq = format!("\x1b]52;c;{encoded}\x07");
+        if std::env::var("TMUX").is_ok_and(|v| !v.is_empty()) {
+            seq = format!("\x1bPtmux;\x1b{seq}\x1b\\");
+        }
+        let _ = write!(io::stderr(), "{seq}");
+    }
+
+    pub fn read() -> Option<String> {
+        run_paste_cmd()
+    }
+}
+
+pub mod recent {
+    use super::*;
+    pub const MAX_RECENT: usize = 5;
+
+    fn default_path() -> PathBuf {
+        PathBuf::from(config::get_app_data_dir()).join("tui-recent.json")
+    }
+
+    pub fn load_from(path: &Path) -> Vec<String> {
+        let Ok(data) = fs::read_to_string(path) else {
+            return Vec::new();
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&data) else {
+            return Vec::new();
+        };
+        let Some(items) = value.get("recent").and_then(|v| v.as_array()) else {
+            return Vec::new();
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut out = Vec::new();
+        for item in items {
+            let Some(path_str) = item.as_str() else {
+                continue;
+            };
+            if path_str.is_empty() || !seen.insert(path_str.to_string()) {
+                continue;
+            }
+            if !Path::new(path_str).is_file() {
+                continue;
+            }
+            out.push(path_str.to_string());
+            if out.len() >= MAX_RECENT {
+                break;
+            }
+        }
+        out
+    }
+
+    pub fn load() -> Vec<String> {
+        load_from(&default_path())
+    }
+
+    pub fn add_to(path: &Path, vault_path: &str) {
+        let trimmed = vault_path.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let path_buf = fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+        let path_str = path_buf.to_string_lossy().into_owned();
+        if !path_buf.is_file() {
+            return;
+        }
+        let list = load_from(path);
+        let mut next = vec![path_str.clone()];
+        for item in list {
+            if item != path_str {
+                next.push(item);
+                if next.len() >= MAX_RECENT {
+                    break;
+                }
+            }
+        }
+        let body = serde_json::json!({ "recent": next });
+        if let Ok(text) = serde_json::to_string_pretty(&body) {
+            if let Some(parent) = path.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::write(path, text);
+        }
+    }
+
+    pub fn add(vault_path: &str) {
+        add_to(&default_path(), vault_path);
+    }
+}

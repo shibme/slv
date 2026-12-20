@@ -27,7 +27,7 @@ slv profile new git [flags]
 | --token | String | False | None | The token to authenticate with the git repository over HTTP |
 | --username | String | False | None | The username to authenticate with the git repository over HTTP |
 | --name | String | True | NA | Name of the profile (Scoped Locally) |
-| --ssh-key | String | False | None | The Path to private key to use for SSH |
+| --ssh-key | String | False | None | Path to or inline PEM/OpenSSH private key content for SSH authentication |
 | --read-only | None | NA | NA | Set profile as read-only |
 | --sync-interval | Duration | False | `1h0m0s` | Profile sync interval |
 | --help | None | NA | NA|Help text for `slv profile new git` |

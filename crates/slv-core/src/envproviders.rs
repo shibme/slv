@@ -1,0 +1,699 @@
+//! Password, RSA, AWS KMS, GCP KMS, and Azure Key Vault bindings.
+
+use crate::cloud_kms;
+use crate::commons;
+use crate::config;
+use crate::crypto::{self, SecretKey};
+use crate::environments::{Environment, EnvironmentError};
+use crate::input;
+use crate::keystore;
+use regex::Regex;
+use rsa::PublicKey as RsaPublicKey;
+use rsa::pkcs8::DecodePublicKey;
+use serde::{Deserialize, Serialize};
+use sha2::Sha256;
+use std::collections::BTreeMap;
+use thiserror::Error;
+
+pub const ENV_SECRET_BINDING_ABBREV: &str = "ESB";
+pub const PASSWORD_PROVIDER_ID: &str = "password";
+pub const SEALED_SECRET_KEY_REF_NAME: &str = "ssk";
+pub const RSA_PUB_KEY_REF_NAME: &str = "rsa-pubkey";
+const PASSWORD_REF_NAME: &str = "password";
+const ENVAR_SLV_ENV_SECRET_PASSWORD: &str = "SLV_ENV_SECRET_PASSWORD";
+
+const AWS_PROVIDER_ID: &str = "aws";
+const AWS_PROVIDER_NAME: &str = "AWS KMS";
+const AWS_PROVIDER_DESC: &str = "AWS Key Management Service";
+const AWS_ARN_REF_NAME: &str = "arn";
+const AWS_ALG_REF_NAME: &str = "alg";
+const AWS_KMS_ASYM_ALGO: &str = "RSAES_OAEP_SHA_256";
+const AWS_KMS_ARN_PATTERN: &str = r"^arn:aws:kms:[a-z0-9-]+:[0-9]+:key/[a-z0-9-]+$";
+
+const GCP_PROVIDER_ID: &str = "gcp";
+const GCP_PROVIDER_NAME: &str = "GCP KMS";
+const GCP_PROVIDER_DESC: &str = "Google Cloud Key Management Service";
+const GCP_RESOURCE_NAME_REF: &str = "resource-name";
+const GCP_SYMM_ALGO_REF: &str = "sym";
+
+const AZURE_PROVIDER_ID: &str = "azure";
+const AZURE_PROVIDER_NAME: &str = "Azure Key Vault";
+const AZURE_PROVIDER_DESC: &str = "Azure Key Vault (only RSA 4096 with AES 256 GCM supported)";
+const AZURE_VAULT_URL_REF: &str = "vault-url";
+const AZURE_KEY_NAME_REF: &str = "key-name";
+const AZURE_KEY_VERSION_REF: &str = "key-version";
+const AZURE_KEY_VAULT_URL_PATTERN: &str = r"^https://[a-z0-9-]+\.vault\.azure\.net/$";
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ProviderError {
+    #[error("invalid environment secret binding format")]
+    InvalidBindingFormat,
+    #[error("environment secret binding unspecified")]
+    BindingUnspecified,
+    #[error("invalid RSA public key")]
+    InvalidRsaPublicKey,
+    #[error("invalid sealed secret key from provider binding")]
+    InvalidSealedSecretKeyRef,
+    #[error("invalid AWS KMS ARN")]
+    InvalidAwsArn,
+    #[error("invalid AWS KMS algorithm")]
+    InvalidAwsAlgorithm,
+    #[error("please configure AWS access")]
+    AwsConfiguration,
+    #[error("invalid Cloud KMS resource name")]
+    InvalidGcpResourceName,
+    #[error("invalid Cloud KMS algorithm")]
+    InvalidGcpAlgorithm,
+    #[error(
+        "password not set: please set password through the environment variable or use the interactive terminal to enter the password"
+    )]
+    PasswordNotSet,
+    #[error("invalid password")]
+    InvalidPassword,
+    #[error("{0}")]
+    Message(String),
+}
+
+impl From<EnvironmentError> for ProviderError {
+    fn from(error: EnvironmentError) -> Self {
+        ProviderError::Message(error.to_string())
+    }
+}
+impl From<crypto::CryptoError> for ProviderError {
+    fn from(error: crypto::CryptoError) -> Self {
+        ProviderError::Message(error.to_string())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ProviderArg {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub required: bool,
+    pub description: &'static str,
+}
+
+const RSA_ARG: ProviderArg = ProviderArg {
+    id: RSA_PUB_KEY_REF_NAME,
+    name: "RSA public key",
+    required: false,
+    description: "RSA public key (file path or PEM encoded content) for offline binding [Only RSA OAEP SHA-256 will be supported - recommended 4096 bits key]",
+};
+
+const PASSWORD_ARGS: &[ProviderArg] = &[ProviderArg {
+    id: PASSWORD_REF_NAME,
+    name: "Password",
+    required: true,
+    description: "Password to set for the environment",
+}];
+
+const AWS_ARGS: &[ProviderArg] = &[
+    ProviderArg {
+        id: AWS_ARN_REF_NAME,
+        name: "ARN",
+        required: true,
+        description: "ARN of the AWS KMS key to use",
+    },
+    RSA_ARG,
+];
+
+const GCP_ARGS: &[ProviderArg] = &[
+    ProviderArg {
+        id: GCP_RESOURCE_NAME_REF,
+        name: "Resource Name",
+        required: true,
+        description: "Resource name of the GCP KMS key to use",
+    },
+    RSA_ARG,
+];
+
+const AZURE_ARGS: &[ProviderArg] = &[
+    ProviderArg {
+        id: AZURE_VAULT_URL_REF,
+        name: "Vault URL",
+        required: true,
+        description: "URL of the Azure Key Vault to use (e.g., https://myvault.vault.azure.net/)",
+    },
+    ProviderArg {
+        id: AZURE_KEY_NAME_REF,
+        name: "Key Name",
+        required: true,
+        description: "Name of the key in the Azure Key Vault to use",
+    },
+    ProviderArg {
+        id: AZURE_KEY_VERSION_REF,
+        name: "Key Version",
+        required: false,
+        description: "Version of the key in Azure Key Vault to use (optional, latest version will be used if not specified)",
+    },
+    RSA_ARG,
+];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct EnvSecretBinding {
+    #[serde(rename = "p")]
+    provider: String,
+    #[serde(rename = "r", with = "base64_byte_map")]
+    reference: BTreeMap<String, Vec<u8>>,
+}
+
+mod base64_byte_map {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::BTreeMap;
+
+    pub fn serialize<S: Serializer>(
+        map: &BTreeMap<String, Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut encoded = BTreeMap::new();
+        for (key, value) in map {
+            encoded.insert(
+                key.clone(),
+                base64::engine::general_purpose::STANDARD.encode(value),
+            );
+        }
+        encoded.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<BTreeMap<String, Vec<u8>>, D::Error> {
+        let encoded: BTreeMap<String, String> = BTreeMap::deserialize(deserializer)?;
+        let mut out = BTreeMap::new();
+        for (key, value) in encoded {
+            let decoded = base64::engine::general_purpose::STANDARD
+                .decode(value)
+                .map_err(serde::de::Error::custom)?;
+            out.insert(key, decoded);
+        }
+        Ok(out)
+    }
+}
+
+impl EnvSecretBinding {
+    fn to_string_value(&self) -> Result<String, String> {
+        let data = commons::serialize(self)?;
+        Ok(format!(
+            "{}_{}_{}",
+            config::APP_NAME_UPPERCASE,
+            ENV_SECRET_BINDING_ABBREV,
+            data
+        ))
+    }
+
+    fn from_string_value(value: &str) -> Result<Self, ProviderError> {
+        let sliced: Vec<&str> = value.split('_').collect();
+        if sliced.len() != 3
+            || sliced[0] != config::APP_NAME_UPPERCASE
+            || sliced[1] != ENV_SECRET_BINDING_ABBREV
+        {
+            return Err(ProviderError::InvalidBindingFormat);
+        }
+        commons::deserialize(sliced[2]).map_err(ProviderError::Message)
+    }
+}
+
+fn provider_ids() -> [&'static str; 4] {
+    [
+        PASSWORD_PROVIDER_ID,
+        AWS_PROVIDER_ID,
+        GCP_PROVIDER_ID,
+        AZURE_PROVIDER_ID,
+    ]
+}
+
+pub fn list_ids() -> Vec<&'static str> {
+    provider_ids().to_vec()
+}
+
+pub fn get_name(provider_id: &str) -> &'static str {
+    match provider_id {
+        PASSWORD_PROVIDER_ID => "Password",
+        AWS_PROVIDER_ID => AWS_PROVIDER_NAME,
+        GCP_PROVIDER_ID => GCP_PROVIDER_NAME,
+        AZURE_PROVIDER_ID => AZURE_PROVIDER_NAME,
+        _ => "",
+    }
+}
+
+pub fn get_desc(provider_id: &str) -> &'static str {
+    match provider_id {
+        PASSWORD_PROVIDER_ID => "Password to set for the environment",
+        AWS_PROVIDER_ID => AWS_PROVIDER_DESC,
+        GCP_PROVIDER_ID => GCP_PROVIDER_DESC,
+        AZURE_PROVIDER_ID => AZURE_PROVIDER_DESC,
+        _ => "",
+    }
+}
+
+pub fn get_args(provider_id: &str) -> &'static [ProviderArg] {
+    match provider_id {
+        PASSWORD_PROVIDER_ID => PASSWORD_ARGS,
+        AWS_PROVIDER_ID => AWS_ARGS,
+        GCP_PROVIDER_ID => GCP_ARGS,
+        AZURE_PROVIDER_ID => AZURE_ARGS,
+        _ => &[],
+    }
+}
+
+fn provider_ref_required(provider_id: &str) -> bool {
+    matches!(
+        provider_id,
+        PASSWORD_PROVIDER_ID | AWS_PROVIDER_ID | GCP_PROVIDER_ID | AZURE_PROVIDER_ID
+    )
+}
+
+fn rsa_encrypt(plain: &[u8], rsa_public_key: &[u8]) -> Result<Vec<u8>, ProviderError> {
+    let mut key_bytes = rsa_public_key.to_vec();
+    if let Ok(path) = std::str::from_utf8(rsa_public_key)
+        && commons::file_exists(path)
+    {
+        key_bytes = std::fs::read(path).map_err(|_| {
+            ProviderError::Message(format!("failed to read RSA public key from file: {path}"))
+        })?;
+        if key_bytes.is_empty() {
+            return Err(ProviderError::Message(format!(
+                "failed to read RSA public key from file: {path}"
+            )));
+        }
+    }
+    let pem_str =
+        std::str::from_utf8(&key_bytes).map_err(|_| ProviderError::InvalidRsaPublicKey)?;
+    // Go x509.ParsePKIXPublicKey expects a PKIX PUBLIC KEY block.
+    let pem = pem::parse(pem_str).map_err(|_| ProviderError::InvalidRsaPublicKey)?;
+    if pem.tag() != "PUBLIC KEY" {
+        return Err(ProviderError::InvalidRsaPublicKey);
+    }
+    let public_key = RsaPublicKey::from_public_key_der(pem.contents())
+        .map_err(|_| ProviderError::InvalidRsaPublicKey)?;
+    public_key
+        .oaep_encrypt::<Sha256>(plain)
+        .map_err(|e| ProviderError::Message(e.to_string()))
+}
+
+fn bind_with_password(
+    sk_bytes: &[u8],
+    inputs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
+    let password = inputs.get(PASSWORD_REF_NAME).cloned().unwrap_or_default();
+    if password.is_empty() {
+        return Err(ProviderError::Message(
+            "password not set: please set password through the environment variable or use the interactive terminal to enter the password".to_string(),
+        ));
+    }
+    let xipher_key = xipher::SecretKey::new_for_password(password.as_bytes())
+        .map_err(|e| ProviderError::Message(e.to_string()))?;
+    let sealed = xipher_key
+        .encrypt(sk_bytes, false, false)
+        .map_err(|e| ProviderError::Message(e.to_string()))?;
+    let mut reference = BTreeMap::new();
+    reference.insert(SEALED_SECRET_KEY_REF_NAME.to_string(), sealed);
+    Ok(reference)
+}
+
+fn unbind_with_password_ref(
+    reference: &BTreeMap<String, Vec<u8>>,
+    password_override: Option<&str>,
+) -> Result<Vec<u8>, ProviderError> {
+    let sealed = reference
+        .get(SEALED_SECRET_KEY_REF_NAME)
+        .filter(|value| !value.is_empty())
+        .ok_or(ProviderError::InvalidSealedSecretKeyRef)?;
+    let mut password: Option<Vec<u8>> = None;
+    let mut set_password_to_keystore = false;
+    if let Some(password_str) = password_override {
+        password = Some(password_str.as_bytes().to_vec());
+    } else if let Ok(password_str) = std::env::var(ENVAR_SLV_ENV_SECRET_PASSWORD)
+        && !password_str.is_empty()
+    {
+        password = Some(password_str.into_bytes());
+    }
+    if password.is_none() && input::is_interactive() {
+        match keystore::get(sealed, false) {
+            Ok(cached) => password = Some(cached),
+            Err(err) if err == keystore::ERR_NOT_FOUND => set_password_to_keystore = true,
+            Err(_) => {}
+        }
+        if password.is_none() {
+            password =
+                Some(input::get_hidden_input("Enter Password: ").map_err(ProviderError::Message)?);
+        }
+    }
+    let Some(password) = password else {
+        return Err(ProviderError::PasswordNotSet);
+    };
+    let xipher_key = xipher::SecretKey::new_for_password(&password)
+        .map_err(|e| ProviderError::Message(e.to_string()))?;
+    let secret_key_bytes = xipher_key
+        .decrypt(sealed)
+        .map_err(|_| ProviderError::InvalidPassword)?;
+    if set_password_to_keystore {
+        let confirm =
+            input::get_confirmation("Do you want to save the password locally? (y/n): ", "y")
+                .unwrap_or(false);
+        if confirm {
+            keystore::put(sealed, &password, false).map_err(|e| {
+                ProviderError::Message(format!("failed to save password to keystore: {e}"))
+            })?;
+        }
+    }
+    Ok(secret_key_bytes)
+}
+
+fn bind_offline_rsa(
+    sk_bytes: &[u8],
+    inputs: &BTreeMap<String, String>,
+    ref_keys: &[&str],
+) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
+    let Some(rsa_public_key) = inputs.get(RSA_PUB_KEY_REF_NAME).filter(|v| !v.is_empty()) else {
+        return Err(ProviderError::Message(
+            "cloud KMS API binding is not implemented in the Rust port yet".to_string(),
+        ));
+    };
+    let sealed = rsa_encrypt(sk_bytes, rsa_public_key.as_bytes())?;
+    let mut reference = BTreeMap::new();
+    for key in ref_keys {
+        if let Some(value) = inputs.get(*key) {
+            reference.insert((*key).to_string(), value.as_bytes().to_vec());
+        }
+    }
+    reference.insert(SEALED_SECRET_KEY_REF_NAME.to_string(), sealed);
+    Ok(reference)
+}
+
+fn bind_with_aws(
+    sk_bytes: &[u8],
+    inputs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
+    let arn = inputs.get(AWS_ARN_REF_NAME).cloned().unwrap_or_default();
+    let re = Regex::new(AWS_KMS_ARN_PATTERN).expect("valid AWS ARN regex");
+    if !re.is_match(&arn) {
+        return Err(ProviderError::InvalidAwsArn);
+    }
+    let rsa_present = inputs
+        .get(RSA_PUB_KEY_REF_NAME)
+        .is_some_and(|v| !v.is_empty());
+    if rsa_present {
+        let mut reference = bind_offline_rsa(sk_bytes, inputs, &[AWS_ARN_REF_NAME])?;
+        reference.insert(
+            AWS_ALG_REF_NAME.to_string(),
+            AWS_KMS_ASYM_ALGO.as_bytes().to_vec(),
+        );
+        Ok(reference)
+    } else {
+        let (sealed, algorithm) = cloud_kms::aws_kms_encrypt(sk_bytes, &arn)?;
+        let mut reference = BTreeMap::new();
+        reference.insert(AWS_ARN_REF_NAME.to_string(), arn.into_bytes());
+        reference.insert(AWS_ALG_REF_NAME.to_string(), algorithm.into_bytes());
+        reference.insert(SEALED_SECRET_KEY_REF_NAME.to_string(), sealed);
+        Ok(reference)
+    }
+}
+
+fn bind_with_gcp(
+    sk_bytes: &[u8],
+    inputs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
+    let resource_name = inputs
+        .get(GCP_RESOURCE_NAME_REF)
+        .cloned()
+        .unwrap_or_default();
+    let rsa_present = inputs
+        .get(RSA_PUB_KEY_REF_NAME)
+        .is_some_and(|v| !v.is_empty());
+    let symmetric_algo = !rsa_present;
+    if !is_valid_gcp_resource_name(&resource_name, symmetric_algo) {
+        return Err(ProviderError::InvalidGcpResourceName);
+    }
+    let (sealed, mut reference) = if symmetric_algo {
+        (
+            cloud_kms::gcp_kms_encrypt_default(&resource_name, sk_bytes)?,
+            BTreeMap::new(),
+        )
+    } else {
+        let reference = bind_offline_rsa(sk_bytes, inputs, &[GCP_RESOURCE_NAME_REF])?;
+        let sealed = reference[SEALED_SECRET_KEY_REF_NAME].clone();
+        (sealed, reference)
+    };
+    reference.insert(
+        GCP_RESOURCE_NAME_REF.to_string(),
+        resource_name.into_bytes(),
+    );
+    reference.insert(SEALED_SECRET_KEY_REF_NAME.to_string(), sealed);
+    reference.insert(
+        GCP_SYMM_ALGO_REF.to_string(),
+        vec![if symmetric_algo { 1 } else { 0 }],
+    );
+    Ok(reference)
+}
+
+fn bind_with_azure(
+    sk_bytes: &[u8],
+    inputs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
+    let vault_url = inputs.get(AZURE_VAULT_URL_REF).cloned().unwrap_or_default();
+    let re = Regex::new(AZURE_KEY_VAULT_URL_PATTERN).expect("valid Azure URL regex");
+    if !re.is_match(&vault_url) {
+        return Err(ProviderError::Message(format!(
+            "invalid Azure Key Vault URL: {vault_url}"
+        )));
+    }
+    let key_name = inputs.get(AZURE_KEY_NAME_REF).cloned().unwrap_or_default();
+    let key_version = inputs
+        .get(AZURE_KEY_VERSION_REF)
+        .cloned()
+        .unwrap_or_default();
+    if vault_url.is_empty() || key_name.is_empty() {
+        return Err(ProviderError::Message(format!(
+            "missing required inputs: {AZURE_VAULT_URL_REF} and {AZURE_KEY_NAME_REF}"
+        )));
+    }
+    let rsa_present = inputs
+        .get(RSA_PUB_KEY_REF_NAME)
+        .is_some_and(|v| !v.is_empty());
+    let sealed = if rsa_present {
+        bind_offline_rsa(sk_bytes, inputs, &[])?[SEALED_SECRET_KEY_REF_NAME].clone()
+    } else {
+        cloud_kms::azure_kms_encrypt_default(&vault_url, &key_name, &key_version, sk_bytes)?
+    };
+    let mut reference = BTreeMap::new();
+    reference.insert(AZURE_VAULT_URL_REF.to_string(), vault_url.into_bytes());
+    reference.insert(AZURE_KEY_NAME_REF.to_string(), key_name.into_bytes());
+    if !key_version.is_empty() {
+        reference.insert(AZURE_KEY_VERSION_REF.to_string(), key_version.into_bytes());
+    }
+    reference.insert(SEALED_SECRET_KEY_REF_NAME.to_string(), sealed);
+    Ok(reference)
+}
+
+fn is_valid_gcp_resource_name(resource_path: &str, symmetric_algo: bool) -> bool {
+    resource_path.starts_with("projects/")
+        && resource_path.contains("locations/")
+        && resource_path.contains("keyRings/")
+        && resource_path.contains("cryptoKeys/")
+        && (symmetric_algo != resource_path.contains("cryptoKeyVersions/"))
+}
+
+fn bind(
+    provider_id: &str,
+    sk_bytes: &[u8],
+    inputs: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
+    match provider_id {
+        PASSWORD_PROVIDER_ID => bind_with_password(sk_bytes, inputs),
+        AWS_PROVIDER_ID => bind_with_aws(sk_bytes, inputs),
+        GCP_PROVIDER_ID => bind_with_gcp(sk_bytes, inputs),
+        AZURE_PROVIDER_ID => bind_with_azure(sk_bytes, inputs),
+        _ => Err(ProviderError::Message(format!(
+            "unknown environment provider: {provider_id}"
+        ))),
+    }
+}
+
+fn reference_str<'a>(reference: &'a BTreeMap<String, Vec<u8>>, key: &str) -> &'a [u8] {
+    reference.get(key).map(Vec::as_slice).unwrap_or(&[])
+}
+
+fn unbind_aws(reference: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, ProviderError> {
+    let arn = String::from_utf8_lossy(reference_str(reference, AWS_ARN_REF_NAME)).into_owned();
+    let re = Regex::new(AWS_KMS_ARN_PATTERN).expect("valid AWS ARN regex");
+    if !re.is_match(&arn) {
+        return Err(ProviderError::InvalidAwsArn);
+    }
+    let sealed = reference_str(reference, SEALED_SECRET_KEY_REF_NAME);
+    if sealed.is_empty() {
+        return Err(ProviderError::InvalidSealedSecretKeyRef);
+    }
+    let algorithm =
+        String::from_utf8_lossy(reference_str(reference, AWS_ALG_REF_NAME)).into_owned();
+    if algorithm.is_empty() {
+        return Err(ProviderError::InvalidAwsAlgorithm);
+    }
+    cloud_kms::aws_kms_decrypt(sealed, &arn, &algorithm)
+}
+
+fn unbind_gcp(reference: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, ProviderError> {
+    let Some(sym) = reference.get(GCP_SYMM_ALGO_REF) else {
+        return Err(ProviderError::InvalidGcpAlgorithm);
+    };
+    let symmetric = sym.first().is_some_and(|byte| *byte == 1);
+    let resource_name =
+        String::from_utf8_lossy(reference_str(reference, GCP_RESOURCE_NAME_REF)).into_owned();
+    if !is_valid_gcp_resource_name(&resource_name, symmetric) {
+        return Err(ProviderError::InvalidGcpResourceName);
+    }
+    let sealed = reference_str(reference, SEALED_SECRET_KEY_REF_NAME);
+    if sealed.is_empty() {
+        return Err(ProviderError::InvalidSealedSecretKeyRef);
+    }
+    cloud_kms::gcp_kms_decrypt_default(&resource_name, sealed, symmetric)
+}
+
+fn unbind_azure(reference: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, ProviderError> {
+    let vault_url =
+        String::from_utf8_lossy(reference_str(reference, AZURE_VAULT_URL_REF)).into_owned();
+    let key_name =
+        String::from_utf8_lossy(reference_str(reference, AZURE_KEY_NAME_REF)).into_owned();
+    let key_version =
+        String::from_utf8_lossy(reference_str(reference, AZURE_KEY_VERSION_REF)).into_owned();
+    let sealed = reference_str(reference, SEALED_SECRET_KEY_REF_NAME);
+    if sealed.is_empty() {
+        return Err(ProviderError::Message(
+            "sealed secret key is missing in the reference".to_string(),
+        ));
+    }
+    cloud_kms::azure_kms_decrypt_default(&vault_url, &key_name, &key_version, sealed)
+}
+
+fn unbind(
+    provider_id: &str,
+    reference: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<u8>, ProviderError> {
+    match provider_id {
+        PASSWORD_PROVIDER_ID => unbind_with_password_ref(reference, None),
+        AWS_PROVIDER_ID => unbind_aws(reference),
+        GCP_PROVIDER_ID => unbind_gcp(reference),
+        AZURE_PROVIDER_ID => unbind_azure(reference),
+        _ => Err(ProviderError::Message(format!(
+            "unknown environment provider: {provider_id}"
+        ))),
+    }
+}
+
+pub fn new_env(
+    provider_id: &str,
+    env_name: &str,
+    env_type: &str,
+    inputs: &BTreeMap<String, String>,
+    quantum_safe: bool,
+) -> Result<Environment, ProviderError> {
+    if !provider_ids().contains(&provider_id) {
+        return Err(ProviderError::Message(format!(
+            "unknown environment provider: {provider_id}"
+        )));
+    }
+    for arg in get_args(provider_id) {
+        if arg.required && inputs.get(arg.id).is_none_or(String::is_empty) {
+            return Err(ProviderError::Message(format!(
+                "missing required input: {}",
+                arg.id
+            )));
+        }
+    }
+    let (mut env, secret_key) = Environment::new(env_name, env_type, quantum_safe)?;
+    let sk_bytes = secret_key.bytes()?;
+    let reference = bind(provider_id, &sk_bytes, inputs)?;
+    if provider_ref_required(provider_id) {
+        let binding = EnvSecretBinding {
+            provider: provider_id.to_string(),
+            reference,
+        };
+        env.binding = binding.to_string_value().map_err(ProviderError::Message)?;
+    }
+    Ok(env)
+}
+
+pub fn get_secret_key_from_secret_binding(binding: &str) -> Result<SecretKey, ProviderError> {
+    if binding.is_empty() {
+        return Err(ProviderError::BindingUnspecified);
+    }
+    let esb = EnvSecretBinding::from_string_value(binding)?;
+    let secret_key_bytes = unbind(&esb.provider, &esb.reference)?;
+    let mut secret_key = SecretKey::from_bytes(&secret_key_bytes)?;
+    secret_key.restrict_serialization();
+    Ok(secret_key)
+}
+
+/// Testable password unbind using an explicit password instead of env/TTY.
+#[cfg(test)]
+pub(crate) fn unbind_password_for_test(
+    reference: &BTreeMap<String, Vec<u8>>,
+    password: &str,
+) -> Result<Vec<u8>, ProviderError> {
+    unbind_with_password_ref(reference, Some(password))
+}
+
+/// Expose binding parsing for tests and future CLI inspection.
+#[derive(Debug, Clone)]
+pub struct ParsedBinding {
+    pub provider: String,
+    pub reference: BTreeMap<String, Vec<u8>>,
+}
+
+pub fn parse_binding(binding: &str) -> Result<ParsedBinding, ProviderError> {
+    let esb = EnvSecretBinding::from_string_value(binding)?;
+    Ok(ParsedBinding {
+        provider: esb.provider,
+        reference: esb.reference,
+    })
+}
+
+pub fn encode_binding(
+    provider: &str,
+    reference: &BTreeMap<String, Vec<u8>>,
+) -> Result<String, String> {
+    EnvSecretBinding {
+        provider: provider.to_string(),
+        reference: reference.clone(),
+    }
+    .to_string_value()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Value;
+    use std::fs;
+    use std::path::Path;
+
+    #[test]
+    fn password_binding_fixture_round_trips_and_unbinds() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/parity/fixtures/corpus/environments/environments.json");
+        let fixture: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let entry = &fixture["password_user"];
+        let binding_str = entry["binding"].as_str().unwrap();
+        let parsed = parse_binding(binding_str).unwrap();
+        assert_eq!(parsed.provider, PASSWORD_PROVIDER_ID);
+        assert!(parsed.reference.contains_key(SEALED_SECRET_KEY_REF_NAME));
+        let reencoded = encode_binding(&parsed.provider, &parsed.reference).unwrap();
+        let parsed_again = parse_binding(&reencoded).unwrap();
+        assert_eq!(parsed_again.provider, parsed.provider);
+        assert_eq!(parsed_again.reference, parsed.reference);
+
+        let password = entry["password"].as_str().unwrap();
+        let sk_bytes = unbind_password_for_test(&parsed.reference, password).unwrap();
+        let mut secret_key = SecretKey::from_bytes(&sk_bytes).unwrap();
+        secret_key.restrict_serialization();
+        assert!(secret_key.to_slv_string().is_empty());
+        // Password-derived env keys use the PQ public key by default.
+        let public_key = secret_key.public_key(true).unwrap();
+        assert_eq!(
+            public_key.to_slv_string().unwrap(),
+            entry["public_key"].as_str().unwrap()
+        );
+        assert!(secret_key.is_serialization_restricted());
+        assert!(unbind_password_for_test(&parsed.reference, "wrong-password").is_err());
+    }
+}

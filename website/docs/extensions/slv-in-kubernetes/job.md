@@ -44,7 +44,7 @@ helm upgrade --install slv slv/slv-job --set jobName=my-job-$(date +%s)
 | --- | --- | --- |
 | `secretBinding` | Secret binding string for the environment. | None |
 | `k8sSecret` | Name of the Kubernetes Secret containing the `SecretKey` or `SecretBinding`. | `slv` |
-| `image` | Full image URL including tag. Tag must match the chart version. | `ghcr.io/amagioss/slv:<CHART_VERSION>` |
+| `image` | Full image URL including tag. Tag must match the chart version. | `ghcr.io/__SLV_REPOSITORY__:<CHART_VERSION>` |
 | `resource` | CPU and memory resource limits. | `250m` CPU, `250Mi` Memory |
 | `labels` | Additional labels for the deployment. | None |
 | `podLabels` | Additional labels for the pods. | None |

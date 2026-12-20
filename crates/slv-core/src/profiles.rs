@@ -1,0 +1,1143 @@
+//! Profile manager and git/HTTP remotes.
+
+use crate::commons;
+use crate::config;
+use crate::environments::{EnvManifest, Environment};
+use crate::keystore;
+use crate::settings::Settings;
+use base64::Engine;
+use chrono::{DateTime, Utc};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+use thiserror::Error;
+
+pub const PROFILES_DIR_NAME: &str = "profiles";
+pub const PROFILE_MGR_CONFIG_FILE_NAME: &str = ".profiles.yaml";
+pub const PROFILE_CONFIG_FILE_NAME: &str = ".profile.yaml";
+pub const PROFILE_DATA_DIR_NAME: &str = "data";
+pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(3600);
+pub const DEFAULT_ENV_MANIFEST_FILE_NAME: &str = "environments.yaml";
+pub const DEFAULT_SETTINGS_FILE_NAME: &str = "settings.yaml";
+pub const PROFILE_CRYPTO_KEY_NAME: &[u8] = b"slv_profiles";
+
+pub const ENV_MANIFEST_FILE_NAMES: &[&str] = &[DEFAULT_ENV_MANIFEST_FILE_NAME, "environments.yml"];
+pub const SETTINGS_FILE_NAMES: &[&str] = &[DEFAULT_SETTINGS_FILE_NAME, "settings.yml"];
+
+const CONFIG_HTTP_URL_KEY: &str = "url";
+const CONFIG_HTTP_HEADER_KEY: &str = "auth-header";
+
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum ProfileError {
+    #[error("profile path exists already")]
+    PathExistsAlready,
+    #[error("profile path does not exist")]
+    PathDoesNotExist,
+    #[error("error creating profiles home dir inside app data dir")]
+    CreatingProfilesHomeDir,
+    #[error("error initializing profile management dir")]
+    InitializingProfileManagementDir,
+    #[error("error opening profile management dir")]
+    OpeningProfileManagementDir,
+    #[error("profile not found")]
+    ProfileNotFound,
+    #[error("profile exists already")]
+    ProfileExistsAlready,
+    #[error("invalid profile name")]
+    InvalidProfileName,
+    #[error("active profile not set")]
+    NoActiveProfileSet,
+    #[error("error setting active profile")]
+    SettingActiveProfile,
+    #[error("error deleting active profile")]
+    DeletingActiveProfile,
+    #[error("remote type does not exist")]
+    RemoteTypeDoesNotExist,
+    #[error("remote setup not implemented")]
+    RemoteSetupNotImplemented,
+    #[error("remote pull not implemented")]
+    RemotePullNotImplemented,
+    #[error("remote push not supported")]
+    RemotePushNotSupported,
+    #[error("{0}")]
+    Message(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct RemoteArg {
+    pub name: &'static str,
+    pub required: bool,
+    pub sensitive: bool,
+    pub description: &'static str,
+}
+
+const HTTP_ARGS: &[RemoteArg] = &[
+    RemoteArg {
+        name: CONFIG_HTTP_URL_KEY,
+        required: true,
+        sensitive: false,
+        description: "The HTTP base URL of the remote profile",
+    },
+    RemoteArg {
+        name: CONFIG_HTTP_HEADER_KEY,
+        required: false,
+        sensitive: true,
+        description: "The header to be used as authentication for the HTTP URL. E.g. 'Authorization: Bearer <token>'",
+    },
+];
+
+const GIT_ARGS: &[RemoteArg] = &[
+    RemoteArg {
+        name: "repo",
+        required: true,
+        sensitive: false,
+        description: "Git repository URL of the remote profile",
+    },
+    RemoteArg {
+        name: "branch",
+        required: false,
+        sensitive: false,
+        description: "Git branch to be used for the remote profile",
+    },
+    RemoteArg {
+        name: "committer-email",
+        required: false,
+        sensitive: false,
+        description: "Email address to be used as the author of the commit",
+    },
+    RemoteArg {
+        name: "committer-name",
+        required: false,
+        sensitive: false,
+        description: "Name to be used as the author of the commit",
+    },
+    RemoteArg {
+        name: "username",
+        required: false,
+        sensitive: true,
+        description: "Username to authenticate with the git repository over HTTP",
+    },
+    RemoteArg {
+        name: "token",
+        required: false,
+        sensitive: true,
+        description: "Token to authenticate with the git repository over HTTP",
+    },
+    RemoteArg {
+        name: "ssh-key",
+        required: false,
+        sensitive: true,
+        description: "Path to the SSH private key file to authenticate with the git repository over SSH",
+    },
+];
+
+pub fn list_remote_names() -> Vec<&'static str> {
+    vec!["git", "http"]
+}
+
+pub fn get_remote_type_args(name: &str) -> &'static [RemoteArg] {
+    match name {
+        "git" => GIT_ARGS,
+        "http" => HTTP_ARGS,
+        _ => &[],
+    }
+}
+
+/// Go `time.Duration.String()` formatting for common values.
+pub fn format_go_duration(duration: Duration) -> String {
+    let total_nanos = duration.as_nanos();
+    if total_nanos == 0 {
+        return "0s".to_string();
+    }
+    let mut out = String::new();
+    let mut remaining = total_nanos;
+    let hours = remaining / 3_600_000_000_000;
+    remaining %= 3_600_000_000_000;
+    let minutes = remaining / 60_000_000_000;
+    remaining %= 60_000_000_000;
+    let seconds = remaining / 1_000_000_000;
+    remaining %= 1_000_000_000;
+    if hours > 0 {
+        out.push_str(&format!("{hours}h"));
+    }
+    if minutes > 0 || hours > 0 {
+        out.push_str(&format!("{minutes}m"));
+    }
+    if remaining == 0 {
+        out.push_str(&format!("{seconds}s"));
+    } else if seconds > 0 || hours > 0 || minutes > 0 {
+        out.push_str(&format!("{seconds}.{remaining:09}s"));
+    } else {
+        out.push_str(&format!("{remaining}ns"));
+    }
+    out
+}
+
+pub fn parse_go_duration(value: &str) -> Result<Duration, String> {
+    if value == "0" || value == "0s" {
+        return Ok(Duration::ZERO);
+    }
+    let mut total = 0f64;
+    let mut number = String::new();
+    let mut unit = String::new();
+    let chars = value.chars().peekable();
+    for ch in chars {
+        if ch.is_ascii_digit() || ch == '.' {
+            if !unit.is_empty() {
+                total += number
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid duration: {value}"))?
+                    * unit_multiplier(&unit).ok_or_else(|| format!("invalid duration: {value}"))?;
+                number.clear();
+                unit.clear();
+            }
+            number.push(ch);
+        } else {
+            unit.push(ch);
+        }
+    }
+    if !number.is_empty() {
+        total += number
+            .parse::<f64>()
+            .map_err(|_| format!("invalid duration: {value}"))?
+            * unit_multiplier(&unit).ok_or_else(|| format!("invalid duration: {value}"))?;
+    }
+    Ok(Duration::from_secs_f64(total))
+}
+
+fn unit_multiplier(unit: &str) -> Option<f64> {
+    Some(match unit {
+        "ns" => 1e-9,
+        "us" | "µs" => 1e-6,
+        "ms" => 1e-3,
+        "s" => 1.0,
+        "m" => 60.0,
+        "h" => 3600.0,
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Debug)]
+struct ProfileConfig {
+    file: String,
+    remote_type: String,
+    read_only: bool,
+    synced_at: DateTime<Utc>,
+    sync_interval: Duration,
+    config: BTreeMap<String, String>,
+    decrypted: bool,
+}
+
+static PROFILE_CONFIG_CACHE: Mutex<BTreeMap<String, ProfileConfig>> = Mutex::new(BTreeMap::new());
+static PROFILE_CRYPTO_KEY: Mutex<Option<xipher::SecretKey>> = Mutex::new(None);
+static PROFILE_LOADED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static PROFILE_MANAGER_LIST: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
+
+fn cache_profile_config(config: &ProfileConfig) {
+    PROFILE_CONFIG_CACHE
+        .lock()
+        .expect("profile config cache lock")
+        .insert(config.file.clone(), config.clone());
+}
+
+fn get_cached_profile_config(file: &str) -> Result<ProfileConfig, ProfileError> {
+    if let Some(config) = PROFILE_CONFIG_CACHE
+        .lock()
+        .expect("profile config cache lock")
+        .get(file)
+        .cloned()
+    {
+        return Ok(config);
+    }
+    let config = ProfileConfig::load(file)?;
+    cache_profile_config(&config);
+    Ok(config)
+}
+
+fn invalidate_profile_cache(profile_dir: &Path, file: &str) {
+    let key = profile_dir.to_string_lossy().into_owned();
+    PROFILE_LOADED
+        .lock()
+        .expect("profile loaded cache lock")
+        .remove(&key);
+    PROFILE_CONFIG_CACHE
+        .lock()
+        .expect("profile config cache lock")
+        .remove(file);
+}
+
+impl ProfileConfig {
+    fn load(path: &str) -> Result<Self, ProfileError> {
+        let root = commons::read_yaml_value(path).map_err(ProfileError::Message)?;
+        let obj = root
+            .as_object()
+            .ok_or_else(|| ProfileError::Message("invalid profile config".to_string()))?;
+        let remote_type = obj
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let read_only = obj
+            .get("readOnly")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let synced_at_str = obj.get("syncedAt").and_then(Value::as_str).unwrap_or("");
+        let synced_at = DateTime::parse_from_rfc3339(synced_at_str)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+        let interval_str = obj
+            .get("syncInterval")
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .unwrap_or_else(|| v.to_string())
+            })
+            .unwrap_or_else(|| format_go_duration(DEFAULT_SYNC_INTERVAL));
+        let sync_interval = parse_go_duration(&interval_str).unwrap_or(DEFAULT_SYNC_INTERVAL);
+        let mut config = BTreeMap::new();
+        if let Some(Value::Object(map)) = obj.get("config") {
+            for (key, value) in map {
+                if let Some(text) = value.as_str() {
+                    config.insert(key.clone(), text.to_string());
+                }
+            }
+        }
+        Ok(Self {
+            file: path.to_string(),
+            remote_type,
+            read_only,
+            synced_at,
+            sync_interval,
+            config,
+            decrypted: false,
+        })
+    }
+
+    fn sensitive_arg_names(&self) -> Vec<&'static str> {
+        get_remote_type_args(&self.remote_type)
+            .iter()
+            .filter(|arg| arg.sensitive)
+            .map(|arg| arg.name)
+            .collect()
+    }
+
+    fn has_sensitive_values(&self) -> bool {
+        self.sensitive_arg_names().iter().any(|name| {
+            self.config
+                .get(*name)
+                .is_some_and(|value| !value.is_empty())
+        })
+    }
+
+    fn decrypt(&mut self) -> Result<(), ProfileError> {
+        self.decrypt_with_key(None)
+    }
+
+    fn decrypt_with_key(
+        &mut self,
+        explicit_key: Option<&xipher::SecretKey>,
+    ) -> Result<(), ProfileError> {
+        if self.decrypted {
+            return Ok(());
+        }
+        if !self.has_sensitive_values() {
+            self.decrypted = true;
+            return Ok(());
+        }
+        let owned_key;
+        let sk = match explicit_key {
+            Some(key) => key,
+            None => {
+                owned_key = get_crypto_key()?;
+                &owned_key
+            }
+        };
+        for arg in get_remote_type_args(&self.remote_type) {
+            if !arg.sensitive {
+                continue;
+            }
+            if let Some(value) = self.config.get(arg.name).cloned() {
+                if value.is_empty() {
+                    continue;
+                }
+                let ciphertext = base64::engine::general_purpose::STANDARD
+                    .decode(&value)
+                    .map_err(|e| ProfileError::Message(e.to_string()))?;
+                let plain = sk
+                    .decrypt(&ciphertext)
+                    .map_err(|e| ProfileError::Message(e.to_string()))?;
+                self.config.insert(
+                    arg.name.to_string(),
+                    String::from_utf8_lossy(&plain).into_owned(),
+                );
+            }
+        }
+        self.decrypted = true;
+        Ok(())
+    }
+
+    fn write(&mut self) -> Result<(), ProfileError> {
+        self.write_with_key(None)
+    }
+
+    fn write_with_key(
+        &mut self,
+        explicit_key: Option<&xipher::SecretKey>,
+    ) -> Result<(), ProfileError> {
+        self.synced_at = Utc::now();
+        let mut plain_map = BTreeMap::new();
+        if self.decrypted && self.has_sensitive_values() {
+            let owned_key;
+            let sk = match explicit_key {
+                Some(key) => key,
+                None => {
+                    owned_key = get_crypto_key()?;
+                    &owned_key
+                }
+            };
+            for arg in get_remote_type_args(&self.remote_type) {
+                if !arg.sensitive {
+                    continue;
+                }
+                if let Some(value) = self.config.get(arg.name).cloned() {
+                    if value.is_empty() {
+                        continue;
+                    }
+                    plain_map.insert(arg.name.to_string(), value.clone());
+                    let ciphertext = sk
+                        .encrypt(value.as_bytes(), true, false)
+                        .map_err(|e| ProfileError::Message(e.to_string()))?;
+                    self.config.insert(
+                        arg.name.to_string(),
+                        base64::engine::general_purpose::STANDARD.encode(ciphertext),
+                    );
+                }
+            }
+        }
+        let mut root = Map::new();
+        root.insert("type".to_string(), Value::String(self.remote_type.clone()));
+        root.insert("readOnly".to_string(), Value::Bool(self.read_only));
+        root.insert(
+            "syncedAt".to_string(),
+            Value::String(
+                self.synced_at
+                    .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true),
+            ),
+        );
+        root.insert(
+            "syncInterval".to_string(),
+            Value::String(format_go_duration(self.sync_interval)),
+        );
+        let mut config_map = Map::new();
+        for (key, value) in &self.config {
+            config_map.insert(key.clone(), Value::String(value.clone()));
+        }
+        root.insert("config".to_string(), Value::Object(config_map));
+        let result =
+            commons::write_to_yaml(&self.file, &Value::Object(root)).map_err(ProfileError::Message);
+        for (key, value) in plain_map {
+            self.config.insert(key, value);
+        }
+        if result.is_ok() {
+            cache_profile_config(self);
+        }
+        result
+    }
+}
+
+fn get_crypto_key() -> Result<xipher::SecretKey, ProfileError> {
+    let mut cached = PROFILE_CRYPTO_KEY
+        .lock()
+        .expect("profile crypto key cache lock");
+    if let Some(sk) = cached.as_ref() {
+        return Ok(sk.clone());
+    }
+    let sk = match keystore::get(PROFILE_CRYPTO_KEY_NAME, true) {
+        Ok(sk_bytes) => xipher::SecretKey::parse_secret_key(&sk_bytes).map_err(|e| {
+            ProfileError::Message(format!("error creating secret key from bytes: {e}"))
+        })?,
+        Err(err) if err == keystore::ERR_NOT_FOUND => {
+            let sk = xipher::SecretKey::new().map_err(|e| {
+                ProfileError::Message(format!("error creating new secret key: {e}"))
+            })?;
+            let sk_bytes = sk.bytes().map_err(|e| {
+                ProfileError::Message(format!("error getting secret key bytes: {e}"))
+            })?;
+            keystore::put(PROFILE_CRYPTO_KEY_NAME, &sk_bytes, true).map_err(|e| {
+                ProfileError::Message(format!("error saving secret key to keystore: {e}"))
+            })?;
+            sk
+        }
+        Err(err) => {
+            return Err(ProfileError::Message(format!(
+                "error getting secret key from keystore: {err}"
+            )));
+        }
+    };
+    *cached = Some(sk.clone());
+    Ok(sk)
+}
+
+fn compare_and_write_file(file_path: &Path, data: &[u8]) -> Result<(), String> {
+    if commons::file_exists(file_path) {
+        let content = fs::read(file_path).map_err(|e| format!("failed to read file: {e}"))?;
+        if content == data {
+            return Ok(());
+        }
+    }
+    fs::write(file_path, data).map_err(|e| format!("failed to write environments manifest: {e}"))
+}
+
+fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
+    let url = cfg
+        .get(CONFIG_HTTP_URL_KEY)
+        .map(|s| s.trim_end_matches('/').to_string())
+        .unwrap_or_default();
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        return Err(format!("invalid HTTP URL: {url}"));
+    }
+    let mut headers: Vec<(String, String)> = vec![("User-Agent".to_string(), config::user_agent())];
+    if let Some(header) = cfg.get(CONFIG_HTTP_HEADER_KEY)
+        && !header.is_empty()
+    {
+        let parts: Vec<&str> = header.splitn(2, ':').collect();
+        if parts.len() != 2 {
+            return Err(format!("invalid header format: {header}"));
+        }
+        headers.push((parts[0].trim().to_string(), parts[1].trim().to_string()));
+    }
+    let mut environment_bytes = Vec::new();
+    let mut env_manifest_file = String::new();
+    for name in ENV_MANIFEST_FILE_NAMES {
+        let bytes = commons::get_url_contents(&format!("{url}/{name}"), &headers)
+            .map_err(|e| format!("failed to get environments manifest: {e}"))?;
+        if !bytes.is_empty() {
+            environment_bytes = bytes;
+            env_manifest_file = (*name).to_string();
+            break;
+        }
+    }
+    let mut settings_bytes = Vec::new();
+    let mut settings_file = String::new();
+    for name in SETTINGS_FILE_NAMES {
+        let bytes = commons::get_url_contents(&format!("{url}/{name}"), &headers)
+            .map_err(|e| format!("failed to get settings manifest: {e}"))?;
+        if !bytes.is_empty() {
+            settings_bytes = bytes;
+            settings_file = (*name).to_string();
+            break;
+        }
+    }
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create profile directory: {e}"))?;
+    if !environment_bytes.is_empty() {
+        compare_and_write_file(&Path::new(dir).join(&env_manifest_file), &environment_bytes)
+            .map_err(|e| format!("failed to write environments manifest: {e}"))?;
+    }
+    if !settings_bytes.is_empty() {
+        compare_and_write_file(&Path::new(dir).join(&settings_file), &settings_bytes)
+            .map_err(|e| format!("failed to write settings manifest: {e}"))?;
+    }
+    Ok(())
+}
+
+fn http_setup(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("failed to create profile data directory: {e}"))?;
+    if let Err(err) = http_pull(dir, cfg) {
+        let _ = fs::remove_dir_all(dir);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn profiles_root() -> PathBuf {
+    Path::new(&config::get_app_data_dir()).join(PROFILES_DIR_NAME)
+}
+
+fn manager_config_path() -> PathBuf {
+    profiles_root().join(PROFILE_MGR_CONFIG_FILE_NAME)
+}
+
+fn init_profile_manager() -> Result<(), ProfileError> {
+    let mut cached = PROFILE_MANAGER_LIST
+        .lock()
+        .expect("profile manager cache lock");
+    if cached.is_some() {
+        return Ok(());
+    }
+    let root = profiles_root();
+    if !root.exists() {
+        fs::create_dir_all(&root).map_err(|_| ProfileError::CreatingProfilesHomeDir)?;
+    } else if !root.is_dir() {
+        return Err(ProfileError::InitializingProfileManagementDir);
+    }
+    let entries = fs::read_dir(&root).map_err(|_| ProfileError::OpeningProfileManagementDir)?;
+    let mut names = BTreeSet::new();
+    for entry in entries {
+        let entry = entry.map_err(|_| ProfileError::OpeningProfileManagementDir)?;
+        let path = entry.path();
+        if path.is_dir() {
+            if path.join(PROFILE_CONFIG_FILE_NAME).is_file() {
+                if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+                    names.insert(name.to_string());
+                }
+            } else {
+                fs::remove_dir_all(&path).map_err(|e| {
+                    ProfileError::Message(format!("error removing invalid profile directory: {e}"))
+                })?;
+            }
+        }
+    }
+    let cfg_path = manager_config_path();
+    if !cfg_path.exists() {
+        let mut root_obj = Map::new();
+        root_obj.insert("active".to_string(), Value::String(String::new()));
+        commons::write_to_yaml(&cfg_path, &Value::Object(root_obj)).map_err(|e| {
+            ProfileError::Message(format!("error creating profile manager config file: {e}"))
+        })?;
+    }
+    *cached = Some(names);
+    Ok(())
+}
+
+fn read_active_profile_name() -> Result<String, ProfileError> {
+    let path = manager_config_path();
+    if !commons::file_exists(&path) {
+        return Ok(String::new());
+    }
+    let root = commons::read_yaml_value(&path).map_err(|e| {
+        ProfileError::Message(format!("error reading profile manager config file: {e}"))
+    })?;
+    Ok(root
+        .get("active")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string())
+}
+
+fn write_active_profile_name(name: &str) -> Result<(), ProfileError> {
+    let mut root = Map::new();
+    root.insert("active".to_string(), Value::String(name.to_string()));
+    commons::write_to_yaml(manager_config_path(), &Value::Object(root))
+        .map_err(|_| ProfileError::SettingActiveProfile)
+}
+
+pub fn list() -> Result<Vec<String>, ProfileError> {
+    init_profile_manager()?;
+    Ok(PROFILE_MANAGER_LIST
+        .lock()
+        .expect("profile manager cache lock")
+        .as_ref()
+        .map(|names| names.iter().cloned().collect())
+        .unwrap_or_default())
+}
+
+pub struct Profile {
+    name: String,
+    dir: PathBuf,
+    data_dir: PathBuf,
+}
+
+impl Profile {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    fn config_file(&self) -> String {
+        self.dir
+            .join(PROFILE_CONFIG_FILE_NAME)
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn get_config(&self) -> Result<ProfileConfig, ProfileError> {
+        get_cached_profile_config(&self.config_file())
+    }
+
+    fn pull_with_config(&self, config: &mut ProfileConfig) -> Result<(), ProfileError> {
+        let result = match config.remote_type.as_str() {
+            "http" => {
+                if commons::dir_exists(&self.data_dir) {
+                    http_pull(self.data_dir.to_str().unwrap_or(""), &config.config)
+                } else {
+                    http_setup(self.data_dir.to_str().unwrap_or(""), &config.config)
+                }
+            }
+            "git" => {
+                if commons::dir_exists(&self.data_dir) {
+                    crate::git_profile::pull(self.data_dir.to_str().unwrap_or(""), &config.config)
+                } else {
+                    crate::git_profile::setup(self.data_dir.to_str().unwrap_or(""), &config.config)
+                }
+            }
+            _ => return Err(ProfileError::RemoteTypeDoesNotExist),
+        };
+        match result {
+            Ok(()) => {
+                config.write()?;
+                Ok(())
+            }
+            Err(err) => Err(ProfileError::Message(err)),
+        }
+    }
+
+    pub fn pull(&mut self) -> Result<(), ProfileError> {
+        let mut config = self.get_config()?;
+        if !matches!(config.remote_type.as_str(), "http" | "git") {
+            return Err(ProfileError::RemoteTypeDoesNotExist);
+        }
+        config.decrypt()?;
+        self.pull_with_config(&mut config)
+    }
+
+    fn pull_on_due(&mut self) -> Result<(), ProfileError> {
+        let mut config = self.get_config()?;
+        let interval =
+            chrono::Duration::from_std(config.sync_interval).unwrap_or(chrono::Duration::MAX);
+        if commons::dir_exists(&self.data_dir)
+            && chrono::Utc::now().signed_duration_since(config.synced_at) < interval
+        {
+            return Ok(());
+        }
+        config.decrypt()?;
+        self.pull_with_config(&mut config)
+    }
+
+    pub fn is_push_supported(&self) -> bool {
+        self.get_config()
+            .map(|config| config.remote_type == "git" && !config.read_only)
+            .unwrap_or(false)
+    }
+
+    pub fn push(&mut self, note: &str) -> Result<(), ProfileError> {
+        let mut config = self.get_config()?;
+        if config.read_only || config.remote_type != "git" {
+            return Err(ProfileError::RemotePushNotSupported);
+        }
+        config.decrypt()?;
+        crate::git_profile::push(self.data_dir.to_str().unwrap_or(""), &config.config, note)
+            .map_err(ProfileError::Message)?;
+        config.write()?;
+        Ok(())
+    }
+
+    fn get_env_manifest(&self) -> Result<EnvManifest, ProfileError> {
+        if !commons::dir_exists(&self.data_dir) {
+            return Err(ProfileError::Message(
+                "profile data directory not found".to_string(),
+            ));
+        }
+        for name in ENV_MANIFEST_FILE_NAMES {
+            let path = self.data_dir.join(name);
+            if commons::file_exists(&path) {
+                return EnvManifest::get_manifest(path.to_str().unwrap_or(""))
+                    .map_err(|e| ProfileError::Message(e.to_string()));
+            }
+        }
+        EnvManifest::new_manifest(
+            self.data_dir
+                .join(DEFAULT_ENV_MANIFEST_FILE_NAME)
+                .to_str()
+                .unwrap_or(""),
+        )
+        .map_err(|e| ProfileError::Message(e.to_string()))
+    }
+
+    pub fn get_root(&self) -> Result<Option<Environment>, ProfileError> {
+        let manifest = self.get_env_manifest()?;
+        Ok(manifest.get_root().cloned())
+    }
+
+    pub fn list_envs(&self) -> Result<Vec<Environment>, ProfileError> {
+        let manifest = self.get_env_manifest()?;
+        Ok(manifest.list_envs().into_iter().cloned().collect())
+    }
+
+    pub fn get_env(&self, id: &str) -> Result<Option<Environment>, ProfileError> {
+        let manifest = self.get_env_manifest()?;
+        Ok(manifest.get_env(id).cloned())
+    }
+
+    pub fn search_envs(&self, queries: &[&str]) -> Result<Vec<Environment>, ProfileError> {
+        let manifest = self.get_env_manifest()?;
+        Ok(manifest.search_envs(queries).into_iter().cloned().collect())
+    }
+
+    pub fn get_settings(&self) -> Result<Settings, ProfileError> {
+        if commons::dir_exists(&self.data_dir) {
+            for name in SETTINGS_FILE_NAMES {
+                let path = self.data_dir.join(name);
+                if commons::file_exists(&path) {
+                    return Settings::get_manifest(path.to_str().unwrap_or(""))
+                        .map_err(ProfileError::Message);
+                }
+            }
+        }
+        Settings::new_manifest(
+            self.data_dir
+                .join(DEFAULT_SETTINGS_FILE_NAME)
+                .to_str()
+                .unwrap_or(""),
+        )
+        .map_err(ProfileError::Message)
+    }
+
+    fn get_env_manifest_to_write(&mut self) -> Result<EnvManifest, ProfileError> {
+        if !self.is_push_supported() {
+            return Err(ProfileError::RemotePushNotSupported);
+        }
+        self.pull()?;
+        self.get_env_manifest()
+    }
+
+    fn push_and_undo_on_error(&mut self, note: &str) -> Result<(), ProfileError> {
+        if let Err(err) = self.push(note) {
+            if self.data_dir.exists()
+                && let Err(remove_err) = fs::remove_dir_all(&self.data_dir)
+            {
+                return Err(ProfileError::Message(remove_err.to_string()));
+            }
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub fn put_env(&mut self, env: Environment) -> Result<(), ProfileError> {
+        let mut manifest = self.get_env_manifest_to_write()?;
+        manifest
+            .put_env(env.clone())
+            .map_err(|e| ProfileError::Message(e.to_string()))?;
+        self.push_and_undo_on_error(&format!(
+            "Adding environment: {} [{}]",
+            env.public_key, env.name
+        ))
+    }
+
+    pub fn set_root(&mut self, env: Environment) -> Result<(), ProfileError> {
+        let mut manifest = self.get_env_manifest_to_write()?;
+        let note = format!(
+            "Setting root environment: {} [{}]",
+            env.public_key, env.name
+        );
+        manifest
+            .set_root(env)
+            .map_err(|e| ProfileError::Message(e.to_string()))?;
+        self.push_and_undo_on_error(&note)
+    }
+
+    pub fn delete_env(&mut self, id: &str) -> Result<Environment, ProfileError> {
+        let mut manifest = self.get_env_manifest_to_write()?;
+        let env = manifest
+            .delete_env(id)
+            .map_err(|e| ProfileError::Message(e.to_string()))?;
+        self.push_and_undo_on_error(&format!(
+            "Removing environment: {} [{}]",
+            env.public_key, env.name
+        ))?;
+        Ok(env)
+    }
+}
+
+pub fn new(
+    profile_name: &str,
+    remote_type: &str,
+    read_only: bool,
+    update_interval: Duration,
+    remote_config: BTreeMap<String, String>,
+) -> Result<(), ProfileError> {
+    if profile_name.is_empty() {
+        return Err(ProfileError::InvalidProfileName);
+    }
+    init_profile_manager()?;
+    let dir = profiles_root().join(profile_name);
+    let already_known = PROFILE_MANAGER_LIST
+        .lock()
+        .expect("profile manager cache lock")
+        .as_ref()
+        .is_some_and(|names| names.contains(profile_name));
+    if dir.exists() || already_known {
+        return Err(ProfileError::ProfileExistsAlready);
+    }
+    invalidate_profile_cache(&dir, &dir.join(PROFILE_CONFIG_FILE_NAME).to_string_lossy());
+    if get_remote_type_args(remote_type).is_empty() {
+        return Err(ProfileError::RemoteTypeDoesNotExist);
+    }
+    fs::create_dir_all(&dir)
+        .map_err(|e| ProfileError::Message(format!("error creating profile dir: {e}")))?;
+    let data_dir = dir.join(PROFILE_DATA_DIR_NAME);
+    let setup_result = match remote_type {
+        "http" => http_setup(data_dir.to_str().unwrap_or(""), &remote_config),
+        "git" => crate::git_profile::setup(data_dir.to_str().unwrap_or(""), &remote_config),
+        _ => Err("remote setup not implemented".to_string()),
+    };
+    if let Err(err) = setup_result {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(ProfileError::Message(err));
+    }
+    let mut config = ProfileConfig {
+        file: dir
+            .join(PROFILE_CONFIG_FILE_NAME)
+            .to_str()
+            .unwrap_or("")
+            .to_string(),
+        remote_type: remote_type.to_string(),
+        read_only,
+        synced_at: Utc::now(),
+        sync_interval: update_interval,
+        config: remote_config,
+        decrypted: true,
+    };
+    if let Err(err) = config.write() {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(err);
+    }
+    PROFILE_MANAGER_LIST
+        .lock()
+        .expect("profile manager cache lock")
+        .get_or_insert_with(BTreeSet::new)
+        .insert(profile_name.to_string());
+    if read_active_profile_name()?.is_empty() {
+        set_active_profile(profile_name)?;
+    }
+    Ok(())
+}
+
+pub fn get(profile_name: &str) -> Result<Profile, ProfileError> {
+    init_profile_manager()?;
+    let dir = profiles_root().join(profile_name);
+    if !dir.exists() {
+        return Err(ProfileError::PathDoesNotExist);
+    }
+    let data_dir = dir.join(PROFILE_DATA_DIR_NAME);
+    let profile = Profile {
+        name: profile_name.to_string(),
+        dir,
+        data_dir,
+    };
+    let loaded_key = profile.dir.to_string_lossy().into_owned();
+    let already_loaded = PROFILE_LOADED
+        .lock()
+        .expect("profile loaded cache lock")
+        .contains(&loaded_key);
+    if !already_loaded {
+        let _ = profile.get_config()?;
+        let mut profile = profile;
+        profile.pull_on_due()?;
+        PROFILE_LOADED
+            .lock()
+            .expect("profile loaded cache lock")
+            .insert(loaded_key);
+        return Ok(profile);
+    }
+    Ok(profile)
+}
+
+pub fn set_active_profile(profile_name: &str) -> Result<(), ProfileError> {
+    if profile_name.is_empty() {
+        return Err(ProfileError::InvalidProfileName);
+    }
+    init_profile_manager()?;
+    let known = PROFILE_MANAGER_LIST
+        .lock()
+        .expect("profile manager cache lock")
+        .as_ref()
+        .is_some_and(|names| names.contains(profile_name));
+    if !known {
+        return Err(ProfileError::ProfileNotFound);
+    }
+    write_active_profile_name(profile_name)
+}
+
+pub fn get_active_profile_name() -> Result<String, ProfileError> {
+    init_profile_manager()?;
+    let active = read_active_profile_name()?;
+    if active.is_empty() {
+        return Err(ProfileError::NoActiveProfileSet);
+    }
+    Ok(active)
+}
+
+pub fn get_active_profile() -> Result<Profile, ProfileError> {
+    init_profile_manager()?;
+    let active = read_active_profile_name()?;
+    if active.is_empty() {
+        return Err(ProfileError::NoActiveProfileSet);
+    }
+    let profile = get(&active)?;
+    Ok(profile)
+}
+
+pub fn delete(profile_name: &str) -> Result<(), ProfileError> {
+    if profile_name.is_empty() {
+        return Err(ProfileError::InvalidProfileName);
+    }
+    init_profile_manager()?;
+    let dir = profiles_root().join(profile_name);
+    if !dir.exists() {
+        return Err(ProfileError::ProfileNotFound);
+    }
+    if read_active_profile_name()? == profile_name {
+        return Err(ProfileError::DeletingActiveProfile);
+    }
+    invalidate_profile_cache(&dir, &dir.join(PROFILE_CONFIG_FILE_NAME).to_string_lossy());
+    fs::remove_dir_all(&dir).map_err(|e| ProfileError::Message(e.to_string()))?;
+    if let Some(names) = PROFILE_MANAGER_LIST
+        .lock()
+        .expect("profile manager cache lock")
+        .as_mut()
+    {
+        names.remove(profile_name);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn go_duration_format_round_trip() {
+        for (duration, text) in [
+            (Duration::from_secs(0), "0s"),
+            (Duration::from_secs(3600), "1h0m0s"),
+            (Duration::from_secs(90), "1m30s"),
+            (Duration::from_secs(45), "45s"),
+        ] {
+            assert_eq!(format_go_duration(duration), text);
+            assert_eq!(parse_go_duration(text).unwrap(), duration);
+        }
+    }
+
+    #[test]
+    fn http_pull_fetches_manifests_and_settings() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buffer = [0u8; 2048];
+                let n = stream.read(&mut buffer).unwrap();
+                let request = String::from_utf8_lossy(&buffer[..n]);
+                let body = if request.contains("/environments.yaml") {
+                    "root:\n    publicKey: test\n    name: root\n    type: user\n"
+                } else {
+                    "allowChanges: true\n"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = BTreeMap::new();
+        cfg.insert(CONFIG_HTTP_URL_KEY.to_string(), format!("http://{}", addr));
+        http_setup(temp.path().to_str().unwrap(), &cfg).unwrap();
+        server.join().unwrap();
+        let manifest =
+            EnvManifest::get_manifest(temp.path().join("environments.yaml").to_str().unwrap())
+                .unwrap();
+        assert_eq!(manifest.get_root().unwrap().name, "root");
+        let settings =
+            Settings::get_manifest(temp.path().join("settings.yaml").to_str().unwrap()).unwrap();
+        assert!(settings.allow_changes);
+    }
+
+    #[test]
+    fn profile_config_sensitive_values_encrypt_and_decrypt() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join(".profile.yaml");
+        let sk = xipher::SecretKey::new().unwrap();
+        let mut config = ProfileConfig {
+            file: file.to_str().unwrap().to_string(),
+            remote_type: "http".to_string(),
+            read_only: false,
+            synced_at: Utc::now(),
+            sync_interval: DEFAULT_SYNC_INTERVAL,
+            config: {
+                let mut map = BTreeMap::new();
+                map.insert(
+                    CONFIG_HTTP_URL_KEY.to_string(),
+                    "http://example.test".to_string(),
+                );
+                map.insert(
+                    CONFIG_HTTP_HEADER_KEY.to_string(),
+                    "Authorization: Bearer token".to_string(),
+                );
+                map
+            },
+            decrypted: true,
+        };
+        config.write_with_key(Some(&sk)).unwrap();
+        let yaml = commons::read_yaml_value(&file).unwrap();
+        let stored = yaml["config"][CONFIG_HTTP_HEADER_KEY].as_str().unwrap();
+        assert_ne!(stored, "Authorization: Bearer token");
+        let ciphertext = base64::engine::general_purpose::STANDARD
+            .decode(stored)
+            .unwrap();
+        assert_eq!(
+            sk.decrypt(&ciphertext).unwrap(),
+            b"Authorization: Bearer token"
+        );
+        assert_eq!(
+            config.config[CONFIG_HTTP_HEADER_KEY],
+            "Authorization: Bearer token"
+        );
+
+        // Load the YAML fixture back and decrypt sensitive fields with the same key.
+        let reloaded = ProfileConfig::load(file.to_str().unwrap()).unwrap();
+        assert_eq!(reloaded.remote_type, "http");
+        assert!(!reloaded.read_only);
+        assert_eq!(reloaded.sync_interval, DEFAULT_SYNC_INTERVAL);
+        assert_eq!(reloaded.config[CONFIG_HTTP_URL_KEY], "http://example.test");
+        assert_ne!(
+            reloaded.config[CONFIG_HTTP_HEADER_KEY],
+            "Authorization: Bearer token"
+        );
+        let mut reloaded = reloaded;
+        reloaded.decrypt_with_key(Some(&sk)).unwrap();
+        assert_eq!(
+            reloaded.config[CONFIG_HTTP_HEADER_KEY],
+            "Authorization: Bearer token"
+        );
+        // YAML field names/shape match Go's profileConfig struct.
+        assert_eq!(yaml["type"], "http");
+        assert_eq!(yaml["readOnly"], false);
+        assert_eq!(yaml["syncInterval"], "1h0m0s");
+        assert!(yaml["syncedAt"].is_string());
+    }
+    #[test]
+    fn profile_config_without_sensitive_fields_avoids_profile_key_lookup() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(".profile.yaml");
+        let mut config = ProfileConfig {
+            file: path.to_string_lossy().into_owned(),
+            remote_type: "http".to_string(),
+            read_only: false,
+            synced_at: chrono::Utc::now(),
+            sync_interval: DEFAULT_SYNC_INTERVAL,
+            config: BTreeMap::from([(
+                CONFIG_HTTP_URL_KEY.to_string(),
+                "http://example.test".to_string(),
+            )]),
+            decrypted: false,
+        };
+        config.write().unwrap();
+        let mut loaded = ProfileConfig::load(&config.file).unwrap();
+        loaded.decrypt().unwrap();
+        config.decrypt().unwrap();
+        let yaml = commons::read_yaml_value(&path).unwrap();
+        assert_eq!(yaml["config"][CONFIG_HTTP_URL_KEY], "http://example.test");
+    }
+}

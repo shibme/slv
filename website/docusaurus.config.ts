@@ -1,6 +1,29 @@
 import {themes as prismThemes} from 'prism-react-renderer';
+import {execSync} from 'node:child_process';
 import type {Config} from '@docusaurus/types';
 import type * as Preset from '@docusaurus/preset-classic';
+
+
+function resolveRepository(): string {
+  if (process.env.GITHUB_REPOSITORY) {
+    return process.env.GITHUB_REPOSITORY;
+  }
+  try {
+    const remote = execSync('git config --get remote.origin.url', {stdio: ['ignore', 'pipe', 'ignore']})
+      .toString()
+      .trim();
+    const match = remote.match(/github\.com[:/]([^/]+\/[^/]+?)(?:\.git)?$/);
+    if (match) {
+      return match[1];
+    }
+  } catch {
+    // Local builds without a GitHub remote use a neutral placeholder.
+  }
+  return 'local/slv';
+}
+
+const repository = resolveRepository();
+const [repositoryOwner, repositoryName] = repository.split('/');
 
 // This runs in Node.js - Don't use client-side code here (browser APIs, JSX...)
 
@@ -17,8 +40,8 @@ const config: Config = {
 
   // GitHub pages deployment config.
   // If you aren't using GitHub pages, you don't need these.
-  organizationName: 'amagioss', // Usually your GitHub org/user name.
-  projectName: 'slv', // Usually your repo name.
+  organizationName: repositoryOwner,
+  projectName: repositoryName,
 
   onBrokenLinks: 'throw',
   onBrokenMarkdownLinks: 'warn',
@@ -89,6 +112,13 @@ const config: Config = {
     ],
   ],
   
+  customFields: {
+    repository,
+    repositoryOwner,
+    repositoryName,
+    repositoryUrl: `https://github.com/${repository}`,
+  },
+
   themeConfig: {
     // Replace with your project's social card
     image: 'img/slv-social-card.jpg',
@@ -121,7 +151,7 @@ const config: Config = {
         //   position: 'right',
         // },
         {
-          href: 'https://github.com/amagioss/slv',
+          href: `https://github.com/${repository}`,
           position: 'right',
           className: 'header-github-link',
           'aria-label': 'GitHub repository',

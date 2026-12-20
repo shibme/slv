@@ -16,14 +16,14 @@ You can use the action to set up SLV CLI on the runner.
 ```yaml
 steps:
 - name: Setup SLV
-  uses: amagioss/slv@v<MAJOR_VERSION>
+  uses: __SLV_REPOSITORY__@v<MAJOR_VERSION>
 ```
 
 #### Install a Specific Version
 ```yaml
 steps:
 - name: Setup SLV
-  uses: amagioss/slv@v<MAJOR_VERSION>
+  uses: __SLV_REPOSITORY__@v<MAJOR_VERSION>
   with:
     version: 0.16.3
 ```
@@ -33,7 +33,7 @@ You can use the action to load secrets from a vault into environment variables t
 ```yaml
 steps:
 - name: Load SLV Secrets
-  uses: amagioss/slv@v<MAJOR_VERSION>
+  uses: __SLV_REPOSITORY__@v<MAJOR_VERSION>
   with:
     vault: creds.slv.yaml
     env-secret-key: ${{ secrets.SLV_ENV_SECRET_KEY }}
@@ -44,7 +44,7 @@ If you'd like to set a prefix across all the environment variables created by SL
 ```yaml
 steps:
 - name: Load SLV Secrets - PROD
-  uses: amagioss/slv@v<MAJOR_VERSION>
+  uses: __SLV_REPOSITORY__@v<MAJOR_VERSION>
   with:
     vault: creds.slv.yaml
     env-secret-key: ${{ secrets.SLV_ENV_SECRET_KEY }}

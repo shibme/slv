@@ -1,0 +1,20 @@
+[package]
+name = "slv-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "slv"
+path = "src/main.rs"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[dependencies]
+slv-cli = { version = "0.0.0-dev", path = "../slv-cli" }
+slv-k8s = { version = "0.0.0-dev", path = "../slv-k8s" }
+
+[dev-dependencies]
+serde_json = "1"

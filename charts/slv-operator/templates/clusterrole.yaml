@@ -1,0 +1,30 @@
+{{- include "slvlib.clusterrole" . | nindent 0 }}
+
+---
+{{- if or (not .Values.webhook.disableAutomaticCertManagement) (gt (int .Values.replicas) 1) }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: slv-webhook-clusterrole
+rules:
+{{- if not (.Values.webhook.disableAutomaticCertManagement) }}
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    resourceNames: [{{ .Values.webhook.validatingWebhookConfigName | default "slv-operator-validating-webhook" }}]
+    verbs: ["get", "patch","update"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    verbs: ["list","watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get","create", "update", "delete", "patch"]
+{{- end }}
+{{- if gt (int .Values.replicas) 1 }}
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+{{- end }}
+{{- end }}

@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.0.0-dev"
+edition = "2024"
+license = "MIT"
+rust-version = "1.100"
+
+[workspace.dependencies]
+anyhow = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+regex = "1.13"
+
+# Password-based bindings run Argon2id on every self-environment unlock. Compile
+# the crypto dependencies optimized even in dev builds so the debug CLI/TUI does
+# not appear hung for seconds before printing vault output.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.xipher]
+opt-level = 3
+
+# Keep unwind enabled: the shared library catches panics at the C ABI boundary.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+opt-level = "s"
+panic = "unwind"

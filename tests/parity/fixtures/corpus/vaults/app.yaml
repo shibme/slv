@@ -1,0 +1,6 @@
+app:
+    name: '{{SLV.app.app__app__name}}'
+    nested:
+        - '{{SLV.app.app__app__nested__0}}'
+        - 42
+    token: '{{SLV.app.app__app__token}}'

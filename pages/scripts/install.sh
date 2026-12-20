@@ -2,26 +2,35 @@
 
 set -e
 
+slv_repo="${SLV_REPO:-__SLV_REPOSITORY__}"
+case "$slv_repo" in
+	*__SLV_*)
+		echo "Error: SLV_REPO is not configured" 1>&2
+		exit 1
+		;;
+esac
+
 if ! command -v unzip >/dev/null && ! command -v 7z >/dev/null; then
 	echo "Error: either unzip or 7z is required to install SLV" 1>&2
 	exit 1
 fi
 
 if [ "$OS" = "Windows_NT" ]; then
-	target="windows-amd64"
+	target="windows_amd64"
 else
 	case $(uname -sm) in
 	"Darwin x86_64") target="darwin_amd64" ;;
 	"Darwin arm64") target="darwin_arm64" ;;
 	"Linux aarch64") target="linux_arm64" ;;
+	"Linux armv7l"|"Linux armv6l"|"Linux armv8l") target="linux_arm" ;;
 	*) target="linux_amd64" ;;
 	esac
 fi
 
 if [ $# -eq 0 ]; then
-	slv_uri="https://github.com/amagioss/slv/releases/latest/download/slv_${target}.zip"
+	slv_uri="https://github.com/${slv_repo}/releases/latest/download/slv_${target}.zip"
 else
-	slv_uri="https://github.com/amagioss/slv/releases/download/${1}/slv_${target}.zip"
+	slv_uri="https://github.com/${slv_repo}/releases/download/${1}/slv_${target}.zip"
 fi
 
 slv_install="${SLV_INSTALL:-$HOME/.slv}"

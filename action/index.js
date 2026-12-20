@@ -14,8 +14,8 @@ if (token) {
 }
 const octokit = new Octokit(octokitOptions);
 
-const owner = 'amagioss';
-const repo = 'slv';
+const repository = process.env.GITHUB_ACTION_REPOSITORY || process.env.GITHUB_REPOSITORY || '';
+const [owner = '', repo = ''] = repository.split('/');
 const assetName = 'slv';
 
 async function findInstalledVersion() {
@@ -39,7 +39,7 @@ async function findInstalledVersion() {
     }
     core.saveState('SLV_VERSION_INSTALLED', installedVersion);
     return installedVersion;
-  } catch (error) {
+  } catch {
     return '';
   }
 }
@@ -78,6 +78,7 @@ async function getLatestVersion() {
 
 function mapArch(arch) {
   const mappings = {
+    ia32: '386',
     x32: '386',
     x64: 'amd64'
   };
@@ -103,11 +104,9 @@ async function getDownloadUrlForVersion(version) {
     if (assets.length === 0) {
       core.setFailed('No assets found in the release version ' + version);
     }
+    const expectedAsset = `${assetName}_${mapOS(platform)}_${mapArch(os.arch())}.zip`;
     for (let i = 0; i < assets.length; i++) {
-      if (assets[i].name.includes(assetName + '_') && 
-          assets[i].name.includes(mapOS(platform)) && 
-          assets[i].name.includes(mapArch(os.arch())) && 
-          assets[i].name.includes('.zip')) {
+      if (assets[i].name === expectedAsset) {
         return assets[i].browser_download_url;
       }
     }

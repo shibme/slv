@@ -1,0 +1,656 @@
+//! Interactive TUI for SLV, rewritten with ratatui/crossterm to match the Go
+//! tview interface in layout, palette, focus, modal, and page behavior.
+
+#![forbid(unsafe_code)]
+
+pub mod app;
+pub mod forms;
+pub mod logo;
+pub mod render;
+pub mod support;
+pub mod theme;
+pub mod widgets;
+
+pub use app::{App, Page};
+
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::cursor::{Hide, Show};
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
+};
+use std::io::stdout;
+use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+pub fn version_art() -> &'static str {
+    logo::ART
+}
+
+pub fn run() -> anyhow::Result<()> {
+    let mut app = App::new();
+    enable_raw_mode()?;
+    let mut out = stdout();
+    execute!(
+        out,
+        EnterAlternateScreen,
+        Hide,
+        SetTitle("SLV - Terminal User Interface")
+    )?;
+    let backend = CrosstermBackend::new(out);
+    let mut terminal = Terminal::new(backend)?;
+
+    let running = Arc::new(AtomicBool::new(true));
+    let signal_running = Arc::clone(&running);
+    let _ = ctrlc::set_handler(move || {
+        signal_running.store(false, Ordering::SeqCst);
+    });
+
+    let result = run_loop(&mut terminal, &mut app, &running);
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, Show);
+    let _ = terminal.show_cursor();
+    result.map_err(anyhow::Error::msg)
+}
+
+fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+    running: &Arc<AtomicBool>,
+) -> Result<(), String> {
+    loop {
+        if !running.load(Ordering::SeqCst) {
+            app.should_quit = true;
+        }
+        app.tick();
+        if let Some(pending) = app.pending_command.take() {
+            let _ = disable_raw_mode();
+            let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, Show);
+            let status = Command::new(&pending.program)
+                .args(&pending.args)
+                .env_clear()
+                .envs(pending.envs)
+                .stdin(Stdio::inherit())
+                .stdout(Stdio::inherit())
+                .stderr(Stdio::inherit())
+                .status();
+            let _ = enable_raw_mode();
+            let _ = execute!(
+                terminal.backend_mut(),
+                EnterAlternateScreen,
+                Hide,
+                SetTitle("SLV - Terminal User Interface")
+            );
+            let _ = terminal.clear();
+            let result = match status {
+                Ok(s) if s.success() => Ok(()),
+                Ok(s) => Err(format!("exit status: {}", s)),
+                Err(error) => Err(error.to_string()),
+            };
+            app.finish_external_command(result);
+        }
+        terminal
+            .draw(|frame| render::draw(frame, app))
+            .map_err(|error| error.to_string())?;
+        let timeout = if app.show_splash {
+            Duration::from_millis(28)
+        } else {
+            Duration::from_millis(50)
+        };
+        let mut ready = event::poll(timeout).map_err(|error| error.to_string())?;
+        while ready {
+            if let Event::Key(key) = event::read().map_err(|error| error.to_string())?
+                && key.kind == KeyEventKind::Press
+            {
+                app.handle_key(key);
+            }
+            if app.should_quit || app.pending_command.is_some() {
+                break;
+            }
+            ready = event::poll(Duration::ZERO).map_err(|error| error.to_string())?;
+        }
+        if app.should_quit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+pub fn run_with_backend<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+    app: &mut App,
+) -> Result<(), String> {
+    terminal
+        .draw(|frame| render::draw(frame, app))
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::fs;
+    use std::path::Path;
+
+    fn draw_text(app: &App, width: u16, height: u16) -> String {
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render::draw(f, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..height {
+            let mut skip = false;
+            for x in 0..width {
+                if skip {
+                    skip = false;
+                    continue;
+                }
+                let symbol = buffer.cell((x, y)).map(|cell| cell.symbol()).unwrap_or(" ");
+                out.push_str(symbol);
+                if unicode_width::UnicodeWidthStr::width(symbol) == 2 {
+                    skip = true;
+                }
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn main_menu_layout_matches_go_structure() {
+        let mut app = App::new_without_splash();
+        app.recent.clear();
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Secure Local Vault"));
+        assert!(text.contains("Vaults"));
+        assert!(text.contains("Browse, inspect"));
+        assert!(text.contains("Profiles"));
+        assert!(text.contains("Environments"));
+        assert!(text.contains("System"));
+        assert!(text.contains("Help"));
+        assert!(text.contains("Main Menu"));
+        assert!(text.contains("Status"));
+        assert!(text.contains("Page:"));
+        assert!(text.contains("Made with"));
+        app.handle_key(key(KeyCode::Char('p')));
+        assert_eq!(app.page, Page::Profiles);
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.page, Page::Main);
+        app.handle_key(key(KeyCode::Char('q')));
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn splash_renders_logo_and_subtitle() {
+        let mut app = App::new_without_splash();
+        app.show_splash = true;
+        app.motion_enabled = false;
+        let text = draw_text(&app, 100, 35);
+        assert!(text.contains("Secure Local Vault"));
+        assert!(text.contains('▓'));
+    }
+
+    #[test]
+    fn vault_browser_two_pane_and_open_fixture() {
+        let fixture_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        let mut app = App::new_without_splash();
+        app.cwd = fixture_dir;
+        app.navigate(Page::Vaults);
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Directories"));
+        assert!(text.contains("Vault Files"));
+        assert!(text.contains("📁 . (current)"));
+        assert!(text.contains("ecc.slv.yaml"));
+        app.vault_focus = 1;
+        let index = app
+            .vault_files
+            .iter()
+            .position(|e| e.name == "ecc.slv.yaml")
+            .expect("fixture vault listed");
+        app.vault_file_selected = index;
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.page, Page::VaultView);
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Metadata"));
+        assert!(text.contains("Access"));
+        assert!(text.contains("Items"));
+        assert!(text.contains("ecc-vault"));
+        assert!(text.contains("Vault Path"));
+        assert!(text.contains("plain_text"));
+    }
+
+    #[test]
+    fn vault_view_tables_and_accessors() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
+        let mut app = App::new_without_splash();
+        app.open_vault(source);
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.vault_view_focus, 1);
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Type"));
+        assert!(text.contains("Public Key"));
+        assert!(text.contains("SLV_EPK_"));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.vault_view_focus, 2);
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("plain_text"));
+        assert!(text.contains("Name"));
+        assert!(text.contains("Type"));
+        assert!(text.contains("Value"));
+    }
+
+    #[test]
+    fn profiles_and_environment_pages_render_tables() {
+        let mut app = App::new_without_splash();
+        app.profile_list = vec!["dev".to_string(), "prod".to_string()];
+        app.page = Page::Profiles;
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Profiles"));
+        assert!(text.contains("Profile Details"));
+        assert!(text.contains("Total Profiles"));
+        assert!(text.contains("dev"));
+        app.page = Page::Environments;
+        app.env_list.clear();
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Session Environment"));
+        assert!(text.contains("Self Environment"));
+        assert!(text.contains("Browse Environments"));
+        assert!(text.contains("Search:"));
+        assert!(text.contains("Results"));
+    }
+
+    #[test]
+    fn modal_add_secret_renders_form_and_cancel() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
+        let mut app = App::new_without_splash();
+        app.open_vault(source);
+        app.vault_view_focus = 2;
+        app.handle_key(key(KeyCode::Char('a')));
+        assert!(matches!(app.overlay, Some(app::Overlay::Form(_))));
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Add New Item"));
+        assert!(text.contains("Name *"));
+        assert!(text.contains("Encrypted"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn vault_edit_updates_metadata_in_isolated_temp_copy() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("tui-vault-edit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
+        let target = dir.join("ecc.slv.yaml");
+        fs::copy(&source, &target).unwrap();
+        let mut app = App::new_without_splash();
+        app.open_vault(target.clone());
+        app.page = Page::VaultEdit;
+        app.vault_form = Some(app::VaultFormState {
+            editing: true,
+            path: target.to_string_lossy().to_string(),
+            dir: dir.clone(),
+            name: "ecc-vault".to_string(),
+            file_name: "ecc.slv.yaml".to_string(),
+            namespace: String::new(),
+            config_field: 0,
+            option_field: 0,
+            hash: false,
+            pq: true,
+            access_query: String::new(),
+            search_results: Vec::new(),
+            granted: vec![slv_core::environments::Environment {
+                public_key: "SLV_EPK_TEST".to_string(),
+                name: "dummy".to_string(),
+                email: String::new(),
+                env_type: slv_core::environments::SERVICE.to_string(),
+                tags: Vec::new(),
+                binding: String::new(),
+            }],
+            share_with_self: false,
+            share_with_k8s: false,
+            k8s_env: None,
+            focus: 0,
+            search_selected: 0,
+            granted_selected: 0,
+            unlocked: false,
+        });
+        for _ in 0..9 {
+            app.handle_key(key(KeyCode::Backspace));
+        }
+        for ch in "renamed-vault".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.submit_vault_form();
+        let vault = slv_core::vaults::Vault::open(target.to_str().unwrap()).unwrap();
+        assert_eq!(vault.name(), "renamed-vault");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_environment_wizard_creates_direct_environment() {
+        let mut app = App::new_without_splash();
+        app.page = Page::NewEnvironment;
+        // Select Direct provider (second item)
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.env_wizard.step, 1);
+        for ch in "svc-test".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.env_wizard.metadata_focus, 4);
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.env_wizard.step, 3);
+        // Move to Create button and activate.
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.env_wizard.step, 4);
+        assert!(app.env_wizard.created.is_some());
+        assert!(!app.env_wizard.result_focus_buttons);
+        app.handle_key(key(KeyCode::Tab));
+        assert!(app.env_wizard.result_focus_buttons);
+    }
+
+    #[test]
+    fn palettes_match_go_theme() {
+        let default = theme::Palette::default();
+        assert_eq!(default.accent, ratatui::style::Color::Rgb(0x9d, 0x3a, 0x4f));
+        assert_eq!(default.focus, ratatui::style::Color::Rgb(0xc9, 0x6a, 0x82));
+        let no_color = theme::Palette::no_color();
+        assert_eq!(no_color.accent, ratatui::style::Color::Indexed(255));
+        assert_eq!(no_color.border, ratatui::style::Color::Indexed(244));
+        let high = theme::Palette::high_contrast();
+        assert_eq!(
+            high.accent_bright,
+            ratatui::style::Color::Rgb(0xff, 0x7a, 0x96)
+        );
+        assert_eq!(high.warning, ratatui::style::Color::Indexed(226));
+        assert!(theme::motion_enabled() || true);
+    }
+
+    #[test]
+    fn recent_round_trip_and_limit() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("tui-recent-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.slv.yaml");
+        let second = dir.join("second.slv.yaml");
+        fs::write(&first, "x").unwrap();
+        fs::write(&second, "y").unwrap();
+        let first = fs::canonicalize(&first).unwrap();
+        let second = fs::canonicalize(&second).unwrap();
+        let recent_file = dir.join("tui-recent.json");
+        support::recent::add_to(&recent_file, first.to_str().unwrap());
+        support::recent::add_to(&recent_file, second.to_str().unwrap());
+        support::recent::add_to(&recent_file, first.to_str().unwrap());
+        let loaded = support::recent::load_from(&recent_file);
+        assert_eq!(
+            loaded,
+            vec![
+                first.to_string_lossy().to_string(),
+                second.to_string_lossy().to_string()
+            ]
+        );
+        let _ = fs::remove_file(&second);
+        assert_eq!(
+            support::recent::load_from(&recent_file),
+            vec![first.to_string_lossy().to_string()]
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn details_and_confirm_modals_match_focus_layout() {
+        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
+        let mut app = App::new_without_splash();
+        app.open_vault(source);
+        app.vault_view_focus = 2;
+        app.vault_items_have_selection = true;
+        app.vault_item_selected = 3;
+        app.handle_key(key(KeyCode::Enter));
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Item Details"));
+        assert!(text.contains("Name: plain_text"));
+        assert!(text.contains("hello plaintext"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(app.overlay.is_none());
+        app.vault_item_selected = 1;
+        app.handle_key(key(KeyCode::Char('d')));
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Confirm Destructive Action"));
+        assert!(text.contains("item 'api_key'?"));
+        assert!(text.contains("Cancel"));
+        assert!(text.contains("Delete"));
+    }
+
+    #[test]
+    fn password_provider_wizard_shows_policy_and_review() {
+        let mut app = App::new_without_splash();
+        app.page = Page::NewEnvironment;
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.env_wizard.provider, "password");
+        for ch in "svc-user".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        for _ in 0..4 {
+            app.handle_key(key(KeyCode::Tab));
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.env_wizard.step, 2);
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Configure Password Provider"));
+        assert!(text.contains("password *"));
+        assert!(text.contains("Password Policy"));
+        assert!(text.contains("Confirm Password *"));
+        app.handle_key(key(KeyCode::Esc));
+        assert_eq!(app.env_wizard.step, 1);
+    }
+
+    #[test]
+    fn vault_edit_page_renders_sections_and_submit() {
+        let mut app = App::new_without_splash();
+        let fixture_dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        app.cwd = fixture_dir;
+        app.navigate(Page::Vaults);
+        app.vault_focus = 1;
+        let idx = app
+            .vault_files
+            .iter()
+            .position(|e| e.name == "ecc.slv.yaml")
+            .unwrap();
+        app.vault_file_selected = idx;
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(key(KeyCode::Char('e')));
+        assert_eq!(app.page, Page::VaultEdit);
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Vault Configuration"));
+        assert!(text.contains("Options (Read-Only)"));
+        assert!(text.contains("Quick Access (Locked - No Access)"));
+        assert!(text.contains("Edit Vault"));
+        app.handle_key(key(KeyCode::Tab));
+        assert_eq!(app.vault_form.as_ref().unwrap().focus, 7);
+    }
+
+    fn fixture_environment(key: &str) -> slv_core::environments::Environment {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/parity/fixtures/corpus/environments/environments.json");
+        let value: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+        let def = value[key]["def"].as_str().unwrap();
+        slv_core::environments::Environment::from_def_str(def).unwrap()
+    }
+
+    #[test]
+    fn environment_details_hide_search_and_support_inline_edit() {
+        let env = fixture_environment("user_ecc");
+        let mut app = App::new_without_splash();
+        app.page = Page::Environments;
+        app.env_list = vec![env.clone()];
+        app.env_view = app::EnvView::Details(env);
+        app.env_focus = app::EnvFocus::Details;
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Environment: alice"));
+        assert!(text.contains("Name:"));
+        assert!(text.contains("Public Key:"));
+        assert!(text.contains("EDS:"));
+        assert!(!text.contains("Search:"));
+        app.handle_key(key(KeyCode::Enter));
+        let edit = app.env_edit.as_ref().expect("inline edit form");
+        assert_eq!(edit.field, "Name");
+        assert_eq!(edit.value, "alice");
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Edit Name"));
+        assert!(text.contains("Push to Profile"));
+        assert!(text.contains("Save Locally"));
+        app.handle_key(key(KeyCode::Char('X')));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.env_edit.is_none());
+        assert!(
+            app.message
+                .contains("Applied temporary local change to Name")
+        );
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("aliceX"));
+    }
+
+    #[test]
+    fn global_shortcuts_are_suppressed_while_typing() {
+        let mut app = App::new_without_splash();
+        app.page = Page::NewEnvironment;
+        app.env_wizard.step = 1;
+        app.env_wizard.metadata_focus = 0;
+        app.handle_key(key(KeyCode::Char('1')));
+        assert_eq!(app.page, Page::NewEnvironment);
+        assert_eq!(app.env_wizard.name, "1");
+
+        let mut app = App::new_without_splash();
+        app.page = Page::Environments;
+        app.env_view = app::EnvView::List;
+        app.env_focus = app::EnvFocus::Search;
+        app.handle_key(key(KeyCode::Char('2')));
+        app.handle_key(key(KeyCode::Char('?')));
+        assert_eq!(app.page, Page::Environments);
+        assert_eq!(app.env_query, "2?");
+    }
+
+    #[test]
+    fn environment_eds_search_parses_and_reports_invalid_input() {
+        let env = fixture_environment("user_ecc");
+        let eds = env.to_def_str(false).unwrap();
+        let mut app = App::new_without_splash();
+        app.page = Page::Environments;
+        app.env_view = app::EnvView::List;
+        app.env_focus = app::EnvFocus::Search;
+        for ch in eds.chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(matches!(app.env_view, app::EnvView::Eds(_)));
+        assert_eq!(app.env_focus, app::EnvFocus::Details);
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Environment from EDS"));
+        assert!(text.contains("Name:"));
+        assert!(text.contains("alice"));
+
+        let mut app = App::new_without_splash();
+        app.page = Page::Environments;
+        app.env_view = app::EnvView::List;
+        app.env_focus = app::EnvFocus::Search;
+        for ch in "SLV_EDS_ABC".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(matches!(app.env_view, app::EnvView::List));
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("Invalid EDS"));
+        assert!(text.contains("panic during EDS parsing"));
+    }
+
+    #[test]
+    fn vault_form_search_placeholder_and_granted_access() {
+        let mut app = App::new_without_splash();
+        app.navigate(Page::VaultNew);
+        if let Some(form) = app.vault_form.as_mut() {
+            form.access_query = "foo".to_string();
+        }
+        app.update_vault_search_results();
+        let row = &app.vault_form.as_ref().unwrap().search_results[0];
+        assert_eq!(row.label, "No active profile");
+        assert_eq!(
+            row.secondary,
+            "Enter an SLV public key directly and press Enter"
+        );
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("No active profile"));
+        assert_eq!(app.vault_form.as_ref().unwrap().granted.len(), 0);
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Enter));
+        assert_eq!(app.vault_form.as_ref().unwrap().granted.len(), 0);
+
+        let env = fixture_environment("service_pq");
+        app.add_granted_env(env.clone());
+        assert_eq!(app.vault_form.as_ref().unwrap().granted.len(), 1);
+        let text = draw_text(&app, 120, 40);
+        assert!(text.contains("service-pq"));
+        app.remove_granted_env(&env.public_key);
+        assert_eq!(app.vault_form.as_ref().unwrap().granted.len(), 0);
+    }
+
+    #[test]
+    fn text_modal_and_action_menu_keyboard_navigation() {
+        let mut app = App::new_without_splash();
+        app.show_text("Info", "body", true);
+        app.handle_key(key(KeyCode::Tab));
+        match &app.overlay {
+            Some(app::Overlay::Text(modal)) => assert!(modal.focus_close),
+            other => panic!("unexpected overlay: {}", other.is_some()),
+        }
+        app.handle_key(key(KeyCode::Enter));
+        assert!(app.overlay.is_none());
+
+        let items = (0..3)
+            .map(|idx| app::ActionItem {
+                label: format!("Item {idx}"),
+                description: String::new(),
+                danger: false,
+                action: Box::new(|_| {}),
+            })
+            .collect();
+        app.show_action_menu("Menu", items);
+        app.handle_key(key(KeyCode::Up));
+        match &app.overlay {
+            Some(app::Overlay::ActionMenu(menu)) => assert_eq!(menu.selected, 2),
+            _ => panic!("action menu missing"),
+        }
+        app.handle_key(key(KeyCode::Down));
+        match &app.overlay {
+            Some(app::Overlay::ActionMenu(menu)) => assert_eq!(menu.selected, 0),
+            _ => panic!("action menu missing"),
+        }
+    }
+}

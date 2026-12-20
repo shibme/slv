@@ -3,26 +3,36 @@ name: Test Action
 on:
   push:
     paths:
-    - '**/*.go'
-    - 'go.mod'
-    - 'go.sum'
-    - '.goreleaser.yaml'
-    - 'Dockerfile'
-    - 'action/*'
+    - 'crates/**'
+    - 'scripts/**'
+    - 'tests/**'
+    - 'xtask/**'
+    - 'Cargo.toml'
+    - 'Cargo.lock'
+    - 'rust-toolchain.toml'
+    - 'deny.toml'
+    - '.cargo/**'
+    - 'action/**'
     - 'action.yaml'
     - '.github/workflows/test-action.yaml'
+    - '.github/workflows/release.yaml'
     branches:
     - main
   pull_request:
     paths:
-    - '**/*.go'
-    - 'go.mod'
-    - 'go.sum'
-    - '.goreleaser.yaml'
-    - 'Dockerfile'
-    - 'action/*'
+    - 'crates/**'
+    - 'scripts/**'
+    - 'tests/**'
+    - 'xtask/**'
+    - 'Cargo.toml'
+    - 'Cargo.lock'
+    - 'rust-toolchain.toml'
+    - 'deny.toml'
+    - '.cargo/**'
+    - 'action/**'
     - 'action.yaml'
     - '.github/workflows/test-action.yaml'
+    - '.github/workflows/release.yaml'
   workflow_dispatch:
   workflow_call:
 
@@ -43,7 +53,6 @@ jobs:
           - windows-latest
           - ubuntu-latest
         version:
-          - '0.16.0'
           - 'latest'
     steps:
     - name: Checkout

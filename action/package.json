@@ -15,12 +15,8 @@
     "secret-manager",
     "setup"
   ],
-  "homepage": "https://github.com/amagioss/slv",
+  "homepage": "https://slv.sh",
   "license": "MIT",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/amagioss/slv.git"
-  },
   "dependencies": {
     "@actions/core": "^3.0.1",
     "@actions/exec": "^3.0.0",
@@ -28,8 +24,10 @@
     "@octokit/rest": "^22.0.1"
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@vercel/ncc": "^0.45.1",
-    "eslint": "^10.17.0"
+    "eslint": "^10.17.0",
+    "globals": "^17.15.0"
   },
   "allowScripts": {
     "fsevents@2.3.3": true,

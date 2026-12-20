@@ -5,7 +5,7 @@ sidebar_position: 1
 # Custom Resource
 
 ## What is the SLV CRD?
-An SLV vault isn’t limited to a local file .Its manifest is already structured to work as a Kubernetes object. You can run `kubectl apply -f vault.slv.yaml`, and Kubernetes will treat it like any other resource. Before you do that, though, the cluster must understand what an SLV resource is. That’s the job of the [CustomResourceDefinition (CRD)](https://github.com/amagioss/slv/blob/main/internal/k8s/config/crd/bases/slv.sh_slvs.yaml). Apply the CRD once and the API server adds a new kind called SLV. After the CRD is in place, you’re free to create, update, or delete SLV objects exactly as you would Deployments or ConfigMaps—using the same YAML tooling and RBAC rules you already rely on.
+An SLV vault isn’t limited to a local file .Its manifest is already structured to work as a Kubernetes object. You can run `kubectl apply -f vault.slv.yaml`, and Kubernetes will treat it like any other resource. Before you do that, though, the cluster must understand what an SLV resource is. That’s the job of the [CustomResourceDefinition (CRD)](https://github.com/__SLV_REPOSITORY__/blob/main/k8s/crd/slv.sh_slvs.yaml). Apply the CRD once and the API server adds a new kind called SLV. After the CRD is in place, you’re free to create, update, or delete SLV objects exactly as you would Deployments or ConfigMaps—using the same YAML tooling and RBAC rules you already rely on.
 
 ---
 

@@ -20,10 +20,16 @@ $SLVZip = "$BinDir\slv.zip"
 $SLVExe = "$BinDir\slv.exe"
 $Target = 'windows_amd64'
 
+$SlvRepo = if ($env:SLV_REPO) { $env:SLV_REPO } else { '__SLV_REPOSITORY__' }
+if ($SlvRepo -like '*__SLV_*') {
+  Write-Error 'SLV_REPO is not configured'
+  exit 1
+}
+
 $DownloadUrl = if (!$Version) {
-  "https://github.com/amagioss/slv/releases/latest/download/slv_${Target}.zip"
+  "https://github.com/${SlvRepo}/releases/latest/download/slv_${Target}.zip"
 } else {
-  "https://github.com/amagioss/slv/releases/download/${Version}/slv_${Target}.zip"
+  "https://github.com/${SlvRepo}/releases/download/${Version}/slv_${Target}.zip"
 }
 
 if (!(Test-Path $BinDir)) {
