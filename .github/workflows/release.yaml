@@ -83,6 +83,11 @@ jobs:
               if os.path.isfile(path) and name.endswith(allowed):
                   shutil.copy2(path, os.path.join(dst, name))
           PY
+          completion_tmp="$(mktemp -d)"
+          trap 'rm -rf "$completion_tmp"' EXIT
+          unzip -q target/release-dist/slv_linux_amd64.zip slv -d "$completion_tmp"
+          chmod +x "$completion_tmp/slv"
+          python3 scripts/add-completions.py target/release-dist "$completion_tmp/slv"
           python3 - target/release-dist <<'PY'
           import hashlib, os, sys
           dist = sys.argv[1]
@@ -132,7 +137,7 @@ jobs:
               assert listed.get(name) == got, f"checksum mismatch: {name}"
           print("artifact set verified:", len(zips), "zips,", len(packages), "packages")
           PY
-          SLV_DIST_DIR="$PWD/target/release-dist" scripts/test-artifacts.sh
+          SLV_EXPECT_COMPLETIONS=1 SLV_DIST_DIR="$PWD/target/release-dist" scripts/test-artifacts.sh
           python3 scripts/verify-nfpm.py target/release-dist "${SLV_VERSION}"
       - name: Upload release bundle
         uses: actions/upload-artifact@v7

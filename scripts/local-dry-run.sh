@@ -91,6 +91,9 @@ do
   rm -rf "$stage"
 done
 
+# Bundle shell completions in CLI archives for the Homebrew cask.
+python3 "$ROOT/scripts/add-completions.py" "$DIST" "$ROOT/target/aarch64-apple-darwin/release/slv"
+
 # nfpm packages from Linux binaries.
 if command -v nfpm >/dev/null 2>&1; then
   NF="$ROOT/target/dry-run-nfpm-config"
@@ -150,7 +153,9 @@ ruby -c "$NOTES/homebrew/Casks/slv.rb" >/dev/null
 if command -v brew >/dev/null 2>&1; then
   HOMEBREW_NO_AUTO_UPDATE=1 brew style "$NOTES/homebrew/Casks/slv.rb" >/dev/null
 fi
-grep -q "generate_completions_from_executable(bin/\"slv\", shell_parameter_format: :cobra)" "$NOTES/homebrew/Casks/slv.rb"
+grep -q 'bash_completion "completions/slv.bash"' "$NOTES/homebrew/Casks/slv.rb"
+grep -q 'zsh_completion "completions/_slv"' "$NOTES/homebrew/Casks/slv.rb"
+grep -q 'fish_completion "completions/slv.fish"' "$NOTES/homebrew/Casks/slv.rb"
 python3 - "$CASK_SRC" "$NOTES/homebrew/Casks/slv.rb" <<'PYCASKSHA'
 import hashlib, sys
 from pathlib import Path
@@ -158,7 +163,11 @@ src, cask = Path(sys.argv[1]), Path(sys.argv[2]).read_text()
 for arch in ("arm64", "amd64"):
     digest = hashlib.sha256((src / f"slv_darwin_{arch}.zip").read_bytes()).hexdigest()
     assert digest in cask, f"cask missing sha256 for {arch}"
-assert 'version "' in cask and "generate_completions_from_executable" in cask
+assert 'version "' in cask
+assert 'bash_completion "completions/slv.bash"' in cask
+assert 'zsh_completion "completions/_slv"' in cask
+assert 'fish_completion "completions/slv.fish"' in cask
+assert "generate_completions_from_executable" not in cask
 PYCASKSHA
 
 # Checksums for all staged artifacts.
@@ -176,7 +185,7 @@ with open(os.path.join(dist, "slv_checksums.txt"), "w") as fh:
     fh.writelines(lines)
 PY
 
-SLV_DIST_DIR="$DIST" "$ROOT/scripts/test-artifacts.sh"
+SLV_EXPECT_COMPLETIONS=1 SLV_DIST_DIR="$DIST" "$ROOT/scripts/test-artifacts.sh"
 
 # Staged install.sh check using a local file:// URL replacement in a temp copy.
 if [ "$(uname -s)" = "Darwin" ]; then

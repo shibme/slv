@@ -13,12 +13,22 @@ if not zips:
     raise SystemExit("no zip artifacts found")
 app_zips = [z for z in zips if z.startswith("slv_") and not z.startswith("slv-shared-lib_")]
 shared_zips = [z for z in zips if z.startswith("slv-shared-lib_")]
+completion_entries = ["completions/_slv", "completions/slv.bash", "completions/slv.fish"]
+expect_completions = os.environ.get("SLV_EXPECT_COMPLETIONS") == "1"
 for name in app_zips:
     with zipfile.ZipFile(os.path.join(dist, name)) as zf:
         names = sorted(zf.namelist())
         expected = ["LICENSE", "README.md", "slv.exe"] if "windows" in name else ["LICENSE", "README.md", "slv"]
+        if expect_completions:
+            expected = sorted(expected + completion_entries)
         if names != expected:
             raise SystemExit(f"{name}: unexpected contents {names}")
+        if expect_completions:
+            for entry in completion_entries:
+                if zf.getinfo(entry).file_size == 0:
+                    raise SystemExit(f"{name}: empty completion file {entry}")
+                if b"slv" not in zf.read(entry).lower():
+                    raise SystemExit(f"{name}: completion file {entry} does not reference slv")
 for name in shared_zips:
     with zipfile.ZipFile(os.path.join(dist, name)) as zf:
         names = sorted(zf.namelist())

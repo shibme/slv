@@ -63,7 +63,9 @@ def main():
   end
 
   binary "slv"
-  generate_completions_from_executable(bin/"slv", shell_parameter_format: :cobra)
+  bash_completion "completions/slv.bash"
+  zsh_completion "completions/_slv"
+  fish_completion "completions/slv.fish"
 
   preflight_steps do
     on_macos do
