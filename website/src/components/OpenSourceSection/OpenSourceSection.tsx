@@ -151,13 +151,11 @@ export default function OpenSourceSection(): React.JSX.Element {
             className={styles.actionButton}>
             Quick Start
           </Link>
-          <a
-            href="https://slv.sh/docs/contributing"
-            className={styles.actionButton}
-            target="_blank"
-            rel="noopener noreferrer">
+          <Link
+            to="/docs/contributing"
+            className={styles.actionButton}>
             Contribution Guide
-          </a>
+          </Link>
           <a
             href="#"
             className={styles.actionButton}>

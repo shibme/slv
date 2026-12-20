@@ -107,7 +107,13 @@ jobs:
           
           echo "✅ Updated GitHub stats: Stars=$STARS, Contributors=$CONTRIBUTORS"
         shell: bash
+      - name: Configure Pages
+        id: pages
+        uses: actions/configure-pages@v6
       - name: Build website
+        env:
+          SLV_SITE_URL: ${{ steps.pages.outputs.origin }}
+          SLV_BASE_URL: ${{ steps.pages.outputs.base_path }}
         run: |
           npm -C website ci
           npm -C website run build
@@ -122,9 +128,6 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Configure Pages
-        id: pages
-        uses: actions/configure-pages@v6
       - name: Pull Helm charts
         run: |
           CHARTS_REPO_BASE="ghcr.io/${GITHUB_REPOSITORY,,}/charts"

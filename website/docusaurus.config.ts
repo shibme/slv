@@ -22,8 +22,21 @@ function resolveRepository(): string {
   return 'local/slv';
 }
 
+function resolveSiteUrl(): string {
+  const configured = process.env.SLV_SITE_URL?.trim() || 'https://slv.sh';
+  return configured.replace(/\/+$/, '');
+}
+
+function resolveBaseUrl(): string {
+  const configured = process.env.SLV_BASE_URL?.trim() || '/';
+  const trimmed = configured.replace(/^\/+|\/+$/g, '');
+  return trimmed ? `/${trimmed}/` : '/';
+}
+
 const repository = resolveRepository();
 const [repositoryOwner, repositoryName] = repository.split('/');
+const siteUrl = resolveSiteUrl();
+const baseUrl = resolveBaseUrl();
 
 // This runs in Node.js - Don't use client-side code here (browser APIs, JSX...)
 
@@ -33,10 +46,10 @@ const config: Config = {
   favicon: 'img/slv.svg',
 
   // Set the production url of your site here
-  url: 'https://slv.sh',
+  url: siteUrl,
   // Set the /<baseUrl>/ pathname under which your site is served
   // For GitHub pages deployment, it is often '/<projectName>/'
-  baseUrl: '',
+  baseUrl,
 
   // GitHub pages deployment config.
   // If you aren't using GitHub pages, you don't need these.

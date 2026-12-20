@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import useDocusaurusContext from '@docusaurus/useDocusaurusContext';
+import useBaseUrl from '@docusaurus/useBaseUrl';
 import Layout from '@theme/Layout';
 import Link from '@docusaurus/Link';
 import HomepageFeatures from '@site/src/components/HomepageFeatures/HomepageFeatures';
@@ -9,6 +10,7 @@ import styles from './index.module.css';
 export default function Home(): ReactNode {
   const {siteConfig} = useDocusaurusContext();
   const repositoryUrl = String(siteConfig.customFields?.repositoryUrl ?? 'https://github.com/local/slv');
+  const bannerUrl = useBaseUrl('/img/slv-banner.svg');
   const featuresRef = useRef<HTMLDivElement>(null);
   const openSourceRef = useRef<HTMLDivElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
@@ -146,9 +148,9 @@ export default function Home(): ReactNode {
       <div className={styles.scrollContainer} ref={scrollContainerRef}>
         <section className={styles.landingSection}>
           <div className={styles.bannerSection}>
-            <img 
-              src="/img/slv-banner.svg" 
-              alt="SLV Banner" 
+            <img
+              src={bannerUrl}
+              alt="SLV Banner"
               className={styles.bannerLogo}
             />
             <p className={styles.subtitle}>Securely store, share, and access secrets alongside the codebase.</p>
