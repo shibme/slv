@@ -123,7 +123,7 @@ jobs:
       matrix:
         include:
           - { os: darwin, arch: amd64, runner: macos-15-intel, target: x86_64-apple-darwin, tool: cargo }
-          - { os: darwin, arch: arm64, runner: macos-14, target: aarch64-apple-darwin, tool: cargo }
+          - { os: darwin, arch: arm64, runner: macos-latest, target: aarch64-apple-darwin, tool: cargo }
           - { os: linux, arch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl, tool: zigbuild }
           - { os: linux, arch: arm64, runner: ubuntu-latest, target: aarch64-unknown-linux-musl, tool: zigbuild }
           - { os: linux, arch: arm, runner: ubuntu-latest, target: armv7-unknown-linux-musleabihf, tool: zigbuild }
@@ -173,7 +173,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mapfile -t assets < <(gh release view --repo mstorsjo/llvm-mingw --json assets -q '.assets[].name | select(test("^llvm-mingw-ucrt-ubuntu.*x86_64\\.tar\\.xz$"))')
+          mapfile -t assets < <(gh release view --repo mstorsjo/llvm-mingw --json assets -q '.assets[].name | select(test("^llvm-mingw-[0-9]+-ucrt-ubuntu.*x86_64\\.tar\\.xz$"))')
           test "${#assets[@]}" -eq 1
           ASSET_NAME="${assets[0]}"
           gh release download --repo mstorsjo/llvm-mingw --pattern "$ASSET_NAME" --dir "$RUNNER_TEMP" --clobber
@@ -244,7 +244,7 @@ jobs:
       matrix:
         include:
           - { os: darwin, arch: amd64, runner: macos-15-intel, target: x86_64-apple-darwin, tool: cargo }
-          - { os: darwin, arch: arm64, runner: macos-14, target: aarch64-apple-darwin, tool: cargo }
+          - { os: darwin, arch: arm64, runner: macos-latest, target: aarch64-apple-darwin, tool: cargo }
           - { os: linux, arch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, tool: zigbuild }
           - { os: linux, arch: arm64, runner: ubuntu-latest, target: aarch64-unknown-linux-gnu, tool: zigbuild }
           - { os: linux, arch: arm, runner: ubuntu-latest, target: armv7-unknown-linux-gnueabihf, tool: zigbuild }
@@ -281,7 +281,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mapfile -t assets < <(gh release view --repo mstorsjo/llvm-mingw --json assets -q '.assets[].name | select(test("^llvm-mingw-ucrt-ubuntu.*x86_64\\.tar\\.xz$"))')
+          mapfile -t assets < <(gh release view --repo mstorsjo/llvm-mingw --json assets -q '.assets[].name | select(test("^llvm-mingw-[0-9]+-ucrt-ubuntu.*x86_64\\.tar\\.xz$"))')
           test "${#assets[@]}" -eq 1
           ASSET_NAME="${assets[0]}"
           gh release download --repo mstorsjo/llvm-mingw --pattern "$ASSET_NAME" --dir "$RUNNER_TEMP" --clobber
