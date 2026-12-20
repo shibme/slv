@@ -18,6 +18,17 @@ use slv_core::environments::Environment;
 use slv_core::envproviders;
 use unicode_width::UnicodeWidthStr;
 
+pub(crate) fn format_built_at(timestamp: &str) -> String {
+    chrono::DateTime::parse_from_rfc3339(timestamp)
+        .ok()
+        .map(|dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%d %b %Y %I:%M:%S %p %Z")
+                .to_string()
+        })
+        .unwrap_or_default()
+}
+
 pub fn draw(frame: &mut Frame, app: &App) {
     let area = frame.area();
     if app.show_splash {
@@ -168,14 +179,7 @@ fn draw_info_bar(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
     // Version table on the right, pinned with width calculated from content.
-    let built_at = chrono::DateTime::parse_from_rfc3339(config::COMMIT_DATE)
-        .ok()
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%02d %b %Y %I:%M:%S %p %Z")
-                .to_string()
-        })
-        .unwrap_or_default();
+    let built_at = format_built_at(config::COMMIT_DATE);
     let rust_version_short = config::RUST_VERSION
         .split_whitespace()
         .next()
@@ -3563,4 +3567,21 @@ fn draw_action_menu(buf: &mut Buffer, area: Rect, p: &Palette, menu: &crate::app
         Align::Center,
         Style::default().fg(p.accent_bright),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn built_at_formats_valid_timestamp() {
+        let formatted = format_built_at("2026-12-21T00:00:00Z");
+        assert!(!formatted.is_empty());
+        assert!(formatted.contains("2026"));
+    }
+
+    #[test]
+    fn built_at_handles_empty_timestamp() {
+        assert!(format_built_at("").is_empty());
+    }
 }

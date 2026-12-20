@@ -5014,14 +5014,7 @@ impl App {
     }
 
     pub fn system_info_rows(&self) -> Vec<(String, String)> {
-        let built_at = chrono::DateTime::parse_from_rfc3339(config::COMMIT_DATE)
-            .ok()
-            .map(|dt| {
-                dt.with_timezone(&chrono::Local)
-                    .format("%d %b %Y %I:%M:%S %p %Z")
-                    .to_string()
-            })
-            .unwrap_or_default();
+        let built_at = crate::render::format_built_at(config::COMMIT_DATE);
         let profile_count = if self.isolated {
             "unavailable".to_string()
         } else {
