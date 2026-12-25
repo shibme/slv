@@ -161,12 +161,12 @@ jobs:
           tag="${{ github.ref_name }}"
           notes="target/CHANGELOG.md"
           if [ ! -s "$notes" ]; then
-            printf '# SLV %s\n' "$tag" > "$notes"
+            printf '# %s\n' "$tag" > "$notes"
           fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --draft --notes-file "$notes"
+            gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --draft --notes-file "$notes"
           else
-            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "SLV $tag" --notes-file "$notes" --draft
+            gh release create "$tag" --repo "$GITHUB_REPOSITORY" --title "$tag" --notes-file "$notes" --draft
           fi
           mapfile -t assets < <(find target/release-dist -maxdepth 1 -type f | sort)
           gh release upload "$tag" --repo "$GITHUB_REPOSITORY" --clobber "${assets[@]}"
@@ -313,30 +313,25 @@ jobs:
         run: |
           set -euo pipefail
           repository_lower="${GITHUB_REPOSITORY,,}"
-          echo '{{- define "slvlib.crd" -}}' > charts/slv-lib/templates/_crd.tpl
-          cat k8s/crd/slv.sh_slvs.yaml >> charts/slv-lib/templates/_crd.tpl
-          echo '{{- end -}}' >> charts/slv-lib/templates/_crd.tpl
-          sed -i "s/0\\.0\\.0/${VERSION}/g" charts/slv-lib/Chart.yaml
-          sed -i "s/0\\.0\\.0/${VERSION}/g" charts/slv-operator/Chart.yaml
-          sed -i "s/0\\.0\\.0/${VERSION}/g" charts/slv-job/Chart.yaml
+          mkdir -p charts/slv/templates
+          echo '{{- define "slv.crd" -}}' > charts/slv/templates/_crd.tpl
+          cat k8s/crd/slv.sh_slvs.yaml >> charts/slv/templates/_crd.tpl
+          echo '{{- end -}}' >> charts/slv/templates/_crd.tpl
+          sed -i "s/0\\.0\\.0/${VERSION}/g" charts/slv/Chart.yaml
           python3 - "$repository_lower" <<'PY'
           import sys
           from pathlib import Path
           repository = f"ghcr.io/{sys.argv[1]}"
-          for chart in ("slv-operator", "slv-job"):
-              path = Path("charts") / chart / "values.yaml"
-              text = path.read_text()
-              if 'imageRepository: ""' not in text:
-                  raise SystemExit(f"imageRepository placeholder missing in {path}")
-              path.write_text(text.replace('imageRepository: ""', f'imageRepository: "{repository}"'))
+          path = Path("charts/slv/values.yaml")
+          text = path.read_text()
+          if 'imageRepository: ""' not in text:
+              raise SystemExit(f"imageRepository placeholder missing in {path}")
+          path.write_text(text.replace('imageRepository: ""', f'imageRepository: "{repository}"'))
           PY
-          helm dependency update ./charts/slv-operator
-          helm dependency update ./charts/slv-job
-          helm package ./charts/slv-operator --version "${VERSION}" --destination .
-          helm package ./charts/slv-job --version "${VERSION}" --destination .
+          helm lint ./charts/slv >/dev/null
+          helm package ./charts/slv --version "${VERSION}" --destination .
           helm registry login ghcr.io -u "${{ github.actor }}" -p "${{ secrets.GITHUB_TOKEN }}"
-          helm push "./slv-operator-${VERSION}.tgz" "oci://ghcr.io/${repository_lower}/charts"
-          helm push "./slv-job-${VERSION}.tgz" "oci://ghcr.io/${repository_lower}/charts"
+          helm push "./slv-${VERSION}.tgz" "oci://ghcr.io/${repository_lower}/charts"
       - name: Helm chart dry run
         if: github.event_name != 'push'
         env:

@@ -133,13 +133,9 @@ jobs:
           CHARTS_REPO_BASE="ghcr.io/${GITHUB_REPOSITORY,,}/charts"
           HELM_PAGES_DIR="pages/charts"
           mkdir -p "${HELM_PAGES_DIR}"
-          OPERATOR_VERSIONS=$(oras repo tags "${CHARTS_REPO_BASE}/slv-operator" | sort -Vu)
-          for v in $OPERATOR_VERSIONS; do
-            helm pull "oci://${CHARTS_REPO_BASE}/slv-operator" --version "$v" -d "${HELM_PAGES_DIR}"
-          done
-          JOB_VERSIONS=$(oras repo tags "${CHARTS_REPO_BASE}/slv-job" | sort -Vu)
-          for v in $JOB_VERSIONS; do
-            helm pull "oci://${CHARTS_REPO_BASE}/slv-job" --version "$v" -d "${HELM_PAGES_DIR}"
+          SLV_VERSIONS=$(oras repo tags "${CHARTS_REPO_BASE}/slv" | sort -Vu)
+          for v in $SLV_VERSIONS; do
+            helm pull "oci://${CHARTS_REPO_BASE}/slv" --version "$v" -d "${HELM_PAGES_DIR}"
           done
           helm repo index "${HELM_PAGES_DIR}" --url "${{ steps.pages.outputs.base_url }}/charts"
         shell: bash
@@ -147,12 +143,12 @@ jobs:
         run: |
           CHARTS_REPO_BASE="ghcr.io/${GITHUB_REPOSITORY,,}/charts"
           mkdir -p pages/k8s/samples/deploy
-          LATEST_OPERATOR_CHART_VERSION=$(oras repo tags "${CHARTS_REPO_BASE}/slv-operator" | sort -Vu | tail -n 1)
-          helm pull "oci://${CHARTS_REPO_BASE}/slv-operator" --version $LATEST_OPERATOR_CHART_VERSION --untar -d ./.charts
-          helm template slv ./.charts/slv-operator --namespace slv > pages/k8s/samples/deploy/operator.yaml
-          LATEST_JOB_CHART_VERSION=$(oras repo tags "${CHARTS_REPO_BASE}/slv-job" | sort -Vu | tail -n 1)
-          helm pull "oci://${CHARTS_REPO_BASE}/slv-job" --version $LATEST_JOB_CHART_VERSION --untar -d ./.charts
-          helm template slv ./.charts/slv-job --namespace slv > pages/k8s/samples/deploy/job.yaml
+          rm -rf ./.charts
+          LATEST_SLV_CHART_VERSION=$(oras repo tags "${CHARTS_REPO_BASE}/slv" | sort -Vu | tail -n 1)
+          helm pull "oci://${CHARTS_REPO_BASE}/slv" --version "$LATEST_SLV_CHART_VERSION" --untar -d ./.charts
+          helm template slv ./.charts/slv --namespace slv --set mode=operator > pages/k8s/samples/deploy/operator.yaml
+          helm template slv-job ./.charts/slv --namespace slv --set mode=job > pages/k8s/samples/deploy/job.yaml
+          helm template slv-cron ./.charts/slv --namespace slv --set mode=cronjob --set 'cronjob.schedule=0 * * * *' > pages/k8s/samples/deploy/cronjob.yaml
           cp k8s/crd/slv.sh_slvs.yaml pages/k8s/crd.yaml
           cp k8s/samples/slv_v1_slv.yaml pages/k8s/samples/pets.slv.yaml
       - name: Upload Pages artifact

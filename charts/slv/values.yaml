@@ -1,0 +1,141 @@
+# Execution mode: "operator", "job", or "cronjob".
+mode: operator
+
+# Please ensure that at least one of ["secretBinding","k8sSecret"] are filled.
+# SLV may not work as expected without a secret key or binding specified.
+
+# The secretBinding String
+secretBinding: ""
+
+# The name of the secret in the Kubernetes cluster that contains the secretKey or the secretBinding.
+# The secretKey is to be put inside the key name "SecretKey".
+# (or)
+# The secretBinding is to be put inside the key name "SecretBinding".
+# Ensure that this exists in the same namespace as the release namespace.
+k8sSecret: ""
+
+# The image with tag to be used for SLV.
+# You must ensure that the tag that you use is the same as Chart.Version.
+# Otherwise, helm will throw an error.
+image: ""
+
+# Default container image repository injected by the release workflow
+# (e.g. ghcr.io/<owner>/<repo>). Used when image is not set explicitly.
+imageRepository: ""
+
+# The labels to be set for the Deployment/Job/CronJob.
+labels: {}
+
+# The pod labels to be set for SLV pods.
+podLabels: {}
+
+# The pod annotations to be set for SLV pods.
+podAnnotations: {}
+
+# The nodeSelector to be set for SLV pods.
+nodeSelector: {}
+
+# The affinity to be set for SLV pods.
+affinity: {}
+
+# The tolerations to be set for SLV pods.
+tolerations: []
+
+# Environment variables to be set for the SLV container.
+# Cannot override existing environment variables.
+# E.g. - name: AWS_ROLE_ARN
+#        value: "arn:aws:iam::123456789012:role/slv-role"
+#      - name: SOME_ENV_VAR
+#        value: "some-value"
+env: {}
+
+# Configuration for the ServiceAccount labels and annotations
+serviceAccount:
+  # Whether to create the ServiceAccount.
+  # Default: true
+  # To use an existing ServiceAccount, set this to false and set the name to the existing ServiceAccount name.
+  create: true
+  # The name of the ServiceAccount.
+  name: slv-serviceaccount
+  labels: {}
+  annotations: {}
+
+# Operator mode configuration (mode: operator)
+operator:
+  # The number of replicas to be used by the deployment for SLV pods.
+  replicas: 1
+
+  # Setting resource constraints for SLV operator pods.
+  resource:
+    limits:
+      cpu: ""
+      memory: ""
+    requests:
+      cpu: ""
+      memory: ""
+
+  # Additional volumes to mount in SLV operator pods.
+  volumes: []
+
+  # Volume mounts for the volumes specified above.
+  volumeMounts: []
+
+  webhook:
+    # If set to false, SLV automatically manages TLS certificates for the webhook.
+    # If set to true, you must create the TLS certificates and configuration manually.
+    disableAutomaticCertManagement: false
+
+    # Name of the Kubernetes Service routing to the webhook server.
+    serviceName: "slv-webhook-service"
+
+    # Name of the Secret where TLS certs are stored for the SLV webhook.
+    certSecretName: "slv-webhook-server-cert"
+
+    # Name of the ValidatingWebhookConfiguration for the SLV webhook.
+    validatingWebhookConfigName: "slv-operator-validating-webhook"
+
+    # Annotations to add to the ValidatingWebhookConfiguration.
+    validatingWebhookConfigAnnotations: {}
+
+# Job mode configuration (mode: job)
+job:
+  # Name of the job to run.
+  name: "slv-job"
+
+  # Resource constraints for SLV job pods.
+  resource:
+    limits:
+      cpu: "250m"
+      memory: "250Mi"
+    requests:
+      cpu: "250m"
+      memory: "250Mi"
+
+  # Number of times Kubernetes retries the job on failure.
+  backoffLimit: 4
+
+  # Seconds after completion before the job is deleted.
+  ttlSecondsAfterFinished: 3600
+
+# CronJob mode configuration (mode: cronjob)
+cronjob:
+  # Name of the CronJob.
+  name: "slv-cronjob"
+
+  # Cron schedule for reconciliation runs.
+  schedule: "0 * * * *"
+
+  # Resource constraints for SLV cronjob pods.
+  resource:
+    limits:
+      cpu: "250m"
+      memory: "250Mi"
+    requests:
+      cpu: "250m"
+      memory: "250Mi"
+
+  # Number of times Kubernetes retries a failed cronjob run.
+  backoffLimit: 4
+
+  # Seconds after completion before the job is deleted.
+  ttlSecondsAfterFinished: 3600

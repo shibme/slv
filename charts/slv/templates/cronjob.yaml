@@ -1,0 +1,52 @@
+{{- if eq .Values.mode "cronjob" }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Values.cronjob.name | default "slv-cronjob" }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: slv-cronjob
+    {{- with .Values.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  schedule: {{ .Values.cronjob.schedule | quote }}
+  jobTemplate:
+    spec:
+      ttlSecondsAfterFinished: {{ .Values.cronjob.ttlSecondsAfterFinished | default 3600 }}
+      template:
+        metadata:
+          name: {{ .Values.cronjob.name | default "slv-cronjob" }}
+          labels:
+            app: slv-cronjob
+            {{- with .Values.podLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- with .Values.podAnnotations }}
+          annotations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+        spec:
+          serviceAccountName: {{ .Values.serviceAccount.name }}
+          {{- with .Values.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.affinity }}
+          affinity:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          {{- with .Values.tolerations }}
+          tolerations:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          containers:
+            - name: slv
+              image: {{ include "slv.image" . }}
+              resources:
+                {{- toYaml .Values.cronjob.resource | nindent 16 }}
+              env:
+                {{- include "slv.env" . | nindent 16 }}
+          restartPolicy: Never
+      backoffLimit: {{ .Values.cronjob.backoffLimit | default 4 }}
+{{- end }}

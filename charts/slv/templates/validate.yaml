@@ -1,0 +1,7 @@
+{{- $mode := .Values.mode -}}
+{{- if not (has $mode (list "operator" "job" "cronjob")) -}}
+{{- fail (printf "unsupported mode %q: expected operator, job, or cronjob" $mode) -}}
+{{- end -}}
+{{- if and (eq $mode "cronjob") (empty .Values.cronjob.schedule) -}}
+{{- fail "cronjob.schedule is required when mode is cronjob" -}}
+{{- end -}}

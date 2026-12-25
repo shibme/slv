@@ -1,10 +1,11 @@
+{{- if eq .Values.mode "operator" }}
 apiVersion: v1
 kind: Service
 metadata:
   labels:
     app: slv-operator
-  name: {{ .Values.webhook.serviceName | default "slv-webhook-service" }}
-  namespace: {{ .Release.Namespace }} 
+  name: {{ .Values.operator.webhook.serviceName | default "slv-webhook-service" }}
+  namespace: {{ .Release.Namespace }}
 spec:
   ports:
     - port: 443
@@ -12,3 +13,4 @@ spec:
       targetPort: 9443
   selector:
     app: slv-operator
+{{- end }}

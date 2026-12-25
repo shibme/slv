@@ -47,7 +47,7 @@ The SLV Operator can be easily deployed using the official Helm chart:
 ```bash
 helm repo add slv https://slv.sh/charts
 helm repo update
-helm upgrade --install slv slv/slv-operator --namespace slv --create-namespace
+helm upgrade --install slv slv/slv --namespace slv --create-namespace --set mode=operator
 ```
 
 > **Note:** By default, the operator expects a secret named `slv` in the release namespace containing either the `SecretKey` or `SecretBinding`.
@@ -60,27 +60,31 @@ helm upgrade --install slv slv/slv-operator --namespace slv --create-namespace
 
 | Parameter | Description | Default |
 |---|---|---|
+| `mode` | Execution mode: `operator`, `job`, or `cronjob`. | `operator` |
 | `secretBinding` | Secret binding string used for the environment. Either this or `k8sSecret` must be specified. | `""` |
 | `k8sSecret` | Name of the Kubernetes Secret that contains either the `SecretKey` or `SecretBinding` under keys `SecretKey` or `SecretBinding` respectively. Must be in the release namespace. | `""` |
 | `image` | Full image URL including tag. Must match the Helm chart version. | `"ghcr.io/__SLV_REPOSITORY__:<CHART_VERSION>"` |
-| `resource` | CPU and memory resource limits/requests for the operator pods. Use standard `limits` and `requests` structure. | Refer Helm |
-| `labels` | Additional labels to add to the Deployment | `{}` |
+| `imageRepository` | Image repository used with the chart app version when `image` is not set. | `"ghcr.io/__SLV_REPOSITORY__"` |
+| `operator.resource` | CPU and memory resource limits/requests for the operator pods. Use standard `limits` and `requests` structure. | Refer Helm |
+| `labels` | Additional labels to add to the Deployment. | `{}` |
 | `podLabels` | Additional labels to add to individual SLV pods. | `{}` |
 | `podAnnotations` | Additional annotations to add to individual SLV pods. | `{}` |
 | `nodeSelector` | Node selector for scheduling SLV pods on specific nodes. | `{}` |
 | `affinity` | Pod affinity/anti-affinity rules for scheduling SLV pods. | `{}` |
 | `tolerations` | Tolerations for scheduling SLV pods on tainted nodes. | `[]` |
 | `env` | Environment variables to be set for the SLV operator container. | `{}` |
+| `serviceAccount.create` | Whether to create the ServiceAccount. | `true` |
+| `serviceAccount.name` | Name of the ServiceAccount. | `"slv-serviceaccount"` |
 | `serviceAccount.labels` | Labels to be added to the ServiceAccount. | `{}` |
 | `serviceAccount.annotations` | Annotations to be added to the ServiceAccount. | `{}` |
-| `volumes` | Additional volumes to mount in the SLV pods. | `[]` |
-| `volumeMounts` | Volume mounts for the volumes specified above. | `[]` |
-| `replicas` | Number of SLV operator replicas. | `1` |
-| `webhook.disableAutomaticCertManagement` | If `false`, SLV manages TLS certs for the webhook using the built-in mechanism. If `true`, you must manually manage TLS and caBundle injection. | `false` |
-| `webhook.serviceName` | Name of the Kubernetes service pointing to the webhook server. | `"slv-webhook-service"` |
-| `webhook.validatingWebhookConfigName` | Name of the `ValidatingWebhookConfiguration` resource. | `"slv-operator-validating-webhook"` |
-| `webhook.certSecretName` | Name of the Kubernetes Secret where SLV stores TLS certs for the webhook. | `"slv-webhook-server-cert"` |
-| `webhook.vwhAnnotations` | Additional annotations to add to the `ValidatingWebhookConfiguration` (e.g., for CA injection). | `{}` |
+| `operator.volumes` | Additional volumes to mount in the SLV pods. | `[]` |
+| `operator.volumeMounts` | Volume mounts for the volumes specified above. | `[]` |
+| `operator.replicas` | Number of SLV operator replicas. | `1` |
+| `operator.webhook.disableAutomaticCertManagement` | If `false`, SLV manages TLS certs for the webhook using the built-in mechanism. If `true`, you must manually manage TLS and caBundle injection. | `false` |
+| `operator.webhook.serviceName` | Name of the Kubernetes service pointing to the webhook server. | `"slv-webhook-service"` |
+| `operator.webhook.validatingWebhookConfigName` | Name of the `ValidatingWebhookConfiguration` resource. | `"slv-operator-validating-webhook"` |
+| `operator.webhook.certSecretName` | Name of the Kubernetes Secret where SLV stores TLS certs for the webhook. | `"slv-webhook-server-cert"` |
+| `operator.webhook.validatingWebhookConfigAnnotations` | Additional annotations to add to the `ValidatingWebhookConfiguration` (e.g., for CA injection). | `{}` |
 
 ---
 
@@ -120,7 +124,7 @@ secret/slv created
 
 ### Install the SLV Operator
 ```bash
-helm upgrade --install slv slv/slv-operator --namespace slv --create-namespace
+helm upgrade --install slv slv/slv --namespace slv --create-namespace --set mode=operator
 ```
 #### Output:
 ```bash

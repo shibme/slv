@@ -1,1 +1,0 @@
-{{- include "slvlib.crd" . | nindent 0 }}

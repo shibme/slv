@@ -13,7 +13,7 @@ SLV is implemented as a single Rust workspace at the repository root.
 - `crates/slv-app` — single `slv` binary with `SLV_MODE` dispatch.
 - `crates/slv-testkit` — test normalization helpers.
 - `xtask` — repository automation (`cargo xtask ...`).
-- `charts/` — Helm charts (`slv-operator`, `slv-job`, `slv-lib`).
+- `charts/slv` — single Helm chart supporting `operator`, `job`, and `cronjob` modes.
 - `k8s/` — CRD and sample manifests.
 - `tests/parity` — static fixtures and Rust/PTY/shared-library smoke tests.
 - `website/` — Docusaurus documentation site.

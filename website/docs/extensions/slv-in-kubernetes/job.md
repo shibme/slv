@@ -29,10 +29,10 @@ Deploy the SLV Job easily using the official Helm chart:
 ```bash
 helm repo add slv https://slv.sh/charts
 helm repo update
-helm upgrade --install slv slv/slv-job --set jobName=my-job-$(date +%s)
+helm upgrade --install slv slv/slv --set mode=job --set job.name=my-job-$(date +%s)
 ```
 
-> **Note:** The `jobName` is overridden to ensure uniqueness for each Helm upgrade.
+> **Note:** The `job.name` is overridden to ensure uniqueness for each Helm upgrade.
 > 
 > By default, SLV expects a secret named `slv` in the release namespace, containing either a `SecretKey` or a `SecretBinding`.
 
@@ -42,22 +42,31 @@ helm upgrade --install slv slv/slv-job --set jobName=my-job-$(date +%s)
 
 | Parameter | Description | Default |
 | --- | --- | --- |
+| `mode` | Execution mode: `operator`, `job`, or `cronjob`. Set to `job` or `cronjob` for this chart mode. | `operator` |
 | `secretBinding` | Secret binding string for the environment. | None |
-| `k8sSecret` | Name of the Kubernetes Secret containing the `SecretKey` or `SecretBinding`. | `slv` |
+| `k8sSecret` | Name of the Kubernetes Secret containing the `SecretKey` or `SecretBinding`. If unset, SLV looks for a secret named `slv`. | `""` |
 | `image` | Full image URL including tag. Tag must match the chart version. | `ghcr.io/__SLV_REPOSITORY__:<CHART_VERSION>` |
-| `resource` | CPU and memory resource limits. | `250m` CPU, `250Mi` Memory |
-| `labels` | Additional labels for the deployment. | None |
+| `imageRepository` | Image repository used with the chart app version when `image` is not set. | `ghcr.io/__SLV_REPOSITORY__` |
+| `job.resource` | CPU and memory resource limits/requests for job pods. | `250m` CPU, `250Mi` Memory |
+| `cronjob.resource` | CPU and memory resource limits/requests for cronjob pods. | `250m` CPU, `250Mi` Memory |
+| `labels` | Additional labels for the resources. | None |
 | `podLabels` | Additional labels for the pods. | None |
 | `podAnnotations` | Additional annotations for the pods. | `{}` |
 | `nodeSelector` | Node selector for scheduling SLV pods on specific nodes. | `{}` |
 | `affinity` | Pod affinity/anti-affinity rules for scheduling SLV pods. | `{}` |
 | `tolerations` | Tolerations for scheduling SLV pods on tainted nodes. | `[]` |
-| `env` | Environment variables to be set for the SLV job container. | `{}` |
+| `env` | Environment variables to be set for the SLV container. | `{}` |
+| `serviceAccount.create` | Whether to create the ServiceAccount. | `true` |
+| `serviceAccount.name` | Name of the ServiceAccount. | `"slv-serviceaccount"` |
 | `serviceAccount.labels` | Labels to be added to the ServiceAccount. | `{}` |
 | `serviceAccount.annotations` | Annotations to be added to the ServiceAccount. | `{}` |
-| `backoffLimit` | Number of retries if the job fails. | `4` |
-| `ttlSecondsAfterFinished` | Time to retain job resource after completion (seconds). | `3600` |
-| `schedule` | Cron expression to run as a CronJob. | None |
+| `job.name` | Name of the one-shot Job. | `"slv-job"` |
+| `job.backoffLimit` | Number of retries if the job fails. | `4` |
+| `job.ttlSecondsAfterFinished` | Time to retain job resource after completion (seconds). | `3600` |
+| `cronjob.name` | Name of the CronJob. | `"slv-cronjob"` |
+| `cronjob.schedule` | Cron expression to run as a CronJob. | `"0 * * * *"` |
+| `cronjob.backoffLimit` | Number of retries if the cronjob run fails. | `4` |
+| `cronjob.ttlSecondsAfterFinished` | Time to retain cronjob Job resources after completion (seconds). | `3600` |
 
 ---
 
@@ -95,7 +104,7 @@ kubectl create secret generic slv -n slv --from-literal=SecretKey=SLV_ESK_AEAEKA
 #### Deploy the SLV Job
 
 ```bash
-helm upgrade --install slv slv/slv-job --namespace slv --create-namespace --set jobName=my-job-$(date +%s)
+helm upgrade --install slv slv/slv --namespace slv --create-namespace --set mode=job --set job.name=my-job-$(date +%s)
 ```
 
 #### Apply an SLV Object
@@ -107,7 +116,7 @@ kubectl apply -f https://slv.sh/k8s/samples/pets.slv.yaml
 #### Run the Job Again (if needed)
 
 ```bash
-helm upgrade --install slv slv/slv-job --namespace slv --create-namespace --set jobName=my-job-$(date +%s)
+helm upgrade --install slv slv/slv --namespace slv --create-namespace --set mode=job --set job.name=my-job-$(date +%s)
 ```
 
 #### Retrieve the Corresponding Secret
@@ -135,7 +144,7 @@ kubectl create secret generic slv -n slv --from-literal=SecretKey=SLV_ESK_AEAEKA
 Specify a cron schedule (e.g., every hour):
 
 ```bash
-helm upgrade --install slv slv/slv-job --set schedule="0 * * * *"
+helm upgrade --install slv slv/slv --set mode=cronjob --set cronjob.schedule="0 * * * *"
 ```
 
 #### Apply an SLV Object

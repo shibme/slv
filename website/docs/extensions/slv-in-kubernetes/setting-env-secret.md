@@ -33,7 +33,7 @@ A safer approach involves using a **Secret Binding**, which encapsulates key mat
 You can provide the secret binding string directly via the Helm chart value `secretBinding`:
 
 ```bash
-helm upgrade --install slv slv/slv-operator --set secretBinding=<your-secret-binding>
+helm upgrade --install slv slv/slv --set mode=operator --set secretBinding=<your-secret-binding>
 ```
 
 ### 2. Through a Kubernetes Secret
@@ -50,7 +50,7 @@ kubectl create secret generic slv -n slv --from-literal=SecretBinding=<your-secr
 ```
 
 ```bash
-helm upgrade --install slv slv/slv-operator --set k8sSecret=slv
+helm upgrade --install slv slv/slv --set mode=operator --set k8sSecret=slv
 ```
 
 ---

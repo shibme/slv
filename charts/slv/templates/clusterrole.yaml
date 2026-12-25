@@ -1,0 +1,69 @@
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: slv-clusterrole
+rules:
+  - apiGroups: ["slv.sh"]
+    resources: ["slvs"]
+    verbs:
+      - "get"
+      - "list"
+      - "watch"
+      - "update"
+      - "patch"
+  - apiGroups: ["slv.sh"]
+    resources: ["slvs/status"]
+    verbs:
+      - "get"
+      - "patch"
+      - "update"
+  - apiGroups: ["slv.sh"]
+    resources: ["slvs/finalizers"]
+    verbs:
+      - "update"
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs:
+      - "create"
+      - "get"
+      - "list"
+      - "update"
+      - "delete"
+      - "watch"
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    verbs:
+      - "get"
+      - "create"
+      - "update"
+{{- if eq .Values.mode "operator" }}
+{{- $webhook := .Values.operator.webhook }}
+{{- if or (not $webhook.disableAutomaticCertManagement) (gt (int .Values.operator.replicas) 1) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: slv-webhook-clusterrole
+rules:
+{{- if not $webhook.disableAutomaticCertManagement }}
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    resourceNames: [{{ $webhook.validatingWebhookConfigName | default "slv-operator-validating-webhook" }}]
+    verbs: ["get", "patch", "update"]
+  - apiGroups: ["admissionregistration.k8s.io"]
+    resources: ["validatingwebhookconfigurations"]
+    verbs: ["list", "watch"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["get", "create", "update", "delete", "patch"]
+{{- end }}
+{{- if gt (int .Values.operator.replicas) 1 }}
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+{{- end }}
+{{- end }}
+{{- end }}

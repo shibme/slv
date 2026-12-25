@@ -1,0 +1,109 @@
+{{- if eq .Values.mode "operator" }}
+{{- $webhook := .Values.operator.webhook }}
+{{- $certManagement := not $webhook.disableAutomaticCertManagement }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: slv-operator
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app: slv-operator
+    {{- with .Values.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  replicas: {{ .Values.operator.replicas | default 1 }}
+  selector:
+    matchLabels:
+      app: slv-operator
+  template:
+    metadata:
+      labels:
+        app: slv-operator
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ .Values.serviceAccount.name }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if or .Values.operator.volumes $certManagement }}
+      volumes:
+        {{- with .Values.operator.volumes }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if $certManagement }}
+        - name: cert
+          secret:
+            secretName: {{ $webhook.certSecretName | default "slv-webhook-server-cert" }}
+        {{- end }}
+      {{- end }}
+      containers:
+        - name: slv
+          image: {{ include "slv.image" . }}
+          startupProbe:
+            tcpSocket:
+              port: 9443
+            initialDelaySeconds: 0
+            periodSeconds: 2
+            failureThreshold: 100
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: 8081
+            initialDelaySeconds: 15
+            periodSeconds: 20
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: 8081
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          resources:
+            {{- if $webhook.disableAutomaticCertManagement }}
+            limits:
+              cpu: {{ .Values.operator.resource.limits.cpu | default "200m" }}
+              memory: {{ .Values.operator.resource.limits.memory | default "192Mi" }}
+            requests:
+              cpu: {{ .Values.operator.resource.requests.cpu | default "200m" }}
+              memory: {{ .Values.operator.resource.requests.memory | default "192Mi" }}
+            {{- else }}
+            limits:
+              cpu: {{ .Values.operator.resource.limits.cpu | default "250m" }}
+              memory: {{ .Values.operator.resource.limits.memory | default "256Mi" }}
+            requests:
+              cpu: {{ .Values.operator.resource.requests.cpu | default "250m" }}
+              memory: {{ .Values.operator.resource.requests.memory | default "256Mi" }}
+            {{- end }}
+          env:
+            {{- include "slv.env" . | nindent 12 }}
+          {{- if or .Values.operator.volumeMounts $certManagement }}
+          volumeMounts:
+            {{- with .Values.operator.volumeMounts }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+            {{- if $certManagement }}
+            - name: cert
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+            {{- end }}
+          {{- end }}
+          {{- if gt (int .Values.operator.replicas) 1 }}
+          args:
+            - "--leader-elect=true"
+          {{- end }}
+{{- end }}
