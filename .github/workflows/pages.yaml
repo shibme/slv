@@ -133,22 +133,38 @@ jobs:
           CHARTS_REPO_BASE="ghcr.io/${GITHUB_REPOSITORY,,}/charts"
           HELM_PAGES_DIR="pages/charts"
           mkdir -p "${HELM_PAGES_DIR}"
-          SLV_VERSIONS=$(oras repo tags "${CHARTS_REPO_BASE}/slv" | sort -Vu)
-          for v in $SLV_VERSIONS; do
-            helm pull "oci://${CHARTS_REPO_BASE}/slv" --version "$v" -d "${HELM_PAGES_DIR}"
+          # Releases only publish the unified slv chart. slv-operator is its frozen
+          # predecessor, whose existing versions stay installable from the Helm repo.
+          for chart in slv slv-operator; do
+            if ! versions=$(oras repo tags "${CHARTS_REPO_BASE}/${chart}" | sort -Vu) || [ -z "$versions" ]; then
+              echo "::warning::No published versions found for chart '${chart}'; skipping"
+              continue
+            fi
+            for v in $versions; do
+              helm pull "oci://${CHARTS_REPO_BASE}/${chart}" --version "$v" -d "${HELM_PAGES_DIR}" ||
+                echo "::warning::Could not pull chart '${chart}' version '${v}'; skipping"
+            done
           done
           helm repo index "${HELM_PAGES_DIR}" --url "${{ steps.pages.outputs.base_url }}/charts"
         shell: bash
       - name: Add Kubernetes samples
         run: |
-          CHARTS_REPO_BASE="ghcr.io/${GITHUB_REPOSITORY,,}/charts"
-          mkdir -p pages/k8s/samples/deploy
-          rm -rf ./.charts
-          LATEST_SLV_CHART_VERSION=$(oras repo tags "${CHARTS_REPO_BASE}/slv" | sort -Vu | tail -n 1)
-          helm pull "oci://${CHARTS_REPO_BASE}/slv" --version "$LATEST_SLV_CHART_VERSION" --untar -d ./.charts
-          helm template slv ./.charts/slv --namespace slv --set mode=operator > pages/k8s/samples/deploy/operator.yaml
-          helm template slv-job ./.charts/slv --namespace slv --set mode=job > pages/k8s/samples/deploy/job.yaml
-          helm template slv-cron ./.charts/slv --namespace slv --set mode=cronjob --set 'cronjob.schedule=0 * * * *' > pages/k8s/samples/deploy/cronjob.yaml
+          SAMPLES_DIR="pages/k8s/samples/deploy"
+          mkdir -p "${SAMPLES_DIR}"
+          # Render from the newest charts pulled into the Helm repo above.
+          latest_chart() { find pages/charts -name "$1-[0-9]*.tgz" | sort -V | tail -n 1; }
+          SLV_CHART=$(latest_chart slv)
+          OPERATOR_CHART=$(latest_chart slv-operator)
+          if [ -n "$SLV_CHART" ]; then
+            helm template slv "$SLV_CHART" --namespace slv --set mode=operator > "${SAMPLES_DIR}/operator.yaml"
+            helm template slv-job "$SLV_CHART" --namespace slv --set mode=job > "${SAMPLES_DIR}/job.yaml"
+            helm template slv-cron "$SLV_CHART" --namespace slv --set mode=cronjob --set 'cronjob.schedule=0 * * * *' > "${SAMPLES_DIR}/cronjob.yaml"
+          elif [ -n "$OPERATOR_CHART" ]; then
+            echo "::warning::No slv chart available; generating only the operator sample from slv-operator"
+            helm template slv "$OPERATOR_CHART" --namespace slv > "${SAMPLES_DIR}/operator.yaml"
+          else
+            echo "::warning::No charts available; skipping the deployment samples"
+          fi
           cp k8s/crd/slv.sh_slvs.yaml pages/k8s/crd.yaml
           cp k8s/samples/slv_v1_slv.yaml pages/k8s/samples/pets.slv.yaml
       - name: Upload Pages artifact

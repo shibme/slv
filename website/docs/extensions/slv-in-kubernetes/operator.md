@@ -52,6 +52,19 @@ helm upgrade --install slv slv/slv --namespace slv --create-namespace --set mode
 
 > **Note:** By default, the operator expects a secret named `slv` in the release namespace containing either the `SecretKey` or `SecretBinding`.
 
+### Moving from the `slv-operator` chart
+
+SLV is now released as a single `slv` chart. The `slv-operator` chart gets no new versions, but its existing versions can still be installed from the same Helm repository.
+
+When you switch a release to the `slv` chart, move these values under `operator`. Values left at the top level are ignored.
+
+| `slv-operator` | `slv` |
+|---|---|
+| `replicas` | `operator.replicas` |
+| `resource` | `operator.resource` |
+| `volumes`, `volumeMounts` | `operator.volumes`, `operator.volumeMounts` |
+| `webhook.*` | `operator.webhook.*` |
+
 ---
 
 ## Helm Chart Values
