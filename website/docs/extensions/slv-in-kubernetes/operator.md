@@ -54,7 +54,7 @@ helm upgrade --install slv slv/slv --namespace slv --create-namespace --set mode
 
 ### Moving from the `slv-operator` chart
 
-SLV is now released as a single `slv` chart. The `slv-operator` chart gets no new versions, but its existing versions can still be installed from the same Helm repository.
+SLV is now released as a single `slv` chart. The `slv-operator` chart it replaces gets no new versions.
 
 When you switch a release to the `slv` chart, move these values under `operator`. Values left at the top level are ignored.
 

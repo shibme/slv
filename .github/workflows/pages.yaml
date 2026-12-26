@@ -134,7 +134,7 @@ jobs:
           HELM_PAGES_DIR="pages/charts"
           mkdir -p "${HELM_PAGES_DIR}"
           # Releases only publish the unified slv chart. slv-operator is its frozen
-          # predecessor, whose existing versions stay installable from the Helm repo.
+          # predecessor: any versions still in this repository's registry are served too.
           for chart in slv slv-operator; do
             if ! versions=$(oras repo tags "${CHARTS_REPO_BASE}/${chart}" | sort -Vu) || [ -z "$versions" ]; then
               echo "::warning::No published versions found for chart '${chart}'; skipping"
