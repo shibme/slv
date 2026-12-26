@@ -350,88 +350,73 @@ fn emit_yaml_value(value: &Value, indent_spaces: usize, out: &mut String) -> Res
     }
 }
 
+/// Longest key, in bytes, that yaml.v3 writes as `key:`. Longer keys need the explicit
+/// `? key` form, because YAML parsers reject `key:` when the key is over 1024 characters.
+const MAX_SIMPLE_KEY_LEN: usize = 128;
+
+/// Writes map entries at `indent_spaces`. The caller has already indented the first one.
 fn emit_yaml_map(
     map: &serde_json::Map<String, Value>,
     indent_spaces: usize,
     out: &mut String,
 ) -> Result<(), String> {
+    let nested_indent = (indent_spaces / 4 + 1) * 4;
     let mut keys: Vec<&String> = map.keys().collect();
     keys.sort_by(|a, b| natural_cmp(a, b));
-    for key in keys {
-        let value = &map[key];
-        indent(out, indent_spaces);
-        out.push_str(&format_yaml_scalar(&Value::String(key.clone())));
-        out.push(':');
-        match value {
-            Value::Object(nested) if !nested.is_empty() => {
-                out.push('\n');
-                emit_yaml_map(nested, indent_spaces + 4, out)?;
-            }
-            Value::Array(items) if !items.is_empty() => {
-                out.push('\n');
-                emit_yaml_seq(items, indent_spaces + 4, out)?;
-            }
-            other => {
-                out.push(' ');
-                out.push_str(&format_yaml_scalar(other));
-                out.push('\n');
-            }
+    for (idx, key) in keys.into_iter().enumerate() {
+        if idx > 0 {
+            indent(out, indent_spaces);
         }
+        let explicit = key.len() > MAX_SIMPLE_KEY_LEN || key.contains(['\n', '\r']);
+        if explicit {
+            out.push_str("? ");
+        }
+        out.push_str(&format_yaml_string(key));
+        if explicit {
+            out.push('\n');
+            indent(out, indent_spaces);
+        }
+        out.push(':');
+        let column = explicit.then_some(indent_spaces + 1);
+        emit_yaml_nested(&map[key], nested_indent, column, out)?;
     }
     Ok(())
 }
 
+/// Writes list items at `indent_spaces`. The caller has already indented the first one.
 fn emit_yaml_seq(items: &[Value], indent_spaces: usize, out: &mut String) -> Result<(), String> {
-    for item in items {
-        indent(out, indent_spaces);
-        out.push('-');
-        match item {
-            Value::Object(map) if !map.is_empty() => {
-                // yaml.v3 places the first mapping key after "- " and aligns the rest.
-                let mut keys: Vec<&String> = map.keys().collect();
-                keys.sort_by(|a, b| natural_cmp(a, b));
-                for (idx, key) in keys.iter().enumerate() {
-                    let value = &map[*key];
-                    if idx == 0 {
-                        out.push(' ');
-                    } else {
-                        out.push('\n');
-                        indent(out, indent_spaces + 2);
-                    }
-                    out.push_str(&format_yaml_scalar(&Value::String((*key).clone())));
-                    out.push(':');
-                    match value {
-                        Value::Object(nested) if !nested.is_empty() => {
-                            out.push('\n');
-                            emit_yaml_map(nested, indent_spaces + 6, out)?;
-                        }
-                        Value::Array(nested) if !nested.is_empty() => {
-                            out.push('\n');
-                            emit_yaml_seq(nested, indent_spaces + 6, out)?;
-                        }
-                        other => {
-                            out.push(' ');
-                            out.push_str(&format_yaml_scalar(other));
-                            out.push('\n');
-                        }
-                    }
-                }
-                if keys.is_empty() {
-                    out.push_str(" {}\n");
-                }
-            }
-            Value::Array(nested) if !nested.is_empty() => {
-                out.push('\n');
-                emit_yaml_seq(nested, indent_spaces + 4, out)?;
-            }
-            other => {
-                out.push(' ');
-                out.push_str(&format_yaml_scalar(other));
-                out.push('\n');
-            }
+    for (idx, item) in items.iter().enumerate() {
+        if idx > 0 {
+            indent(out, indent_spaces);
         }
+        out.push('-');
+        emit_yaml_nested(item, indent_spaces + 2, Some(indent_spaces + 1), out)?;
     }
     Ok(())
+}
+
+/// Writes the value after a `:` or `-`. Maps and lists start at `indent_spaces`: on the same
+/// line when `column` gives the current position (after `-` or an explicit key), else on the next.
+fn emit_yaml_nested(
+    value: &Value,
+    indent_spaces: usize,
+    column: Option<usize>,
+    out: &mut String,
+) -> Result<(), String> {
+    let has_entries = match value {
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        _ => false,
+    };
+    match column {
+        _ if !has_entries => out.push(' '),
+        Some(column) => indent(out, indent_spaces - column),
+        None => {
+            out.push('\n');
+            indent(out, indent_spaces);
+        }
+    }
+    emit_yaml_value(value, indent_spaces, out)
 }
 
 fn format_yaml_scalar(value: &Value) -> String {
@@ -689,6 +674,77 @@ mod tests {
         assert!(yaml.contains("creationTimestamp: \"2026-12-17T17:42:25Z\"\n"));
         assert!(!yaml.contains("        - '{{SLV.app.app__app__name}}'\n"));
         assert!(yaml.contains("    name: '{{SLV.app.app__app__name}}'\n"));
+    }
+
+    /// The expected text is what Go `yaml.v3` writes for the same value. `SHORT` and `LONG`
+    /// stand for keys of 128 and 129 bytes, either side of its limit for `key:` lines.
+    #[test]
+    fn yaml_emitter_lays_out_nested_values_like_go() {
+        let expand = |text: &str| {
+            text.replace("SHORT", &"s".repeat(128))
+                .replace("LONG", &"l".repeat(129))
+        };
+        for (value, expected) in [
+            (r#"{"SHORT": "v", "LONG": "v"}"#, "? LONG\n: v\nSHORT: v\n"),
+            (r#"{"LONG": {}}"#, "? LONG\n: {}\n"),
+            (r#"{"LONG": ["a", "b"]}"#, "? LONG\n:   - a\n    - b\n"),
+            (
+                r#"{"LONG": {"a": {"b": 1}, "c": [2]}}"#,
+                "? LONG\n:   a:\n        b: 1\n    c:\n        - 2\n",
+            ),
+            (
+                r#"{"LONG": {"LONG": {"a": 1}}}"#,
+                "? LONG\n:   ? LONG\n    :   a: 1\n",
+            ),
+            (
+                r#"{"LONG": [{"a": 1, "b": 2}, {"a": 3}]}"#,
+                "? LONG\n:   - a: 1\n      b: 2\n    - a: 3\n",
+            ),
+            (
+                r#"{"a": [{"LONG": 1, "z": 2}, {"LONG": {"b": 3}}, {"LONG": [4]}]}"#,
+                "a:\n    - ? LONG\n      : 1\n      z: 2\n    - ? LONG\n      : b: 3\n    - ? LONG\n      : - 4\n",
+            ),
+            (r#"{"{{LONG}}": 1}"#, "? '{{LONG}}'\n: 1\n"),
+            (
+                r#"{"a": [{"b": 1, "c": [2], "d": {"e": {"f": 3}}}, {"g": 4}]}"#,
+                "a:\n    - b: 1\n      c:\n        - 2\n      d:\n        e:\n            f: 3\n    - g: 4\n",
+            ),
+            (
+                r#"{"a": [["b", "c"], ["d", ["e"]], [{"f": 1, "g": 2}]]}"#,
+                "a:\n    - - b\n      - c\n    - - d\n      - - e\n    - - f: 1\n        g: 2\n",
+            ),
+            (
+                r#"[{"a": 1, "b": {"c": 2}}, "d", ["e"], {}, [], null]"#,
+                "- a: 1\n  b:\n    c: 2\n- d\n- - e\n- {}\n- []\n- null\n",
+            ),
+        ] {
+            let value: Value = serde_json::from_str(&expand(value)).unwrap();
+            assert_eq!(marshal_yaml_value(&value).unwrap(), expand(expected));
+        }
+    }
+
+    /// YAML parsers reject `key:` when the key is over 1024 characters.
+    #[test]
+    fn yaml_with_long_or_multiline_keys_reads_back() {
+        let long_keys = [128, 129, 1024, 1025, 2579].map(|len| "k".repeat(len));
+        let multiline_key = "line one\nline two".to_string();
+        for key in long_keys.into_iter().chain([multiline_key]) {
+            for value in [
+                serde_json::json!("v"),
+                serde_json::json!(null),
+                serde_json::json!(["a", ["b"]]),
+                serde_json::json!({"a": {"b": 1}}),
+                serde_json::json!([{"a": 1, "b": [2]}]),
+            ] {
+                let document = serde_json::json!({
+                    "list": [{ key.as_str(): value }, { "a": 1, key.as_str(): value }],
+                    "map": { "a": 1, key.as_str(): value, "z": 2 },
+                });
+                let yaml = marshal_yaml_value(&document).unwrap();
+                let read_back = parse_yaml_value(yaml.as_bytes());
+                assert_eq!(read_back.as_ref(), Ok(&document), "{yaml}");
+            }
+        }
     }
 
     #[test]

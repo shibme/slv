@@ -5,7 +5,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use slv_core::commons;
 use slv_core::crypto::SecretKey;
-use slv_core::environments::{EnvManifest, Environment, USER};
+use slv_core::environments::{EnvManifest, Environment, SERVICE, USER};
 use slv_core::envproviders;
 use slv_core::helpers;
 use slv_core::settings::Settings;
@@ -86,6 +86,42 @@ fn environment_defs_and_manifests_match_go_fixtures() {
     assert_eq!(settings.sync_interval, 3600);
     assert!(!settings.allow_groups);
     assert!(settings.allow_vault_sharing);
+}
+
+/// Quantum-safe public keys are over 2,500 characters, too long for a `key:` line.
+#[test]
+fn environment_manifests_with_quantum_safe_keys_stay_readable() {
+    let work = unique_test_dir("quantum-safe-manifest");
+    let new_env = |name, quantum_safe| Environment::new(name, SERVICE, quantum_safe).unwrap().0;
+
+    let path = work.join("new.yaml").to_str().unwrap().to_string();
+    let (first, second) = (new_env("first", true), new_env("second", true));
+    let mut manifest = EnvManifest::new_manifest(&path).unwrap();
+    manifest.put_env(first.clone()).unwrap();
+    let mut manifest = EnvManifest::get_manifest(&path).unwrap();
+    manifest.put_env(second.clone()).unwrap();
+    let mut manifest = EnvManifest::get_manifest(&path).unwrap();
+    assert_eq!(manifest.get_env(&first.public_key), Some(&first));
+    assert_eq!(manifest.get_env(&second.public_key), Some(&second));
+    manifest.delete_env(&first.public_key).unwrap();
+    let manifest = EnvManifest::get_manifest(&path).unwrap();
+    assert_eq!(manifest.list_envs(), [&second]);
+
+    // Changing a manifest from the Go version keeps its long key as Go wrote it.
+    let path = work.join("go.yaml").to_str().unwrap().to_string();
+    fs::copy(corpus("manifests/environments.yaml"), &path).unwrap();
+    let go_yaml = fs::read_to_string(&path).unwrap();
+    let mut manifest = EnvManifest::get_manifest(&path).unwrap();
+    let (root, existing) = (manifest.root.clone(), manifest.list_envs()[0].clone());
+    let added = new_env("added", false);
+    manifest.put_env(added.clone()).unwrap();
+    let manifest = EnvManifest::get_manifest(&path).unwrap();
+    assert_eq!(manifest.root, root);
+    assert_eq!(manifest.get_env(&existing.public_key), Some(&existing));
+    assert_eq!(manifest.get_env(&added.public_key), Some(&added));
+    let long_key = format!("\n    ? {}\n    :   ", existing.public_key);
+    assert!(go_yaml.contains(&long_key));
+    assert!(fs::read_to_string(&path).unwrap().contains(&long_key));
 }
 
 #[test]
