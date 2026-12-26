@@ -17,9 +17,9 @@ function resolveRepository(): string {
       return match[1];
     }
   } catch {
-    // Local builds without a GitHub remote use a neutral placeholder.
+    // Local builds without a GitHub remote use the original repository.
   }
-  return 'local/slv';
+  return 'amagioss/slv';
 }
 
 function resolveSiteUrl(): string {
@@ -61,6 +61,8 @@ const config: Config = {
 
   markdown: {
     mermaid: true,
+    // Commands in the docs use the original site. Point them at the site being built.
+    preprocessor: ({fileContent}) => fileContent.replaceAll('https://slv.sh/', `${siteUrl}${baseUrl}`),
   },
   // Even if you don't use internationalization, you can use this field to set
   // useful metadata like html lang. For example, if your site is Chinese, you

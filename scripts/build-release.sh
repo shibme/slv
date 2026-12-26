@@ -101,6 +101,12 @@ with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=9) as zf
 PY
 }
 
+# GitHub points the README's ../../ links at the repository showing it. Copies in
+# downloads need full links.
+write_readme() {
+  sed "s|](\.\./\.\./|](https://github.com/${REPOSITORY:-amagioss/slv}/|g" "$ROOT/README.md" > "$1"
+}
+
 build_app() {
   local os="$1" arch="$2" triple="$3"
   local target_dir="target/${triple}/release"
@@ -111,7 +117,8 @@ build_app() {
   local src="$target_dir/$exe"
   [ -f "$src" ] || { echo "Missing app binary: $src" >&2; exit 1; }
   local out="$DIST_DIR/slv_${os}_${arch}.zip"
-  zip_add "$out" "$src::$arcname" "$ROOT/LICENSE::LICENSE" "$ROOT/README.md::README.md"
+  write_readme "$target_dir/README.md"
+  zip_add "$out" "$src::$arcname" "$ROOT/LICENSE::LICENSE" "$target_dir/README.md::README.md"
   echo "built $out"
 }
 
@@ -143,7 +150,7 @@ build_shared() {
   cp "$lib" "$stage/$lib_name"
   cp "$ROOT/crates/slv-sharedlib/include/slv.h" "$stage/slv.h"
   cp "$ROOT/LICENSE" "$stage/LICENSE"
-  cp "$ROOT/README.md" "$stage/README.md"
+  write_readme "$stage/README.md"
   local out="$DIST_DIR/slv-shared-lib_${os}_${arch}.zip"
   local entries=()
   for f in "$stage"/*; do entries+=("$f::$(basename "$f")"); done

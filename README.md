@@ -30,7 +30,7 @@ SLV (Secure Local Vault) is a free and open-source tool that revolutionizes secr
 
 ## 🤝 Contributing
 
-We welcome contributions! Please see our [contributing guidelines](https://slv.sh/contributing) for details.
+We welcome contributions! Please see our [contributing guidelines](https://slv.sh/docs/contributing) for details.
 
 1. Fork the repository
 2. Create your feature branch (`git checkout -b feature/amazing-feature`)
@@ -45,9 +45,9 @@ This project is licensed under the MIT License - see the [LICENSE](LICENSE) file
 ## 🔗 Links
 
 - **Documentation**: [https://slv.sh](https://slv.sh)
-- **GitHub**: [https://github.com/shibme/slv](https://github.com/shibme/slv)
-- **Issues**: [https://github.com/shibme/slv/issues](https://github.com/shibme/slv/issues)
-- **Releases**: [https://github.com/shibme/slv/releases](https://github.com/shibme/slv/releases)
+- **GitHub**: [Source code](../../)
+- **Issues**: [Report a bug or request a feature](../../issues)
+- **Releases**: [Downloads and release notes](../../releases)
 
 ---
 

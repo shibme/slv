@@ -9,7 +9,7 @@ import styles from './index.module.css';
 
 export default function Home(): ReactNode {
   const {siteConfig} = useDocusaurusContext();
-  const repositoryUrl = String(siteConfig.customFields?.repositoryUrl ?? 'https://github.com/local/slv');
+  const repositoryUrl = String(siteConfig.customFields?.repositoryUrl ?? 'https://github.com/amagioss/slv');
   const bannerUrl = useBaseUrl('/img/slv-banner.svg');
   const featuresRef = useRef<HTMLDivElement>(null);
   const openSourceRef = useRef<HTMLDivElement>(null);

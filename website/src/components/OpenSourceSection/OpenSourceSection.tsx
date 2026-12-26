@@ -11,7 +11,7 @@ interface GitHubStats {
 
 export default function OpenSourceSection(): React.JSX.Element {
   const {siteConfig} = useDocusaurusContext();
-  const repository = String(siteConfig.customFields?.repository ?? 'local/slv');
+  const repository = String(siteConfig.customFields?.repository ?? 'amagioss/slv');
   const repositoryUrl = String(siteConfig.customFields?.repositoryUrl ?? `https://github.com/${repository}`);
   const [isVisible, setIsVisible] = useState(false);
   const [stats, setStats] = useState<GitHubStats>({ 

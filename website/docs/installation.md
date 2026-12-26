@@ -26,14 +26,14 @@ irm https://slv.sh/scripts/install.ps1 | iex
 ---
 
 ## Install a specific version
-You can use the same install script to install specific versions of SLV 
+You can use the same install script to install any version on the [releases page](https://github.com/__SLV_REPOSITORY__/releases). Replace `<VERSION>` with its number.
 ### MacOS/Linux
 ```bash
-curl -fsSL https://slv.sh/scripts/install.sh | sh -s v0.16.3
+curl -fsSL https://slv.sh/scripts/install.sh | sh -s v<VERSION>
 ```
 ### Windows (Powershell)
 ```powershell
-$v="v0.16.3"; irm https://slv.sh/scripts/install.ps1 | iex
+$v="<VERSION>"; irm https://slv.sh/scripts/install.ps1 | iex
 ```
 
 ---

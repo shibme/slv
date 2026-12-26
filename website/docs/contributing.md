@@ -132,8 +132,8 @@ environment details (OS, Rust/SLV version), and relevant logs.
 
 ## Questions?
 
-Use GitHub Discussions or Issues, or check the documentation at
-[slv.sh](https://slv.sh).
+Use GitHub Discussions or Issues, or check the
+[documentation](./overview.md).
 
 ## License
 
