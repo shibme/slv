@@ -118,7 +118,14 @@ build_app() {
 build_shared() {
   local os="$1" arch="$2" triple="$3"
   local target_dir="target/${triple}/release"
-  cargo "$CARGO_BUILDER" --locked --release --target "$triple" -p slv-sharedlib
+  if [ "$os" = "darwin" ]; then
+    # Programs that link the library look for it by this name. The default is its
+    # path on the build machine, which stops them from starting anywhere else.
+    cargo rustc --locked --release --target "$triple" -p slv-sharedlib --lib -- \
+      -Clink-arg=-Wl,-install_name,@rpath/slv.dylib
+  else
+    cargo "$CARGO_BUILDER" --locked --release --target "$triple" -p slv-sharedlib
+  fi
   local lib=""
   case "$os" in
     darwin) lib="$target_dir/libslv_sharedlib.dylib" ;;
