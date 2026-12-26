@@ -3,7 +3,7 @@
 $ErrorActionPreference = 'Stop'
 
 if ($v) {
-  $Version = "v${v}"
+  $Version = "v" + ($v -replace '^v', '')
 }
 if ($Args.Length -eq 1) {
   $Version = $Args.Get(0)
@@ -36,9 +36,15 @@ if (!(Test-Path $BinDir)) {
   New-Item $BinDir -ItemType Directory | Out-Null
 }
 
-curl.exe -Lo $SLVZip $DownloadUrl
+curl.exe --fail -Lo $SLVZip $DownloadUrl
+if ($LASTEXITCODE -ne 0) {
+  throw "Could not download ${DownloadUrl}"
+}
 
 tar.exe xf $SLVZip -C $BinDir
+if ($LASTEXITCODE -ne 0) {
+  throw "Could not extract ${SLVZip}"
+}
 
 Remove-Item $SLVZip
 

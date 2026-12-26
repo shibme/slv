@@ -82,8 +82,8 @@ PYPS1
   rm -f "$PS_TMP/work/install.ps1.bak"
   cat > "$PS_TMP/bin/curl.exe" <<'SH'
 #!/bin/sh
-# shim: curl.exe -Lo <dest> <file://url>
-cp "${3#file://}" "$2"
+# shim: curl.exe --fail -Lo <dest> <file://url>
+cp "${4#file://}" "$3"
 SH
   chmod +x "$PS_TMP/bin/curl.exe"
   docker run --rm --platform linux/amd64 \
@@ -95,5 +95,19 @@ SH
   [ -s "$PS_TMP/work/install/bin/slv.exe" ]
   file "$PS_TMP/work/install/bin/slv.exe" | grep -q "PE32+ executable"
   echo "install.ps1 syntax + emulated extraction smoke ok"
+  # A version works with or without its "v", and a failed download must not end in success.
+  printf '#!/bin/sh\necho "$4" >> /ps/urls.log\nexit 22\n' > "$PS_TMP/bin/curl.exe"
+  docker run --rm --platform linux/amd64 -v "$PS_TMP":/ps \
+    -e PATH=/ps/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    -e HOME=/ps/work/home -e SLV_INSTALL=/ps/work/install \
+    mcr.microsoft.com/powershell:latest \
+    pwsh -NoProfile -Command 'foreach ($v in "v1.2.3", "1.2.3") {
+      try { Get-Content -Raw /ps/work/install.ps1 | Invoke-Expression }
+      catch { if ("$_" -like "Could not download *") { continue } }
+      exit 1
+    }
+    exit 0'
+  [ "$(cat "$PS_TMP/urls.log")" = "$(printf 'https://github.com/%s/releases/download/v1.2.3/slv_windows_amd64.zip\n' "$REPOSITORY" "$REPOSITORY")" ]
+  echo "install.ps1 version and failed download checks ok"
   rm -rf "$PS_TMP"
 fi
