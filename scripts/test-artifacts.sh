@@ -61,6 +61,10 @@ if os.path.exists(checksum_file):
 print(f"artifact layout ok: {len(app_zips)} app zips, {len(shared_zips)} shared-lib zips")
 PY
 
+if compgen -G "$DIST_DIR/slv*_darwin_*.zip" >/dev/null; then
+  python3 "$ROOT/scripts/verify-macho.py" "$DIST_DIR"
+fi
+
 # Run the host platform binary from its staged zip, when present.
 case "$(uname -s)-$(uname -m)" in
   Darwin-arm64) host=darwin_arm64; exe=slv ;;

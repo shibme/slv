@@ -374,7 +374,6 @@ jobs:
       matrix:
         include:
           - { os: ubuntu-latest, zip: slv_linux_amd64.zip }
-          - { os: macos-latest, zip: slv_darwin_arm64.zip }
           - { os: windows-latest, zip: slv_windows_amd64.zip }
     steps:
       - name: Download release bundle

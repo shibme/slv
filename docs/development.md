@@ -52,3 +52,18 @@ scripts/helm-dry-run.sh
 
 The hidden experimental `slv web` REST API remains a deferred gap in
 `crates/slv-api`.
+
+## macOS builds
+
+CI builds the macOS artifacts on Linux. `scripts/setup-macos-cross.sh` sets up
+the system's clang, the LLD that ships with Rust, and a pinned Apple SDK. Linux
+cannot run the result, so `scripts/verify-macho.py` checks the binaries instead:
+architecture, oldest supported macOS, linked libraries, code signature, and the
+shared library's exports.
+
+To test the latest release on a real Mac runner, start the Test Action workflow
+by hand:
+
+```bash
+gh workflow run test-action.yaml
+```

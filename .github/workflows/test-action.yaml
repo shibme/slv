@@ -48,10 +48,8 @@ jobs:
         shell: bash
     strategy:
       matrix:
-        os:
-          - macos-latest
-          - windows-latest
-          - ubuntu-latest
+        # Only manual runs use macOS, because its runners are often unavailable.
+        os: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["ubuntu-latest", "windows-latest", "macos-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
         version:
           - 'latest'
     steps:

@@ -142,16 +142,16 @@ fn map_windows_keyring_error(err: keyring_core::Error) -> KeyringError {
 /// Go's `go-keyring` stores values on macOS with a well-known prefix so that
 /// binary data survives `/usr/bin/security` output handling. Rust must decode
 /// and encode the same representation to interoperate with existing Go data.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const GO_KEYRING_ENCODED_PREFIX: &str = "go-keyring-encoded:";
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 const GO_KEYRING_BASE64_PREFIX: &str = "go-keyring-base64:";
 #[cfg(target_os = "macos")]
 const SECURITY_BINARY: &str = "/usr/bin/security";
 #[cfg(target_os = "macos")]
 const MAX_SECURITY_LINE_LEN: usize = 4095;
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn go_shell_quote(value: &str) -> String {
     if value.is_empty() {
         return "''".to_string();
@@ -168,7 +168,7 @@ fn go_shell_quote(value: &str) -> String {
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn decode_go_hex(value: &str) -> Option<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
         return None;
@@ -183,7 +183,7 @@ fn decode_go_hex(value: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
 fn decode_go_keyring_output(output: &[u8]) -> Result<Vec<u8>, KeyringError> {
     let text = match std::str::from_utf8(output) {
         Ok(text) => text.trim().to_string(),
@@ -586,7 +586,6 @@ mod tests {
             Err(ERR_NOT_FOUND.to_string())
         );
     }
-    #[cfg(target_os = "macos")]
     #[test]
     fn macos_go_keyring_encoding_matches_go() {
         use base64::Engine;

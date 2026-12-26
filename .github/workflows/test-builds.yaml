@@ -122,8 +122,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: darwin, arch: amd64, runner: macos-15-intel, target: x86_64-apple-darwin, tool: cargo }
-          - { os: darwin, arch: arm64, runner: macos-latest, target: aarch64-apple-darwin, tool: cargo }
+          - { os: darwin, arch: amd64, runner: ubuntu-latest, target: x86_64-apple-darwin, tool: cargo }
+          - { os: darwin, arch: arm64, runner: ubuntu-latest, target: aarch64-apple-darwin, tool: cargo }
           - { os: linux, arch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-musl, tool: zigbuild }
           - { os: linux, arch: arm64, runner: ubuntu-latest, target: aarch64-unknown-linux-musl, tool: zigbuild }
           - { os: linux, arch: arm, runner: ubuntu-latest, target: armv7-unknown-linux-musleabihf, tool: zigbuild }
@@ -144,6 +144,9 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
+      - name: Set up macOS cross compiler
+        if: matrix.os == 'darwin'
+        run: scripts/setup-macos-cross.sh "${{ matrix.target }}" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -227,6 +230,9 @@ jobs:
                   assert os.path.exists(package), f"missing {package}"
           print("ok")
           PY
+      - name: Check macOS binary
+        if: matrix.os == 'darwin'
+        run: python3 scripts/verify-macho.py target/release-dist
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
@@ -243,8 +249,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { os: darwin, arch: amd64, runner: macos-15-intel, target: x86_64-apple-darwin, tool: cargo }
-          - { os: darwin, arch: arm64, runner: macos-latest, target: aarch64-apple-darwin, tool: cargo }
+          - { os: darwin, arch: amd64, runner: ubuntu-latest, target: x86_64-apple-darwin, tool: cargo }
+          - { os: darwin, arch: arm64, runner: ubuntu-latest, target: aarch64-apple-darwin, tool: cargo }
           - { os: linux, arch: amd64, runner: ubuntu-latest, target: x86_64-unknown-linux-gnu, tool: zigbuild }
           - { os: linux, arch: arm64, runner: ubuntu-latest, target: aarch64-unknown-linux-gnu, tool: zigbuild }
           - { os: linux, arch: arm, runner: ubuntu-latest, target: armv7-unknown-linux-gnueabihf, tool: zigbuild }
@@ -265,6 +271,9 @@ jobs:
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
+      - name: Set up macOS cross compiler
+        if: matrix.os == 'darwin'
+        run: scripts/setup-macos-cross.sh "${{ matrix.target }}" "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
