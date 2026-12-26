@@ -572,15 +572,20 @@ fn resolves_non_string(s: &str) -> bool {
         && bytes[8..10].iter().all(u8::is_ascii_digit)
 }
 
-/// yaml.v3 `keyList.Less` natural ordering for string keys.
+/// yaml.v3 `keyList.Less` natural ordering for string keys. It must never contradict itself:
+/// Rust's sort may panic if it does.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let ar: Vec<char> = a.chars().collect();
     let br: Vec<char> = b.chars().collect();
+    let push_digit = |number: i64, digit: char| {
+        let digit = i64::from(digit.to_digit(10).unwrap_or(0));
+        number.saturating_mul(10).saturating_add(digit)
+    };
     let mut digits = false;
     let mut i = 0;
     while i < ar.len() && i < br.len() {
         if ar[i] == br[i] {
-            digits = ar[i].is_numeric();
+            digits = ar[i].is_ascii_digit();
             i += 1;
             continue;
         }
@@ -590,7 +595,8 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             return ar[i].cmp(&br[i]);
         }
         if al || bl {
-            return if digits { al.cmp(&bl) } else { bl.cmp(&al) };
+            // After digits a letter sorts first ("a1b" < "a12"), elsewhere last ("a_b" < "ab").
+            return if digits { bl.cmp(&al) } else { al.cmp(&bl) };
         }
         let mut ai = i;
         let mut bi = i;
@@ -598,7 +604,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
         let mut bn: i64 = 0;
         if ar[i] == '0' || br[i] == '0' {
             let mut j = i;
-            while j > 0 && ar[j - 1].is_numeric() {
+            while j > 0 && ar[j - 1].is_ascii_digit() {
                 j -= 1;
                 if ar[j] != '0' {
                     an = 1;
@@ -607,12 +613,12 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
                 }
             }
         }
-        while ai < ar.len() && ar[ai].is_numeric() {
-            an = an * 10 + ar[ai].to_digit(10).unwrap_or(0) as i64;
+        while ai < ar.len() && ar[ai].is_ascii_digit() {
+            an = push_digit(an, ar[ai]);
             ai += 1;
         }
-        while bi < br.len() && br[bi].is_numeric() {
-            bn = bn * 10 + br[bi].to_digit(10).unwrap_or(0) as i64;
+        while bi < br.len() && br[bi].is_ascii_digit() {
+            bn = push_digit(bn, br[bi]);
             bi += 1;
         }
         if an != bn {
@@ -652,9 +658,53 @@ mod tests {
 
     #[test]
     fn natural_sort_matches_yaml_v3_examples() {
-        let mut keys = vec!["a10", "a2", "a1", "b", "a"];
+        // The strings from yaml.v3's own TestSortedOutput, in order.
+        let sorted = [
+            "", ".1", ".2", ".a", "1", "2", "a!10", "a/0001", "a/002", "a/3", "a/10", "a/11",
+            "a/0012", "a/100", "a~10", "ab/1", "b/1", "b/01", "b/2", "b/02", "b/3", "b/03", "b1",
+            "b01", "b3", "c2.10", "c10.2", "d1", "d7", "d7abc", "d12", "d12a", "e2b", "e4b",
+            "e21a",
+        ];
+        let mut keys: Vec<&str> = sorted.iter().rev().copied().collect();
         keys.sort_by(|a, b| natural_cmp(a, b));
-        assert_eq!(keys, vec!["a", "a1", "a2", "a10", "b"]);
+        assert_eq!(keys, sorted);
+    }
+
+    #[test]
+    fn natural_sort_never_contradicts_itself() {
+        let mut seed = 0x9e3779b97f4a7c15u64;
+        let mut random_key = |parts: &[&str]| -> String {
+            (0..5)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    parts[seed as usize % parts.len()]
+                })
+                .collect()
+        };
+        for parts in [
+            &["A", "B", "_", "0", "1", "2"][..],
+            &[
+                "a",
+                "-",
+                "0",
+                "7",
+                "\u{2167}",
+                "\u{bd}",
+                "\u{663}",
+                "9999999999",
+            ][..],
+        ] {
+            let mut keys: Vec<String> = (0..400).map(|_| random_key(parts)).collect();
+            keys.sort_by(|a, b| natural_cmp(a, b));
+            for (idx, a) in keys.iter().enumerate() {
+                for b in &keys[idx..] {
+                    assert!(natural_cmp(a, b).is_le(), "{a} should not sort after {b}");
+                    assert!(natural_cmp(b, a).is_ge(), "{b} should not sort before {a}");
+                }
+            }
+        }
     }
 
     #[test]
