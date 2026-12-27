@@ -45,6 +45,12 @@ impl Page {
     }
 }
 
+/// Stands for every secret on the screen, whatever its length.
+pub const CONCEALED: &str = "••••••••";
+
+/// How long a secret stays readable after somebody has asked to see it.
+pub const REVEAL_TIME: Duration = Duration::from_secs(10);
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FieldKind {
     Text,
@@ -64,6 +70,8 @@ pub struct FormField {
     pub placeholder: String,
     pub check_char: String,
     pub field_width: u16,
+    /// The text is only readable while the user asks for it.
+    pub secret: bool,
 }
 
 impl FormField {
@@ -77,6 +85,7 @@ impl FormField {
             placeholder: String::new(),
             check_char: "X".to_string(),
             field_width: 40,
+            secret: false,
         }
     }
 
@@ -104,6 +113,7 @@ impl FormField {
             placeholder: String::new(),
             check_char: "X".to_string(),
             field_width: 40,
+            secret: false,
         }
     }
 
@@ -117,6 +127,7 @@ impl FormField {
             placeholder: String::new(),
             check_char: "X".to_string(),
             field_width: 40,
+            secret: false,
         }
     }
 
@@ -138,6 +149,20 @@ impl FormField {
     pub fn width(mut self, width: u16) -> Self {
         self.field_width = width;
         self
+    }
+
+    pub fn secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+
+    /// The field as it may be drawn.
+    pub fn on_screen(&self, revealed: bool) -> Self {
+        let mut field = self.clone();
+        if field.secret && !revealed {
+            field.value = "•".repeat(field.value.chars().count());
+        }
+        field
     }
 
     pub fn as_bool(&self) -> bool {
@@ -251,6 +276,8 @@ pub struct ConfirmModal {
 pub struct TextModal {
     pub title: String,
     pub text: String,
+    /// The text without its secrets, if it has any.
+    pub concealed: Option<String>,
     pub scroll: usize,
     pub copyable: bool,
     pub focus_close: bool,
@@ -260,6 +287,7 @@ pub struct DetailsModal {
     pub title: String,
     pub lines: Vec<String>,
     pub value: String,
+    pub secret: bool,
     pub scroll: usize,
     pub focus_value: bool,
 }
@@ -302,11 +330,23 @@ pub struct VaultItemView {
     pub name: String,
     pub plaintext: bool,
     pub kind: String,
+    /// Empty while the vault is locked.
     pub value: String,
-    pub masked: bool,
+    /// The value must not be on the screen now.
+    pub concealed: bool,
     pub error: bool,
     pub encrypted_at: Option<String>,
     pub hash: String,
+}
+
+impl VaultItemView {
+    pub fn on_screen(&self) -> &str {
+        if self.concealed {
+            CONCEALED
+        } else {
+            &self.value
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -565,6 +605,10 @@ pub struct App {
     pub vault_item_selected: usize,
     pub vault_items_have_selection: bool,
     pub vault_item_filter: String,
+    /// The user has locked the vault. It stays that way until the user unlocks it.
+    pub vault_kept_locked: bool,
+    /// Since when the selected secret is readable. All others are concealed.
+    pub revealed_at: Option<Instant>,
 
     pub vault_form: Option<VaultFormState>,
     pub vault_form_interacted: bool,
@@ -646,6 +690,8 @@ impl App {
             vault_item_selected: 1,
             vault_items_have_selection: false,
             vault_item_filter: String::new(),
+            vault_kept_locked: false,
+            revealed_at: None,
             vault_form: None,
             vault_form_interacted: false,
             vault_form_help_active: false,
@@ -714,20 +760,41 @@ impl App {
     }
 
     pub fn show_text(&mut self, title: &str, text: impl Into<String>, copyable: bool) {
+        self.revealed_at = None;
         self.overlay = Some(Overlay::Text(TextModal {
             title: title.to_string(),
             text: text.into(),
+            concealed: None,
             scroll: 0,
             copyable,
             focus_close: false,
         }));
     }
 
-    pub fn show_details(&mut self, title: &str, lines: Vec<String>, value: String) {
+    /// Shows a text without its secrets, until the user asks for them.
+    pub fn show_secret_text(&mut self, title: &str, text: String, concealed: String) {
+        let concealed = (concealed != text).then_some(concealed);
+        self.show_text(title, text, true);
+        if let Some(Overlay::Text(modal)) = self.overlay.as_mut() {
+            modal.concealed = concealed;
+        }
+    }
+
+    fn show_environment(&mut self, title: &str, env: &Environment) {
+        self.show_secret_text(
+            title,
+            format_env_details(env, true),
+            format_env_details(env, false),
+        );
+    }
+
+    pub fn show_details(&mut self, title: &str, lines: Vec<String>, value: String, secret: bool) {
+        self.revealed_at = None;
         self.overlay = Some(Overlay::Details(DetailsModal {
             title: title.to_string(),
             lines,
             value,
+            secret,
             scroll: 0,
             focus_value: true,
         }));
@@ -762,10 +829,47 @@ impl App {
     }
 
     pub fn show_form(&mut self, form: FormModal) {
+        self.revealed_at = None;
         self.overlay = Some(Overlay::Form(form));
     }
 
+    pub fn is_revealed(&self) -> bool {
+        self.revealed_at.is_some()
+    }
+
+    fn toggle_reveal(&mut self) {
+        self.revealed_at = match self.revealed_at {
+            Some(_) => None,
+            None => Some(Instant::now()),
+        };
+    }
+
+    /// Reading, typing and copying keep a secret on the screen. Everything else conceals it.
+    fn keeps_revealed(&self, key: ratatui::crossterm::event::KeyEvent) -> bool {
+        use ratatui::crossterm::event::KeyCode;
+        let reading = matches!(key.code, KeyCode::Char('x' | 'X' | 'c' | 'C'));
+        let scrolling = matches!(
+            key.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Char('j' | 'k')
+        );
+        match self.overlay {
+            Some(Overlay::Form(_)) => true,
+            Some(Overlay::Text(_) | Overlay::Details(_)) => reading || scrolling,
+            _ => reading,
+        }
+    }
+
     pub fn tick(&mut self) {
+        if self
+            .revealed_at
+            .is_some_and(|since| since.elapsed() > REVEAL_TIME)
+        {
+            self.revealed_at = None;
+        }
         let splash_duration = if self.motion_enabled { 976 } else { 400 };
         if self.show_splash
             && self.splash_started.elapsed() > Duration::from_millis(splash_duration)
@@ -842,6 +946,14 @@ impl App {
         }
     }
 
+    fn reveal_hint(&self) -> &'static str {
+        if self.is_revealed() {
+            "x: Hide"
+        } else {
+            "x: Show"
+        }
+    }
+
     pub fn status_help(&self) -> String {
         match self.page {
             Page::Main => "Main Menu: ↑/↓ Navigate | Enter: Select | v: Vaults | p: Profiles | e: Environments | s: System | h: Help | ?: Help".to_string(),
@@ -861,7 +973,7 @@ impl App {
                 match self.vault_view_focus {
                     0 => format!("Vault: ↑/↓ Navigate | Tab: Next | l: {lock_action} | r: Reload | e: Edit vault | m: Actions"),
                     1 => format!("Accessors: ↑/↓ Navigate | Enter: Details | Tab: Next | l: {lock_action} | r: Reload | e: Edit vault | m: Actions"),
-                    _ => format!("Items: ↑/↓ Navigate | Enter: View | c: Copy | a: Add | e: Edit | d: Delete | /: Filter | l: {lock_action} | r: Reload | m: Actions"),
+                    _ => format!("Items: ↑/↓ | Enter: View | {} | c: Copy | a: Add | e: Edit | d: Delete | /: Filter | l: {lock_action} | m: Actions", self.reveal_hint()),
                 }
             }
             Page::VaultEdit => {
@@ -908,17 +1020,27 @@ impl App {
                         edit.field
                     );
                 }
-                if self.env_focus == EnvFocus::Session {
-                    return "Session Environment: ↑↓ Navigate | c: Copy field | Tab: Switch | Ctrl+N: New Environment".to_string();
-                }
-                if self.env_focus == EnvFocus::SelfEnv {
-                    return "Self Environment: ↑↓ Navigate | c: Copy field | Tab: Switch | Ctrl+N: New Environment".to_string();
+                let reveal = |env: &Environment| {
+                    if env.binding.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | {} EDS", self.reveal_hint())
+                    }
+                };
+                let top = match self.env_focus {
+                    EnvFocus::Session => Some(("Session", self.session_environment())),
+                    EnvFocus::SelfEnv => Some(("Self", self.self_environment())),
+                    _ => None,
+                };
+                if let Some((title, env)) = top {
+                    let reveal = env.as_ref().map(reveal).unwrap_or_default();
+                    return format!("{title} Environment: ↑↓ Navigate{reveal} | c: Copy field | Tab: Switch | Ctrl+N: New Environment");
                 }
                 match (&self.env_view, self.env_focus) {
                     (EnvView::List, EnvFocus::Search) => "Search Environments: Type to search (name, email, tag, public key or EDS)".to_string(),
                     (EnvView::List, _) => "Environments: ↑↓ Navigate | Enter: Details | a: New | e: Edit | d: Delete | c: Copy key | /: Search | r: Refresh | m: Actions | Tab: Switch".to_string(),
-                    (EnvView::Details(_), _) => "Environment: ↑↓ Navigate | Enter: Edit field | e: Edit all | d: Delete | c: Copy | m: Actions | Backspace: Back | Tab: Switch".to_string(),
-                    (EnvView::Eds(_), _) => "Environment from EDS: ↑↓ Navigate | c: Copy | a: Add to profile | m: Actions | /: Search | Tab: Switch".to_string(),
+                    (EnvView::Details(env), _) => format!("Environment: ↑↓ Navigate{} | Enter: Edit field | e: Edit all | d: Delete | c: Copy | m: Actions | Backspace: Back | Tab: Switch", reveal(env)),
+                    (EnvView::Eds(env), _) => format!("Environment from EDS: ↑↓ Navigate{} | c: Copy | a: Add to profile | m: Actions | /: Search | Tab: Switch", reveal(env)),
                 }
             }
             Page::NewEnvironment => match self.env_wizard.step {
@@ -926,7 +1048,7 @@ impl App {
                 1 => "Environment Metadata: Tab: Next field | Enter: Submit | Ctrl+S: Submit | Esc: Back".to_string(),
                 2 => "Provider Configuration: Tab: Next field | Enter: Submit | Ctrl+S: Submit | Esc: Back".to_string(),
                 3 => "Review Environment: Tab: Navigate | Enter: Create | Ctrl+S: Create | Esc: Back".to_string(),
-                _ => "Environment Created: ↑/↓: Navigate table | c: Copy field | Tab: To buttons | Shift+Tab: To table".to_string(),
+                _ => format!("Environment Created: ↑/↓: Navigate table | {} secrets | c: Copy field | Tab: To buttons | Shift+Tab: To table", self.reveal_hint()),
             },
             Page::System => "System: ↑/↓ Navigate | Enter: Run action | r: Refresh | c: Copy info | Esc: Back".to_string(),
             Page::Help => "Help - Press ESC to go back".to_string(),
@@ -1049,6 +1171,7 @@ impl App {
             Ok(mut vault) => {
                 if vault.is_locked()
                     && !self.isolated
+                    && !self.vault_kept_locked
                     && let Ok(key) = session::get_secret_key()
                 {
                     let _ = vault.unlock(&key);
@@ -1071,6 +1194,7 @@ impl App {
     }
 
     pub fn open_vault_instance(&mut self, vault: Vault, path: &str, success_message: &str) {
+        self.vault_kept_locked = false;
         let mut items = vault
             .get_all_items()
             .map(|map| map.into_iter().collect::<Vec<_>>())
@@ -1098,6 +1222,7 @@ impl App {
     }
 
     pub fn open_vault(&mut self, path: PathBuf) {
+        self.vault_kept_locked = false;
         match Vault::open(path.to_str().unwrap_or("")) {
             Ok(mut vault) => {
                 if vault.is_locked()
@@ -1459,6 +1584,20 @@ impl App {
     }
 
     pub fn handle_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
+        self.revealed_at = if self.keeps_revealed(key) {
+            // Somebody who reads on or types is still there, so the time starts again.
+            self.revealed_at.map(|_| Instant::now())
+        } else {
+            None
+        };
+        let had_overlay = self.overlay.is_some();
+        self.route_key(key);
+        if had_overlay != self.overlay.is_some() {
+            self.revealed_at = None;
+        }
+    }
+
+    fn route_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
         if self.show_splash {
             if key.code != KeyCode::Null || key.modifiers != KeyModifiers::NONE {
@@ -1597,6 +1736,9 @@ impl App {
                     clipboard::write(&text);
                     self.set_message("Copied to clipboard");
                 }
+                KeyCode::Char('x') | KeyCode::Char('X') if modal.concealed.is_some() => {
+                    self.toggle_reveal()
+                }
                 _ => {}
             },
             Overlay::Details(modal) => match key.code {
@@ -1614,6 +1756,7 @@ impl App {
                     clipboard::write(&text);
                     self.set_message("Copied to clipboard");
                 }
+                KeyCode::Char('x') | KeyCode::Char('X') if modal.secret => self.toggle_reveal(),
                 _ => {}
             },
             Overlay::ActionMenu(menu) => match key.code {
@@ -1644,7 +1787,16 @@ impl App {
                 }
                 _ => {}
             },
-            Overlay::Form(_) => {
+            Overlay::Form(form) => {
+                if key.modifiers.contains(KeyModifiers::CONTROL)
+                    && matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X'))
+                {
+                    if form.fields.iter().any(|field| field.secret) {
+                        self.toggle_reveal();
+                        self.load_current_value();
+                    }
+                    return;
+                }
                 let mut close_cancel = false;
                 let mut submit = false;
                 let mut accept_text = false;
@@ -1740,6 +1892,14 @@ impl App {
                         && field.kind != FieldKind::Checkbox
                     {
                         field.value.push_str(&text);
+                    }
+                }
+                if let Some(Overlay::Form(form)) = self.overlay.as_mut() {
+                    // What will be encrypted is a secret, and so is what has been encrypted.
+                    match form.kind {
+                        FormKind::AddSecret => form.fields[1].secret = form.fields[2].as_bool(),
+                        FormKind::EditSecret => form.fields[1].secret |= form.fields[2].as_bool(),
+                        _ => {}
                     }
                 }
                 if close_cancel {
@@ -2038,6 +2198,7 @@ impl App {
         } else {
             profiles::get_active_profile().ok()
         };
+        let root = profile.as_ref().and_then(|p| p.get_root().ok().flatten());
         let mut accessors = vault.list_accessors().unwrap_or_default();
         accessors.sort_by(|a, b| {
             a.to_slv_string()
@@ -2046,12 +2207,13 @@ impl App {
         });
         for key in accessors {
             let key_str = key.to_slv_string().unwrap_or_default();
-            let mut env = None;
-            if let Some(profile) = &profile
-                && let Ok(Some(found)) = profile.get_env(&key_str)
-            {
-                env = Some(found);
-            }
+            let env = match &profile {
+                Some(profile) => match profile.get_env(&key_str) {
+                    Ok(Some(found)) => Some(found),
+                    _ => root.clone().filter(|root| root.public_key == key_str),
+                },
+                None => None,
+            };
             out.push(env.unwrap_or_else(|| Environment {
                 public_key: key_str.clone(),
                 name: "Unknown".to_string(),
@@ -2272,11 +2434,12 @@ impl App {
             self.go_back();
             return;
         }
-        if matches!(
-            key.code,
-            KeyCode::Char('l') | KeyCode::Char('L') | KeyCode::Char('x') | KeyCode::Char('X')
-        ) {
+        if matches!(key.code, KeyCode::Char('l') | KeyCode::Char('L')) {
             self.toggle_vault_lock();
+            return;
+        }
+        if matches!(key.code, KeyCode::Char('x') | KeyCode::Char('X')) {
+            self.reveal_selected_secret();
             return;
         }
         if matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')) {
@@ -2370,7 +2533,7 @@ impl App {
                                 lines.push(format!("Email: {}", entry.email));
                             }
                             lines.push("Public Key:".to_string());
-                            self.show_details("Accessor Details", lines, entry.key);
+                            self.show_details("Accessor Details", lines, entry.key, false);
                         }
                     }
                     KeyCode::Char('c') | KeyCode::Char('C') => {
@@ -2478,15 +2641,18 @@ impl App {
         };
         let needle = self.vault_item_filter.to_lowercase();
         let locked = vault.is_locked();
+        // Behind a dialog, everything stays concealed.
+        let revealed = (self.is_revealed() && self.overlay.is_none() && self.vault_view_focus == 2)
+            .then(|| self.vault_item_selected.saturating_sub(1));
         items
             .iter()
             .filter(|(name, _)| needle.is_empty() || name.to_lowercase().contains(&needle))
-            .map(|(name, item)| {
+            .enumerate()
+            .map(|(index, (name, item))| {
                 let plaintext = item.is_plaintext();
                 let kind = if plaintext { "Plaintext" } else { "Secret" }.to_string();
-                let masked = locked && !plaintext;
-                let (value, error) = if masked {
-                    ("••••••••".to_string(), false)
+                let (value, error) = if locked && !plaintext {
+                    (String::new(), false)
                 } else {
                     match item.value_string() {
                         Ok(value) => (value, false),
@@ -2498,7 +2664,7 @@ impl App {
                     plaintext,
                     kind,
                     value,
-                    masked,
+                    concealed: !plaintext && !error && (locked || revealed != Some(index)),
                     error,
                     encrypted_at: item.encrypted_at().map(|t| {
                         t.with_timezone(&chrono::Local)
@@ -2508,6 +2674,25 @@ impl App {
                 }
             })
             .collect()
+    }
+
+    fn reveal_selected_secret(&mut self) {
+        let items = self.visible_vault_items();
+        let selected = items.get(self.vault_item_selected.saturating_sub(1));
+        let Some(item) = selected.filter(|_| self.vault_view_focus == 2) else {
+            self.set_message("Select a secret first: Tab, then ↑/↓");
+            return;
+        };
+        if item.plaintext || item.error {
+            return;
+        }
+        if self.vault.as_ref().is_some_and(|(_, v, _)| v.is_locked()) {
+            self.show_error(
+                "Cannot show a secret while the vault is locked. Press l to unlock it first.",
+            );
+            return;
+        }
+        self.toggle_reveal();
     }
 
     fn show_selected_item_details(&mut self) {
@@ -2532,7 +2717,8 @@ impl App {
             lines.push(format!("Hash: {}", item.hash));
         }
         lines.push("Value:".to_string());
-        self.show_details("Item Details", lines, item.value);
+        let secret = !item.plaintext && !item.error;
+        self.show_details("Item Details", lines, item.value, secret);
     }
 
     fn add_secret_modal(&mut self) {
@@ -2541,7 +2727,7 @@ impl App {
             "Add New Item",
             vec![
                 FormField::text("Name *", ""),
-                FormField::textarea("Value: ", ""),
+                FormField::textarea("Value: ", "").secret(),
                 FormField::checkbox("Encrypted", true).check_mark("✓"),
             ],
         )
@@ -2562,18 +2748,40 @@ impl App {
             );
             return;
         }
+        let value = if item.plaintext {
+            FormField::textarea("Value: ", &item.value)
+        } else {
+            FormField::textarea("Value: ", "")
+                .placeholder("Type a new value. Ctrl+X brings up the current one.")
+                .secret()
+        };
         let mut form = FormModal::new(
             FormKind::EditSecret,
             "Edit Item",
             vec![
                 FormField::text("Name", &item.name).disabled(),
-                FormField::textarea("Value: ", &item.value),
+                value,
                 FormField::checkbox("Encrypted", !item.plaintext).check_mark("✓"),
             ],
         )
         .buttons(&["Cancel", "Edit"]);
         form.focus = 1;
         self.show_form(form);
+    }
+
+    /// Whoever asks to see the value while editing gets the current one, ready to be changed.
+    fn load_current_value(&mut self) {
+        let revealed = self.is_revealed();
+        let items = self.visible_vault_items();
+        if let Some(Overlay::Form(form)) = self.overlay.as_mut()
+            && form.kind == FormKind::EditSecret
+            && revealed
+            && form.fields[1].value.is_empty()
+            && let Some(item) = items.into_iter().find(|i| i.name == form.fields[0].value)
+            && !item.error
+        {
+            form.fields[1].value = item.value;
+        }
     }
 
     fn delete_selected_secret(&mut self) {
@@ -2658,13 +2866,15 @@ impl App {
                 self.show_error(format!("Error unlocking vault: {error}"));
                 return;
             }
-            self.refresh_current_vault(&path);
+            self.vault_kept_locked = false;
         } else {
+            self.vault_kept_locked = true;
             if let Some((_, vault, _)) = self.vault.as_mut() {
                 vault.lock();
             }
-            self.refresh_current_vault(&path);
         }
+        // Reading the file again also forgets the values that were decrypted before.
+        self.refresh_current_vault(&path);
     }
 
     fn open_vault_edit_page(&mut self) {
@@ -2908,7 +3118,11 @@ impl App {
             } else {
                 "Lock vault".to_string()
             },
-            description: "Toggle vault lock state".to_string(),
+            description: if locked {
+                "Open the secrets with your key".to_string()
+            } else {
+                "Keep the secrets closed until you unlock them".to_string()
+            },
             danger: false,
             action: Box::new(|app| app.toggle_vault_lock()),
         });
@@ -3195,6 +3409,7 @@ impl App {
             }
             KeyCode::Home => *selected = 0,
             KeyCode::End if !rows.is_empty() => *selected = rows.len() - 1,
+            KeyCode::Char('x') | KeyCode::Char('X') => self.toggle_reveal(),
             KeyCode::Char('c') | KeyCode::Char('C') => {
                 if let Some((label, value)) = rows.get(*selected) {
                     if value.is_empty() {
@@ -3337,6 +3552,7 @@ impl App {
                             self.env_details_selected += 1;
                         }
                     }
+                    KeyCode::Char('x') | KeyCode::Char('X') => self.toggle_reveal(),
                     KeyCode::Char('c') | KeyCode::Char('C') => {
                         if let Some((label, text)) = rows.get(self.env_details_selected) {
                             if !text.is_empty() {
@@ -3677,7 +3893,7 @@ impl App {
             return;
         };
         let text = match self.env_focus {
-            EnvFocus::Session | EnvFocus::SelfEnv => format_env_details(&env),
+            EnvFocus::Session | EnvFocus::SelfEnv => format_env_details(&env, true),
             _ => env.public_key.clone(),
         };
         clipboard::write(&text);
@@ -3786,11 +4002,7 @@ impl App {
                             } else {
                                 &root.name
                             };
-                            app.show_text(
-                                &format!("Root Environment: {label}"),
-                                format_env_details(&root),
-                                true,
-                            );
+                            app.show_environment(&format!("Root Environment: {label}"), &root);
                         }
                         Ok(None) => app.show_info("No environment registered as root."),
                         Err(error) => {
@@ -3813,11 +4025,7 @@ impl App {
                     } else {
                         &env.name
                     };
-                    app.show_text(
-                        &format!("Self Environment: {label}"),
-                        format_env_details(&env),
-                        true,
-                    );
+                    app.show_environment(&format!("Self Environment: {label}"), &env);
                 }
                 None => app.show_info("No environment registered as self."),
             }),
@@ -3911,8 +4119,8 @@ impl App {
                 self.reload_environments();
                 let eds = env.to_def_str(true).unwrap_or_default();
                 self.show_info(format!(
-                    "Registered as self environment.\n\n{}\n\nEDS:\n{eds}",
-                    format_env_details(&env)
+                    "Registered as self environment.\n\n{}\n\nEDS to share, without the secret binding:\n{eds}",
+                    format_env_details(&env, false)
                 ));
             }
             Err(error) => self.show_error(format!("Error registering self environment: {error}")),
@@ -4391,6 +4599,7 @@ impl App {
                     self.env_wizard.result_selected += 1;
                 }
             }
+            KeyCode::Char('x') | KeyCode::Char('X') => self.toggle_reveal(),
             KeyCode::Char('c') | KeyCode::Char('C') if !self.env_wizard.result_focus_buttons => {
                 let rows = self.env_result_rows();
                 if let Some((label, value)) = rows.get(self.env_wizard.result_selected)
@@ -5078,7 +5287,22 @@ impl App {
     }
 }
 
-pub fn format_env_details(env: &Environment) -> String {
+/// What a row about an environment may show. The binding opens the environment together with a
+/// password or a key service, and the definition string carries it along.
+pub fn env_value<'a>(env: &Environment, label: &str, value: &'a str, revealed: bool) -> &'a str {
+    let secret = match label {
+        "Secret Key" | "Secret Binding" => true,
+        "EDS" => !env.binding.is_empty(),
+        _ => false,
+    };
+    if secret && !revealed {
+        CONCEALED
+    } else {
+        value
+    }
+}
+
+pub fn format_env_details(env: &Environment, revealed: bool) -> String {
     let eds = env.to_def_str(false);
     let mut out = String::new();
     out.push_str(&format!(
@@ -5098,10 +5322,13 @@ pub fn format_env_details(env: &Environment) -> String {
     }
     out.push_str(&format!("Public Key: {}\n", env.public_key));
     if !env.binding.is_empty() {
-        out.push_str(&format!("Secret Binding: {}\n", env.binding));
+        out.push_str(&format!(
+            "Secret Binding: {}\n",
+            env_value(env, "Secret Binding", &env.binding, revealed)
+        ));
     }
     match eds {
-        Ok(eds) => out.push_str(&format!("EDS: {eds}")),
+        Ok(eds) => out.push_str(&format!("EDS: {}", env_value(env, "EDS", &eds, revealed))),
         Err(error) => out.push_str(&format!("EDS: error: {error}")),
     }
     out
@@ -5127,7 +5354,7 @@ pub fn context_help(page: Page) -> (&'static str, &'static str) {
         ),
         Page::VaultView => (
             "Vault View Help",
-            "Vault View\n\nTab             Switch Metadata / Access / Items tables\n↑/↓            Navigate rows\nEnter          View secret or accessor details\nc              Copy selected secret value\na              Add secret (Items table)\ne              Edit secret (Items table) / Edit vault (Metadata or Access)\nd              Delete selected secret (Items table)\nl              Lock / unlock vault\nr              Reload vault\n/              Filter secrets (Items table)\nm              Actions\n1–5            Jump to another section\nEsc or q       Back to vault browser",
+            "Vault View\n\nTab             Switch Metadata / Access / Items tables\n↑/↓            Navigate rows\nEnter          View secret or accessor details\nx              Show / hide selected secret\nc              Copy selected secret value\na              Add secret (Items table)\ne              Edit secret (Items table) / Edit vault (Metadata or Access)\nd              Delete selected secret (Items table)\nl              Lock / unlock vault\nr              Reload vault\n/              Filter secrets (Items table)\nm              Actions\n1–5            Jump to another section\nEsc or q       Back to vault browser",
         ),
         Page::VaultEdit => (
             "Vault Edit Help",
@@ -5139,11 +5366,11 @@ pub fn context_help(page: Page) -> (&'static str, &'static str) {
         ),
         Page::Environments => (
             "Environments Help",
-            "Environments\n\n↑/↓            Navigate results / fields\nEnter          View environment details (and Enter again to edit a field)\na              New environment wizard\ne              Edit selected environment (Name / Email / Tags)\nd              Delete selected environment from active profile\nc              Copy selected field / public key\n/              Focus search (name, email, tag, public key or EDS)\nr              Refresh list\nm              Actions (copy EDS, delete, root, self, K8s)\nTab            Switch panels / search\nBackspace/Esc  Back from details or EDS view\nEsc or q       Back to main menu",
+            "Environments\n\n↑/↓            Navigate results / fields\nEnter          View environment details (and Enter again to edit a field)\na              New environment wizard\ne              Edit selected environment (Name / Email / Tags)\nd              Delete selected environment from active profile\nx              Show / hide an EDS that holds a secret binding\nc              Copy selected field / public key\n/              Focus search (name, email, tag, public key or EDS)\nr              Refresh list\nm              Actions (copy EDS, delete, root, self, K8s)\nTab            Switch panels / search\nBackspace/Esc  Back from details or EDS view\nEsc or q       Back to main menu",
         ),
         Page::NewEnvironment => (
             "New Environment Help",
-            "New Environment Wizard\n\n↑/↓            Select provider / navigate\nEnter          Select / next / create\nTab            Next field or button\nSpace          Toggle checkbox\nCtrl+S         Submit current step\nEsc            Previous step / cancel",
+            "New Environment Wizard\n\n↑/↓            Select provider / navigate\nEnter          Select / next / create\nTab            Next field or button\nSpace          Toggle checkbox\nCtrl+S         Submit current step\nx              Show / hide the secrets of the new environment\nc              Copy selected field of the new environment\nEsc            Previous step / cancel",
         ),
         Page::Profiles => (
             "Profiles Help",
@@ -5175,7 +5402,13 @@ Common list & table keys:
 - a: Add / new          e: Edit
 - d: Delete             c: Copy
 - r: Refresh            /: Search or filter
-- m: Actions menu       Space: Toggle / reveal
+- m: Actions menu       Space: Toggle
+- x: Show / hide a secret
+
+Secrets on the screen:
+- Secrets stay concealed until you press x. They hide again after 10 seconds,
+  when you move on, or when you press x once more.
+- c copies a secret without showing it.
 
 Main Menu:
 - v: Vaults | p: Profiles | e: Environments | s: System | h: Help
@@ -5193,6 +5426,7 @@ Vault Browser:
 Vault View:
 - Tab: Switch Metadata / Access / Items tables
 - Enter: View secret or accessor details
+- x: Show / hide selected secret
 - c: Copy selected secret value
 - a / e / d: Add / edit / delete secret (Items table)
 - e: Edit vault metadata and access (Metadata or Access table)
@@ -5210,6 +5444,7 @@ Environments:
 - e: Edit selected environment (Name / Email / Tags)
 - d: Delete selected environment from active profile
 - c: Copy selected field / environment value / public key
+- x: Show / hide an EDS that holds a secret binding
 - /: Focus search (name, email, tag, public key or SLV_EDS_)
 - r: Refresh      m: Environment actions
 - Actions menu: copy EDS, delete, set root, register self, show root/self/K8s
@@ -5244,6 +5479,7 @@ Modals:
 - Enter: Activate button
 - Ctrl+S: Save form
 - c (text viewers): Copy content to clipboard
+- x (text viewers) or Ctrl+X (forms): Show / hide secrets
 
 Legacy shortcuts:
 - Ctrl+N (new), Ctrl+E (edit), Ctrl+D (delete), Ctrl+S (save/sync),

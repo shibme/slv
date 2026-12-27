@@ -52,6 +52,99 @@ def screen_text(raw: bytes) -> str:
     return screen.text()
 
 
+def cli(args: list[str], cwd: pathlib.Path, env: dict[str, str]) -> str:
+    return subprocess.run(
+        [str(BIN), *args], cwd=cwd, env=env, check=True, capture_output=True, text=True, timeout=30
+    ).stdout
+
+
+def check_secrets_on_screen(base: pathlib.Path, env: dict[str, str]) -> str:
+    """Secrets are concealed until x is pressed, and a locked vault stays locked."""
+    work = base / "secrets"
+    work.mkdir()
+    created = cli(["env", "new", "service", "direct", "--name", "ci", "--ecc"], work, env)
+    fields = {
+        line.split(":", 1)[0].strip(): line.split(":", 1)[1].strip()
+        for line in created.splitlines()
+        if ":" in line
+    }
+    vault = ["-v", "app.slv.yaml"]
+    cli(["vault", "new", *vault, "--ecc", "-k", fields["Public Key"]], work, env)
+    cli(["vault", "put", *vault, "-n", "db_password", "--value", "correct-horse-battery"], work, env)
+    env = {**env, "SLV_ENV_SECRET_KEY": fields["Secret Key"]}
+    proc, master, raw = start(work, env)
+    secret = "correct-horse-battery"
+
+    def press(keys: bytes, seconds: float = 0.3) -> str:
+        os.write(master, keys)
+        pump(master, raw, seconds)
+        return screen_text(bytes(raw))
+
+    try:
+        pump(master, raw, 0.8)
+        press(b" ")  # skip splash
+        press(b"1")
+        press(b"\t")
+        text = press(b"\r\t\t")
+        if "[UNLOCKED]" not in text or "db_password" not in text:
+            return f"the vault is not open:\n{text}"
+        if secret in text:
+            return f"the secret is on the screen without being asked for:\n{text}"
+        if secret not in press(b"x"):
+            return f"x does not show the secret:\n{screen_text(bytes(raw))}"
+        if secret in press(b"x"):
+            return "x does not conceal the secret again"
+        if "[LOCKED]" not in press(b"l", 0.5):
+            return f"the vault does not stay locked:\n{screen_text(bytes(raw))}"
+        if "[LOCKED]" not in press(b"r", 0.5):
+            return "reloading has unlocked the vault"
+        text = press(b"x")
+        if secret in text or "Cannot show a secret" not in text:
+            return f"a locked vault shows its secret:\n{text}"
+        press(b"\x1b", 0.5)
+        if "[UNLOCKED]" not in press(b"l", 0.5):
+            return f"the vault does not open again:\n{screen_text(bytes(raw))}"
+        if secret not in press(b"x"):
+            return "x does not show the secret after unlocking"
+        press(b"\x03")
+        if proc.wait(timeout=3) != 0:
+            return f"TUI exited with {proc.returncode}"
+    finally:
+        stop(proc, master)
+    return ""
+
+
+def start(cwd: pathlib.Path, env: dict[str, str]) -> tuple[subprocess.Popen, int, bytearray]:
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
+
+    def controlling_tty() -> None:
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    proc = subprocess.Popen(
+        [str(BIN), "tui"],
+        cwd=cwd,
+        env=env,
+        stdin=slave,
+        stdout=slave,
+        stderr=slave,
+        close_fds=True,
+        preexec_fn=controlling_tty,
+    )
+    os.close(slave)
+    return proc, master, bytearray()
+
+
+def stop(proc: subprocess.Popen, master: int) -> None:
+    try:
+        os.close(master)
+    except OSError:
+        pass
+    if proc.poll() is None:
+        proc.kill()
+
+
 def main() -> int:
     if not BIN.exists():
         print(f"missing slv binary: {BIN}", file=sys.stderr)
@@ -74,25 +167,7 @@ def main() -> int:
             / "fixtures/corpus/vaults/ecc.slv.yaml"
         )
         (base / "work" / "ecc.slv.yaml").write_bytes(fixture_vault.read_bytes())
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
-
-        def controlling_tty() -> None:
-            os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-        proc = subprocess.Popen(
-            [str(BIN), "tui"],
-            cwd=base / "work",
-            env=env,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            close_fds=True,
-            preexec_fn=controlling_tty,
-        )
-        os.close(slave)
-        raw = bytearray()
+        proc, master, raw = start(base / "work", env)
 
         def expect(text: str, label: str) -> bool:
             if text in screen_text(bytes(raw)):
@@ -161,12 +236,11 @@ def main() -> int:
                 print(f"TUI exited with {proc.returncode}", file=sys.stderr)
                 return 1
         finally:
-            try:
-                os.close(master)
-            except OSError:
-                pass
-            if proc.poll() is None:
-                proc.kill()
+            stop(proc, master)
+        problem = check_secrets_on_screen(base, env)
+        if problem:
+            print(problem, file=sys.stderr)
+            return 1
     print("TUI PTY smoke: ok")
     return 0
 

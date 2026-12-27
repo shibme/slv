@@ -1,7 +1,8 @@
 //! Rendering for all TUI pages, shared components, and overlays.
 
 use crate::app::{
-    App, EnvFocus, EnvView, FieldKind, FormField, FormModal, HELP_TEXT, NewEnvWizard, Overlay, Page,
+    App, CONCEALED, EnvFocus, EnvView, FieldKind, FormField, FormModal, HELP_TEXT, NewEnvWizard,
+    Overlay, Page, env_value,
 };
 use crate::logo::{ART, Grid};
 use crate::theme::{self, Palette, blend, fg, list_selected_style};
@@ -541,15 +542,7 @@ fn draw_page_frame(buf: &mut Buffer, area: Rect, app: &App) {
             Page::VaultEdit | Page::VaultNew => app.vault_form_interacted,
             _ => true,
         };
-    let mut title = app.page_title();
-    let vault_view_title = app.page == Page::VaultView;
-    if vault_view_title && let Some((path, _, _)) = &app.vault {
-        let name = std::path::Path::new(path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "vault".to_string());
-        title = format!("Vaults › {name} ");
-    }
+    let title = app.page_title();
     draw_panel(
         buf,
         area,
@@ -562,16 +555,6 @@ fn draw_page_frame(buf: &mut Buffer, area: Rect, app: &App) {
             background: p.background,
         },
     );
-    if vault_view_title && area.width >= 4 {
-        put(
-            buf,
-            area.x + area.width - 2,
-            area.y,
-            1,
-            "…",
-            Style::default().fg(p.main_content_title),
-        );
-    }
     let content = inner(area);
     if content.width == 0 || content.height == 0 {
         return;
@@ -1118,7 +1101,7 @@ fn draw_vault_view_page(buf: &mut Buffer, area: Rect, app: &App) {
             } else {
                 p.accent_bright
             };
-            let value_color = if item.masked {
+            let value_color = if item.concealed {
                 p.table_masked
             } else if item.error {
                 p.table_error
@@ -1128,7 +1111,7 @@ fn draw_vault_view_page(buf: &mut Buffer, area: Rect, app: &App) {
             item_rows.push(vec![
                 TableCell::new(item.name.clone(), Style::default().fg(p.table_name)),
                 TableCell::new(item.kind.clone(), Style::default().fg(type_color)),
-                TableCell::new(item.value.clone(), Style::default().fg(value_color)),
+                TableCell::new(item.on_screen(), Style::default().fg(value_color)),
             ]);
         }
     }
@@ -1357,6 +1340,7 @@ fn environment_fields(
     env: Option<&Environment>,
     centered_empty: bool,
     p: &Palette,
+    revealed: bool,
 ) -> Vec<Vec<TableCell>> {
     let _ = centered_empty;
     match env {
@@ -1402,7 +1386,10 @@ fn environment_fields(
             {
                 rows.push(vec![
                     TableCell::new("EDS:", Style::default().fg(p.table_label)),
-                    TableCell::new(eds, Style::default().fg(p.table_value)),
+                    TableCell::new(
+                        env_value(env, "EDS", &eds, revealed),
+                        Style::default().fg(p.table_value),
+                    ),
                 ]);
             }
             rows
@@ -1429,9 +1416,10 @@ fn draw_env_info_table(
     palette: &Palette,
     focused: bool,
     selected_row: usize,
+    revealed: bool,
 ) {
     if let Some(env) = env {
-        let rows = environment_fields(Some(env), false, palette);
+        let rows = environment_fields(Some(env), false, palette, revealed && focused);
         let spec = TableSpec {
             headers: Vec::new(),
             rows,
@@ -1532,6 +1520,7 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
         p,
         session_focus,
         app.env_session_selected,
+        app.is_revealed(),
     );
     draw_env_info_table(
         buf,
@@ -1541,6 +1530,7 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
         p,
         self_focus,
         app.env_self_selected,
+        app.is_revealed(),
     );
     let (browse_title, details_env): (String, Option<&Environment>) = match &app.env_view {
         EnvView::List => ("Browse Environments".to_string(), None),
@@ -1588,7 +1578,7 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
         let details_area = Rect::new(bi.x, bi.y, bi.width, details_h);
         let form_area = Rect::new(bi.x, bi.y + details_h, bi.width, form_h);
         if let EnvView::Details(env) = &app.env_view {
-            let rows = environment_fields(Some(env), false, p);
+            let rows = environment_fields(Some(env), false, p, false);
             let spec = TableSpec {
                 headers: Vec::new(),
                 rows,
@@ -1628,10 +1618,12 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
         return;
     }
     let is_eds = matches!(app.env_view, EnvView::Eds(_));
+    let details_revealed =
+        app.is_revealed() && app.overlay.is_none() && app.env_focus == EnvFocus::Details;
     if let Some(env) = details_env
         && !is_eds
     {
-        let all_rows = environment_fields(Some(env), false, p);
+        let all_rows = environment_fields(Some(env), false, p, details_revealed);
         let spec = TableSpec {
             headers: Vec::new(),
             rows: all_rows,
@@ -1726,7 +1718,7 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
         bi.height.saturating_sub(search_area.height),
     );
     if let Some(env) = details_env {
-        let all_rows = environment_fields(Some(env), false, p);
+        let all_rows = environment_fields(Some(env), false, p, details_revealed);
         let spec = TableSpec {
             headers: Vec::new(),
             rows: all_rows,
@@ -1894,10 +1886,7 @@ fn draw_go_form(
     let bottom = content.y + content.height;
     for (idx, field) in fields.iter().enumerate() {
         let focused = idx == focus;
-        let height = match field.kind {
-            FieldKind::TextArea => 5u16,
-            _ => 1u16,
-        };
+        let height = field_height(field);
         if y < bottom {
             match field.kind {
                 FieldKind::Checkbox => {
@@ -1949,7 +1938,12 @@ fn draw_go_form(
                         }
                         fill(buf, Rect::new(value_x, y + line_idx, value_w, 1), style);
                     }
-                    let lines = wrap_text(&field.value, value_w.max(1));
+                    let (text, style) = if field.value.is_empty() {
+                        (&field.placeholder, style.fg(palette.text_muted))
+                    } else {
+                        (&field.value, style)
+                    };
+                    let lines = wrap_text(text, value_w.max(1));
                     for (i, line) in lines.iter().take(height as usize).enumerate() {
                         if y + i as u16 >= bottom {
                             break;
@@ -1997,7 +1991,7 @@ fn draw_go_form(
                     let value_x = content.x + max_label_width;
                     let value_w = field
                         .field_width
-                        .min(buf.area.right().saturating_sub(value_x));
+                        .min((content.x + content.width).saturating_sub(value_x));
                     if value_w > 0 {
                         let field_style = Style::default()
                             .fg(if field.disabled {
@@ -2375,7 +2369,7 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
         }
         _ => {
             let box_top = area.y + 2;
-            let box_height = area.height.saturating_sub(1).max(12);
+            let box_height = area.height.saturating_sub(2);
             let box_area = Rect::new(area.x, box_top, area.width, box_height);
             draw_panel(
                 buf,
@@ -2400,6 +2394,7 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
             );
             let table_area =
                 Rect::new(ri.x, ri.y + 2, ri.width, 9.min(ri.height.saturating_sub(5)));
+            let revealed = app.is_revealed() && app.overlay.is_none();
             let mut result_rows = app.env_result_rows();
             let label_width = result_rows
                 .iter()
@@ -2415,9 +2410,13 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
                         "Secret Key" => p.warning,
                         _ => p.text_primary,
                     };
+                    let shown = match &wizard.created {
+                        Some(env) => env_value(env, &label, &value, revealed),
+                        None => &value,
+                    };
                     vec![
                         TableCell::new(padded, Style::default().fg(p.text_secondary)),
-                        TableCell::new(value, Style::default().fg(value_color)),
+                        TableCell::new(shown, Style::default().fg(value_color)),
                     ]
                 })
                 .collect();
@@ -2450,12 +2449,16 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
             }
             if wizard.secret_key.is_some() {
                 info_lines.push((
-                    "⚠ IMPORTANT: This secret key is shown only once!".to_string(),
+                    "⚠ IMPORTANT: This secret key is available only now!".to_string(),
                     p.warning,
                 ));
                 info_lines.push((
                     "Save it securely. You cannot retrieve it later.".to_string(),
                     p.warning,
+                ));
+                info_lines.push((
+                    "x shows it, c copies the selected field.".to_string(),
+                    p.text_secondary,
                 ));
                 info_lines.push((String::new(), p.text_primary));
             }
@@ -3055,9 +3058,9 @@ fn draw_overlay(buf: &mut Buffer, area: Rect, full_area: Rect, app: &App) {
             let title_color = if confirm.danger { p.error } else { p.warning };
             draw_confirm_modal(buf, full_area, p, title, confirm, border, title_color);
         }
-        Some(Overlay::Form(form)) => draw_form_modal(buf, area, p, form),
-        Some(Overlay::Text(modal)) => draw_text_modal(buf, area, p, modal),
-        Some(Overlay::Details(modal)) => draw_details_modal(buf, area, p, modal),
+        Some(Overlay::Form(form)) => draw_form_modal(buf, area, p, form, app.is_revealed()),
+        Some(Overlay::Text(modal)) => draw_text_modal(buf, area, p, modal, app.is_revealed()),
+        Some(Overlay::Details(modal)) => draw_details_modal(buf, area, p, modal, app.is_revealed()),
         Some(Overlay::ActionMenu(menu)) => draw_action_menu(buf, area, p, menu),
         None => {}
     }
@@ -3281,44 +3284,68 @@ fn draw_confirm_modal(
     );
 }
 
-fn draw_form_modal(buf: &mut Buffer, area: Rect, p: &Palette, form: &FormModal) {
-    let hsplit = flex_split(area.width, &[1, 1, 1]);
-    let vsplit = flex_split(area.height, &[1, 2, 1]);
-    let width = hsplit
-        .get(1)
-        .copied()
-        .unwrap_or(40)
-        .max(20)
+/// The room a form takes with its border, its padding and its buttons.
+fn form_size(fields: &[FormField]) -> (u16, u16) {
+    let label = fields
+        .iter()
+        .map(|field| UnicodeWidthStr::width(field.label.as_str()) as u16)
+        .max()
+        .unwrap_or(0);
+    let value = fields
+        .iter()
+        .map(|field| match field.kind {
+            FieldKind::Checkbox => 1,
+            _ => field.field_width,
+        })
+        .max()
+        .unwrap_or(0);
+    let rows: u16 = fields.iter().map(|field| field_height(field) + 1).sum();
+    (label + 1 + value + 4, rows + 1 + 4)
+}
+
+fn field_height(field: &FormField) -> u16 {
+    match field.kind {
+        FieldKind::TextArea => 5,
+        _ => 1,
+    }
+}
+
+fn draw_form_modal(buf: &mut Buffer, area: Rect, p: &Palette, form: &FormModal, revealed: bool) {
+    let (needed_width, needed_height) = form_size(&form.fields);
+    let width = (area.width / 3)
+        .max(needed_width)
         .min(area.width.saturating_sub(2));
-    let left = area.x + hsplit.first().copied().unwrap_or(0);
-    let height = vsplit
-        .get(1)
-        .copied()
-        .unwrap_or(14)
+    let height = (area.height / 2)
         .saturating_sub(1)
-        .max(5)
+        .max(needed_height)
         .min(area.height.saturating_sub(2));
     let popup = Rect::new(
-        left.min(area.x + area.width.saturating_sub(width)),
-        area.y + vsplit.first().copied().unwrap_or(0),
+        area.x + (area.width - width) / 2,
+        // One row stays free below for the keys.
+        area.y + (area.height / 4).min(area.height.saturating_sub(height + 1)),
         width,
         height,
     );
     let buttons: Vec<&str> = form.buttons.iter().map(String::as_str).collect();
+    let fields: Vec<FormField> = form.fields.iter().map(|f| f.on_screen(revealed)).collect();
     let title = format!(" {} ", form.title);
     draw_go_form(
         buf,
         popup,
         &title,
         Align::Center,
-        &form.fields,
+        &fields,
         &buttons,
         form.focus,
         p,
         None,
         true,
     );
-    let hint = "Tab Next field  Enter Next/Activate  Ctrl+S Save  Esc Cancel";
+    let hint = match (fields.iter().any(|field| field.secret), revealed) {
+        (true, false) => "Ctrl+X Show  Ctrl+S Save  Esc Cancel",
+        (true, true) => "Ctrl+X Hide  Ctrl+S Save  Esc Cancel",
+        _ => "Tab Next field  Enter Next/Activate  Ctrl+S Save  Esc Cancel",
+    };
     if popup.y + popup.height < area.y + area.height {
         let hint_y = popup.y + popup.height;
         fill(
@@ -3340,7 +3367,13 @@ fn draw_form_modal(buf: &mut Buffer, area: Rect, p: &Palette, form: &FormModal) 
     }
 }
 
-fn draw_text_modal(buf: &mut Buffer, area: Rect, p: &Palette, modal: &crate::app::TextModal) {
+fn draw_text_modal(
+    buf: &mut Buffer,
+    area: Rect,
+    p: &Palette,
+    modal: &crate::app::TextModal,
+    revealed: bool,
+) {
     let hsplit = flex_split(area.width, &[1, 4, 1]);
     let vsplit = flex_split(area.height, &[1, 4, 1]);
     let width = hsplit.get(1).copied().unwrap_or(area.width).max(20);
@@ -3366,14 +3399,21 @@ fn draw_text_modal(buf: &mut Buffer, area: Rect, p: &Palette, modal: &crate::app
     );
     let ti = inner(text_area);
     if ti.width > 0 && ti.height > 0 {
-        let wrapped: Vec<String> = modal
-            .text
+        let text = match &modal.concealed {
+            Some(concealed) if !revealed => concealed,
+            _ => &modal.text,
+        };
+        let wrapped: Vec<String> = text
             .split('\n')
             .flat_map(|line| wrap_text(line, ti.width))
             .collect();
         for (idx, line) in wrapped
             .iter()
-            .skip(modal.scroll)
+            .skip(
+                modal
+                    .scroll
+                    .min(wrapped.len().saturating_sub(ti.height as usize)),
+            )
             .take(ti.height as usize)
             .enumerate()
         {
@@ -3387,7 +3427,11 @@ fn draw_text_modal(buf: &mut Buffer, area: Rect, p: &Palette, modal: &crate::app
             );
         }
     }
-    let hint = "Esc Close  Tab Switch  c Copy  ↑↓/PgUp/PgDn Scroll";
+    let hint = match (&modal.concealed, revealed) {
+        (Some(_), false) => "x Show secrets  c Copy  Esc Close  Tab Switch  ↑↓/PgUp/PgDn Scroll",
+        (Some(_), true) => "x Hide secrets  c Copy  Esc Close  Tab Switch  ↑↓/PgUp/PgDn Scroll",
+        _ => "Esc Close  Tab Switch  c Copy  ↑↓/PgUp/PgDn Scroll",
+    };
     let row_bg = Style::default().bg(p.background);
     fill(buf, Rect::new(x, hint_y, width, 1), row_bg);
     put_aligned(
@@ -3421,7 +3465,13 @@ fn draw_text_modal(buf: &mut Buffer, area: Rect, p: &Palette, modal: &crate::app
     );
 }
 
-fn draw_details_modal(buf: &mut Buffer, area: Rect, p: &Palette, modal: &crate::app::DetailsModal) {
+fn draw_details_modal(
+    buf: &mut Buffer,
+    area: Rect,
+    p: &Palette,
+    modal: &crate::app::DetailsModal,
+    revealed: bool,
+) {
     let vsplit = flex_split(area.height, &[1, 3, 1]);
     let top = vsplit.first().copied().unwrap_or(0);
     let height = vsplit.get(1).copied().unwrap_or(area.height).max(5);
@@ -3467,7 +3517,11 @@ fn draw_details_modal(buf: &mut Buffer, area: Rect, p: &Palette, modal: &crate::
             buf,
             value_area,
             PanelStyle {
-                title: "",
+                title: match (modal.secret, revealed) {
+                    (true, false) => " x Show  c Copy ",
+                    (true, true) => " x Hide  c Copy ",
+                    _ => "",
+                },
                 focused: modal.focus_value,
                 border: p.border,
                 title_color: p.accent_bright,
@@ -3477,14 +3531,22 @@ fn draw_details_modal(buf: &mut Buffer, area: Rect, p: &Palette, modal: &crate::
         );
         let vi = inner(value_area);
         if vi.width > 0 && vi.height > 0 {
-            let wrapped: Vec<String> = modal
-                .value
+            let value = if modal.secret && !revealed {
+                CONCEALED
+            } else {
+                &modal.value
+            };
+            let wrapped: Vec<String> = value
                 .split('\n')
                 .flat_map(|line| wrap_text(line, vi.width))
                 .collect();
             for (idx, line) in wrapped
                 .iter()
-                .skip(modal.scroll)
+                .skip(
+                    modal
+                        .scroll
+                        .min(wrapped.len().saturating_sub(vi.height as usize)),
+                )
                 .take(vi.height as usize)
                 .enumerate()
             {

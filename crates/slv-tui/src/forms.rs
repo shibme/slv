@@ -1,7 +1,7 @@
 //! Modal form submissions and vault new/edit page actions.
 
 use crate::app::{
-    App, FormField, FormKind, Overlay, detect_ref_type, expand_path, format_env_details,
+    App, CONCEALED, FormField, FormKind, Overlay, detect_ref_type, expand_path, format_env_details,
 };
 use base64::Engine;
 use slv_core::config;
@@ -66,11 +66,25 @@ impl App {
             }
             FormKind::EditSecret => {
                 let name = value(&fields, 0);
-                let secret_value = raw_value(&fields, 1);
+                let mut secret_value = raw_value(&fields, 1);
                 let encrypted = checked(&fields, 2);
-                if name.is_empty() || secret_value.is_empty() {
-                    self.show_error("Name and value are required");
-                    return;
+                if secret_value.is_empty() {
+                    // The dialog doesn't bring up a secret by itself, so it stays as it is.
+                    let item = self
+                        .visible_vault_items()
+                        .into_iter()
+                        .find(|item| item.name == name && !item.plaintext && !item.error);
+                    match item {
+                        Some(_) if encrypted => {
+                            self.set_message(format!("Kept the current value of '{name}'"));
+                            return;
+                        }
+                        Some(item) => secret_value = item.value,
+                        None => {
+                            self.show_error("Name and value are required");
+                            return;
+                        }
+                    }
                 }
                 self.put_secret(&name, secret_value, encrypted, true);
             }
@@ -257,14 +271,23 @@ impl App {
                 } else {
                     None
                 };
-                match self.build_export(&format, encode_b64, with_metadata, only_item.as_deref()) {
-                    Ok(result) => {
+                let export = |conceal| {
+                    self.build_export(
+                        &format,
+                        encode_b64,
+                        with_metadata,
+                        only_item.as_deref(),
+                        conceal,
+                    )
+                };
+                match export(false).and_then(|text| Ok((text, export(true)?))) {
+                    Ok((result, concealed)) => {
                         let title = if let Some(item) = only_item {
                             format!("Export {item} ({format})")
                         } else {
                             format!("Export ({format})")
                         };
-                        self.show_text(&title, result, true);
+                        self.show_secret_text(&title, result, concealed);
                     }
                     Err(error) => {
                         self.show_error(error.to_string());
@@ -291,7 +314,9 @@ impl App {
                 match vault.deref(&file, preview) {
                     Ok(result) => {
                         if preview {
-                            self.show_text("Dereference Preview", result, true);
+                            // The references stand in for the secrets.
+                            let concealed = fs::read_to_string(&file).unwrap_or_default();
+                            self.show_secret_text("Dereference Preview", result, concealed);
                         } else {
                             self.set_message(format!("Dereferenced {file}"));
                         }
@@ -640,15 +665,20 @@ impl App {
                         let profile_env = profiles::get_active_profile()
                             .ok()
                             .and_then(|p| p.get_env(&pk).ok().flatten());
-                        let mut out = if let Some(env) = profile_env {
-                            format_env_details(&env)
-                        } else {
-                            format!("Public Key: {pk}")
+                        let describe = |revealed| {
+                            let env = match &profile_env {
+                                Some(env) => format_env_details(env, revealed),
+                                None => format!("Public Key: {pk}"),
+                            };
+                            format!(
+                                "{env}\n\nK8s Cluster Info:\nName: {cname}\nAddress: {address}\nUser: {user}"
+                            )
                         };
-                        out.push_str(&format!(
-                            "\n\nK8s Cluster Info:\nName: {cname}\nAddress: {address}\nUser: {user}"
-                        ));
-                        self.show_text("Kubernetes Environment", out, true);
+                        self.show_secret_text(
+                            "Kubernetes Environment",
+                            describe(true),
+                            describe(false),
+                        );
                     }
                     (Err(error), _) => {
                         self.show_error(format!("Error getting Kubernetes cluster info: {error}"))
@@ -688,6 +718,7 @@ impl App {
         encode_b64: bool,
         with_metadata: bool,
         only_item: Option<&str>,
+        conceal: bool,
     ) -> Result<String, String> {
         let Some((_, vault, _)) = &self.vault else {
             return Err("vault not loaded".to_string());
@@ -718,6 +749,9 @@ impl App {
             if encode_b64 {
                 item_value =
                     base64::engine::general_purpose::STANDARD.encode(item_value.as_bytes());
+            }
+            if conceal && !item.is_plaintext() {
+                item_value = CONCEALED.to_string();
             }
             plain_values.insert(name.clone(), item_value.clone());
             let entry = if with_metadata {

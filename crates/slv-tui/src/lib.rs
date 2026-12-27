@@ -137,6 +137,7 @@ mod tests {
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::fs;
     use std::path::Path;
+    use std::time::Instant;
 
     fn draw_text(app: &App, width: u16, height: u16) -> String {
         let backend = TestBackend::new(width, height);
@@ -619,6 +620,233 @@ mod tests {
         assert!(text.contains("service-pq"));
         app.remove_granted_env(&env.public_key);
         assert_eq!(app.vault_form.as_ref().unwrap().granted.len(), 0);
+    }
+
+    const SECRET: &str = "correct-horse-battery";
+    const OTHER_SECRET: &str = "another-long-secret";
+
+    /// The items of an unlocked vault: two secrets and one that isn't encrypted.
+    fn app_with_secrets(test: &str) -> (App, std::path::PathBuf, slv_core::crypto::SecretKey) {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/test-tmp")
+            .join(format!("tui-{test}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (env, key) = slv_core::environments::Environment::new(
+            "reader",
+            slv_core::environments::SERVICE,
+            false,
+        )
+        .unwrap();
+        let file = dir.join("app.slv.yaml");
+        let path = file.to_str().unwrap();
+        let reader = slv_core::crypto::PublicKey::from_string(&env.public_key).unwrap();
+        let mut vault =
+            slv_core::vaults::Vault::new(path, "app", "", false, false, &[reader]).unwrap();
+        vault.put("db_password", SECRET.as_bytes(), true).unwrap();
+        vault
+            .put("db_token", OTHER_SECRET.as_bytes(), true)
+            .unwrap();
+        vault.put("region", b"eu-central-1", false).unwrap();
+        vault.unlock(&key).unwrap();
+        let mut app = App::new_without_splash();
+        app.open_vault_instance(vault, path, "opened");
+        app.overlay = None;
+        app.vault_view_focus = 2;
+        app.vault_items_have_selection = true;
+        (app, dir, key)
+    }
+
+    fn stored_value(dir: &Path, key: &slv_core::crypto::SecretKey, name: &str) -> String {
+        let path = dir.join("app.slv.yaml");
+        let mut vault = slv_core::vaults::Vault::open(path.to_str().unwrap()).unwrap();
+        vault.unlock(key).unwrap();
+        vault.get(name).unwrap().value_string().unwrap()
+    }
+
+    fn ctrl(ch: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
+    }
+
+    #[test]
+    fn secrets_stay_concealed_until_somebody_asks() {
+        let (mut app, dir, _) = app_with_secrets("conceal");
+        let shows = |app: &App, text: &str| draw_text(app, 120, 40).contains(text);
+        assert!(shows(&app, "db_password"));
+        assert!(shows(&app, app::CONCEALED));
+        assert!(shows(&app, "eu-central-1"), "this one isn't a secret");
+        assert!(!shows(&app, SECRET));
+        assert!(!shows(&app, OTHER_SECRET));
+
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(shows(&app, SECRET));
+        assert!(!shows(&app, OTHER_SECRET), "only the selected one");
+        app.handle_key(key(KeyCode::Char('c')));
+        assert!(shows(&app, SECRET), "copying leaves it as it is");
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(!shows(&app, SECRET));
+
+        for leaves in [KeyCode::Down, KeyCode::Char('m'), KeyCode::Char('?')] {
+            app.vault_item_selected = 1;
+            app.handle_key(key(KeyCode::Char('x')));
+            assert!(shows(&app, SECRET));
+            app.handle_key(key(leaves));
+            assert!(!shows(&app, SECRET), "{leaves:?} moves on");
+            app.handle_key(key(KeyCode::Esc));
+            assert!(!shows(&app, SECRET), "it doesn't come back");
+            app.page = Page::VaultView;
+        }
+
+        app.vault_item_selected = 1;
+        app.handle_key(key(KeyCode::Char('x')));
+        app.tick();
+        assert!(shows(&app, SECRET));
+        app.revealed_at = Instant::now().checked_sub(app::REVEAL_TIME + Duration::from_secs(1));
+        app.tick();
+        assert!(!shows(&app, SECRET), "it hides by itself");
+
+        app.handle_key(key(KeyCode::Char('l')));
+        assert!(shows(&app, "[LOCKED]"));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(shows(&app, "Cannot show a secret"));
+        assert!(!shows(&app, SECRET));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dialogs_conceal_secrets_too() {
+        let (mut app, dir, _) = app_with_secrets("dialogs");
+        let shows = |app: &App, text: &str| draw_text(app, 120, 40).contains(text);
+        app.handle_key(key(KeyCode::Enter));
+        assert!(shows(&app, "Item Details"));
+        assert!(shows(&app, "x Show"));
+        assert!(!shows(&app, SECRET));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(shows(&app, SECRET));
+        assert!(shows(&app, "x Hide"));
+        app.handle_key(key(KeyCode::Esc));
+        assert!(!shows(&app, SECRET));
+
+        for format in ["json", "yaml", "env"] {
+            app.show_form(app::FormModal::new(
+                app::FormKind::ExportVault,
+                "Export",
+                vec![
+                    app::FormField::text("Format", format),
+                    app::FormField::checkbox("Base64", false),
+                    app::FormField::checkbox("Metadata", false),
+                ],
+            ));
+            app.submit_form();
+            assert!(shows(&app, app::CONCEALED), "{format}");
+            assert!(shows(&app, "eu-central-1"), "{format}");
+            assert!(!shows(&app, SECRET), "{format}");
+            app.handle_key(key(KeyCode::Char('x')));
+            assert!(shows(&app, SECRET), "{format}");
+            assert!(shows(&app, OTHER_SECRET), "{format}");
+            app.handle_key(key(KeyCode::Esc));
+        }
+
+        let file = dir.join("config.txt");
+        fs::write(&file, "password = {{SLV.app.db_password}}").unwrap();
+        app.show_form(app::FormModal::new(
+            app::FormKind::DerefFile,
+            "Dereference",
+            vec![
+                app::FormField::text("File", file.to_str().unwrap()),
+                app::FormField::checkbox("Preview", true),
+            ],
+        ));
+        app.submit_form();
+        for _ in 0..30 {
+            app.handle_key(key(KeyCode::Down));
+        }
+        assert!(shows(&app, "password = {{SLV.app.db_password}}"));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(shows(&app, &format!("password = {SECRET}")));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn editing_does_not_bring_up_a_secret_by_itself() {
+        let (mut app, dir, secret_key) = app_with_secrets("edit");
+        let shows = |app: &App, text: &str| draw_text(app, 120, 40).contains(text);
+        app.handle_key(key(KeyCode::Char('e')));
+        assert!(shows(&app, "Edit Item"));
+        assert!(shows(&app, "Type a new value"));
+        assert!(!shows(&app, SECRET));
+        app.handle_key(ctrl('s'));
+        assert!(app.overlay.is_none());
+        assert_eq!(stored_value(&dir, &secret_key, "db_password"), SECRET);
+
+        app.handle_key(key(KeyCode::Char('e')));
+        app.handle_key(ctrl('x'));
+        assert!(shows(&app, SECRET), "now it was asked for");
+        app.handle_key(key(KeyCode::Char('!')));
+        app.handle_key(ctrl('x'));
+        assert!(!shows(&app, SECRET));
+        app.handle_key(ctrl('s'));
+        let changed = format!("{SECRET}!");
+        assert_eq!(stored_value(&dir, &secret_key, "db_password"), changed);
+
+        // The file was read again, and nobody else unlocks it here.
+        if let Some((_, vault, _)) = app.vault.as_mut() {
+            vault.unlock(&secret_key).unwrap();
+        }
+        app.handle_key(key(KeyCode::Char('e')));
+        for ch in "zebra".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(!shows(&app, "zebra"));
+        assert!(shows(&app, "•••••"));
+        app.handle_key(ctrl('s'));
+        assert_eq!(stored_value(&dir, &secret_key, "db_password"), "zebra");
+
+        // Somebody who types a value that won't be encrypted may read along.
+        app.handle_key(key(KeyCode::Char('a')));
+        for ch in "zebra".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        assert!(!shows(&app, "zebra"));
+        app.handle_key(key(KeyCode::Tab));
+        app.handle_key(key(KeyCode::Char(' ')));
+        assert!(shows(&app, "zebra"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn keys_of_environments_stay_concealed_until_somebody_asks() {
+        let shows = |app: &App, text: &str| draw_text(app, 120, 40).contains(text);
+        let (mut env, secret_key) =
+            slv_core::environments::Environment::new("reader", slv_core::environments::USER, false)
+                .unwrap();
+        let mut app = App::new_without_splash();
+        app.page = Page::NewEnvironment;
+        app.env_wizard.step = 4;
+        app.env_wizard.created = Some(env.clone());
+        app.env_wizard.secret_key = Some(secret_key.to_slv_string());
+        assert!(shows(&app, "Secret Key"));
+        assert!(!shows(&app, "SLV_ESK_"));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(shows(&app, "SLV_ESK_"));
+
+        let mut app = App::new_without_splash();
+        app.page = Page::Environments;
+        app.env_focus = app::EnvFocus::Details;
+        app.env_view = app::EnvView::Details(env.clone());
+        assert!(shows(&app, "SLV_EDS_"), "this one may be shared");
+        env.binding = "SLV_ESB_EXAMPLE".to_string();
+        app.env_view = app::EnvView::Details(env.clone());
+        assert!(!shows(&app, "SLV_EDS_"));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(shows(&app, "SLV_EDS_"));
+
+        let text = app::format_env_details(&env, false);
+        assert!(
+            !text.contains("SLV_ESB_") && !text.contains("SLV_EDS_"),
+            "{text}"
+        );
+        assert!(app::format_env_details(&env, true).contains("SLV_ESB_EXAMPLE"));
     }
 
     #[test]
