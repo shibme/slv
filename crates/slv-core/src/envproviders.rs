@@ -64,8 +64,8 @@ pub enum ProviderError {
     InvalidAwsArn,
     #[error("invalid AWS KMS algorithm")]
     InvalidAwsAlgorithm,
-    #[error("please configure AWS access")]
-    AwsConfiguration,
+    #[error("please configure AWS access: {0}")]
+    AwsConfiguration(String),
     #[error("invalid Cloud KMS resource name")]
     InvalidGcpResourceName,
     #[error("invalid Cloud KMS algorithm")]

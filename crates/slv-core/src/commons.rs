@@ -265,6 +265,20 @@ pub fn read_yaml_value(path: impl AsRef<Path>) -> Result<Value, String> {
     parse_yaml_value(&bytes)
 }
 
+/// An error along with everything that has led to it. Many libraries only tell the reason there.
+pub(crate) fn describe(error: &dyn std::error::Error) -> String {
+    let mut text = error.to_string();
+    let mut source = error.source();
+    while let Some(error) = source {
+        let reason = error.to_string();
+        if !text.ends_with(&reason) {
+            text = format!("{text}: {reason}");
+        }
+        source = error.source();
+    }
+    text
+}
+
 /// Writes a file that belongs to the user. It stays the same file, with its owner, permissions,
 /// links and mounts. If something goes wrong, like a full disk, it gets its old content back.
 pub fn write_in_place(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {

@@ -1,6 +1,9 @@
 //! Cloud KMS clients: AWS SDK (pure Rust), GCP/Azure REST with pure-Rust auth.
 
+use crate::commons::describe;
+use crate::download;
 use crate::envproviders::ProviderError;
+use aws_sdk_kms::error::{ProvideErrorMetadata, SdkError};
 use aws_sdk_sts::config::ProvideCredentials;
 use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
@@ -55,6 +58,28 @@ async fn aws_is_configured(cfg: &aws_config::SdkConfig) -> bool {
         .is_ok()
 }
 
+/// What AWS says about an error. The text of the error itself is not more than "service error".
+fn describe_aws_error<E>(error: &SdkError<E>) -> String
+where
+    E: std::error::Error + ProvideErrorMetadata + 'static,
+{
+    match (error.code(), error.message()) {
+        (Some(code), Some(message)) => format!("{code}: {message}"),
+        _ => describe(error),
+    }
+}
+
+async fn explain_aws_error<E>(cfg: &aws_config::SdkConfig, error: &SdkError<E>) -> ProviderError
+where
+    E: std::error::Error + ProvideErrorMetadata + 'static,
+{
+    let reason = describe_aws_error(error);
+    match aws_is_configured(cfg).await {
+        true => ProviderError::Message(reason),
+        false => ProviderError::AwsConfiguration(reason),
+    }
+}
+
 async fn aws_kms_encrypt_with_config(
     cfg: &aws_config::SdkConfig,
     secret_key_bytes: &[u8],
@@ -64,10 +89,7 @@ async fn aws_kms_encrypt_with_config(
     let key_desc = match client.describe_key().key_id(arn).send().await {
         Ok(desc) => desc,
         Err(err) => {
-            if !aws_is_configured(cfg).await {
-                return Err(ProviderError::AwsConfiguration);
-            }
-            return Err(ProviderError::Message(err.to_string()));
+            return Err(explain_aws_error(cfg, &err).await);
         }
     };
     let algorithms = key_desc
@@ -87,7 +109,7 @@ async fn aws_kms_encrypt_with_config(
         .encryption_algorithm(selected)
         .send()
         .await
-        .map_err(|e| ProviderError::Message(e.to_string()))?;
+        .map_err(|error| ProviderError::Message(describe_aws_error(&error)))?;
     let blob = result
         .ciphertext_blob()
         .ok_or_else(|| ProviderError::Message("missing AWS KMS ciphertext".to_string()))?;
@@ -125,12 +147,7 @@ async fn aws_kms_decrypt_with_config(
             .plaintext()
             .map(|blob| blob.as_ref().to_vec())
             .ok_or_else(|| ProviderError::Message("missing AWS KMS plaintext".to_string())),
-        Err(err) => {
-            if !aws_is_configured(cfg).await {
-                return Err(ProviderError::AwsConfiguration);
-            }
-            Err(ProviderError::Message(err.to_string()))
-        }
+        Err(err) => Err(explain_aws_error(cfg, &err).await),
     }
 }
 
@@ -144,6 +161,10 @@ pub(crate) fn aws_kms_decrypt(
         let cfg = configure_aws(&region).await;
         aws_kms_decrypt_with_config(&cfg, ciphertext, arn, algorithm).await
     })
+}
+
+fn new_client() -> Result<reqwest::blocking::Client, String> {
+    download::new_client(reqwest::blocking::Client::builder())
 }
 
 fn percent_encode(value: &str) -> String {
@@ -177,9 +198,9 @@ fn form_post_with_auth(
     if let Some((username, password)) = basic_auth {
         request = request.basic_auth(username, Some(password));
     }
-    let response = request.send().map_err(|e| e.to_string())?;
+    let response = request.send().map_err(|e| describe(&e))?;
     let status = response.status();
-    let value: Value = response.json().map_err(|e| e.to_string())?;
+    let value: Value = response.json().map_err(|e| describe(&e))?;
     if !status.is_success() {
         return Err(format!("token request failed ({status}): {value}"));
     }
@@ -418,7 +439,7 @@ fn google_service_account_token(path: &str) -> Result<(String, Instant), String>
         &std::fs::read_to_string(path).map_err(|e| format!("failed to read ADC file: {e}"))?,
     )
     .map_err(|e| format!("invalid ADC JSON: {e}"))?;
-    google_credentials_token(&data, &reqwest::blocking::Client::new(), GCP_KMS_SCOPE)
+    google_credentials_token(&data, &new_client()?, GCP_KMS_SCOPE)
 }
 
 fn google_external_subject_token(
@@ -585,7 +606,7 @@ fn google_metadata_token_with_scope(scope: &str) -> Result<(String, Instant), St
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "metadata.google.internal".to_string());
-    let client = reqwest::blocking::Client::new();
+    let client = new_client()?;
     let response = client
         .get(format!(
             "http://{host}/computeMetadata/v1/instance/service-accounts/default/token?scopes={}",
@@ -594,7 +615,12 @@ fn google_metadata_token_with_scope(scope: &str) -> Result<(String, Instant), St
         .header("Metadata-Flavor", "Google")
         .timeout(Duration::from_secs(2))
         .send()
-        .map_err(|e| format!("failed to get GCP metadata token: {e}"))?;
+        .map_err(|e| {
+            format!(
+                "there are no credentials for Google Cloud: GOOGLE_APPLICATION_CREDENTIALS is not set, nobody has signed in with `gcloud auth application-default login`, and this machine has no metadata server: {}",
+                describe(&e)
+            )
+        })?;
     let status = response.status();
     let value: Value = response
         .json()
@@ -641,7 +667,7 @@ fn gcp_kms_call(
     operation: &str,
     body: &Value,
 ) -> Result<Value, ProviderError> {
-    let client = reqwest::blocking::Client::new();
+    let client = new_client().map_err(ProviderError::Message)?;
     let response = client
         .post(format!(
             "{}/{}:{}",
@@ -652,11 +678,11 @@ fn gcp_kms_call(
         .bearer_auth(token)
         .json(body)
         .send()
-        .map_err(|e| ProviderError::Message(e.to_string()))?;
+        .map_err(|e| ProviderError::Message(describe(&e)))?;
     let status = response.status();
     let value: Value = response
         .json()
-        .map_err(|e| ProviderError::Message(e.to_string()))?;
+        .map_err(|e| ProviderError::Message(describe(&e)))?;
     if !status.is_success() {
         return Err(ProviderError::Message(value.to_string()));
     }
@@ -1266,9 +1292,12 @@ fn azure_managed_identity_token(
     if let Some((name, value)) = header {
         request = request.header(name, value);
     }
-    let response = request
-        .send()
-        .map_err(|e| format!("failed to get Azure managed identity token: {e}"))?;
+    let response = request.send().map_err(|e| {
+        format!(
+            "failed to get Azure managed identity token: {}",
+            describe(&e)
+        )
+    })?;
     let status = response.status();
     let body = response.text().map_err(|e| e.to_string())?;
     if !status.is_success() {
@@ -1282,7 +1311,7 @@ fn azure_managed_identity_token(
 }
 
 fn azure_credential_token() -> Result<(String, Instant), String> {
-    let client = reqwest::blocking::Client::new();
+    let client = new_client()?;
     let tenant = std::env::var("AZURE_TENANT_ID").unwrap_or_default();
     let client_id = std::env::var("AZURE_CLIENT_ID").unwrap_or_default();
     let federated_file = std::env::var("AZURE_FEDERATED_TOKEN_FILE").unwrap_or_default();
@@ -1423,7 +1452,7 @@ fn azure_key_call(
     operation: &str,
     value: &[u8],
 ) -> Result<Vec<u8>, ProviderError> {
-    let client = reqwest::blocking::Client::new();
+    let client = new_client().map_err(ProviderError::Message)?;
     let response = client
         .post(azure_key_url(vault_url, key_name, key_version, operation))
         .bearer_auth(token)
@@ -1432,11 +1461,11 @@ fn azure_key_call(
             "value": URL_SAFE_NO_PAD.encode(value)
         }))
         .send()
-        .map_err(|e| ProviderError::Message(e.to_string()))?;
+        .map_err(|e| ProviderError::Message(describe(&e)))?;
     let status = response.status();
     let body: Value = response
         .json()
-        .map_err(|e| ProviderError::Message(e.to_string()))?;
+        .map_err(|e| ProviderError::Message(describe(&e)))?;
     if !status.is_success() {
         return Err(ProviderError::Message(body.to_string()));
     }
@@ -1774,6 +1803,46 @@ mod tests {
                     .contains("trentservice.decrypt")
         );
     }
+
+    /// The most common problem: the role of a machine may not use the key.
+    #[test]
+    fn aws_errors_say_what_is_wrong() {
+        let arn = "arn:aws:kms:us-east-1:123456789012:key/mock";
+        let denied =
+            "User: arn:aws:iam::123456789012:role/x is not authorized to perform: kms:Decrypt";
+        let refusal = json!({"__type": "AccessDeniedException", "Message": denied}).to_string();
+        let known = "<GetCallerIdentityResponse xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\"><GetCallerIdentityResult><Arn>x</Arn></GetCallerIdentityResult></GetCallerIdentityResponse>";
+        let unknown = "<ErrorResponse><Error><Code>InvalidClientTokenId</Code><Message>x</Message></Error></ErrorResponse>";
+        for (caller, status, expected) in [
+            (known, 200, format!("AccessDeniedException: {denied}")),
+            (
+                unknown,
+                403,
+                format!("please configure AWS access: AccessDeniedException: {denied}"),
+            ),
+        ] {
+            let (base, handle) =
+                mock_server(vec![(refusal.clone(), 400), (caller.to_string(), status)]);
+            let error = aws_runtime().block_on(async {
+                let cfg = aws_config::defaults(aws_config::BehaviorVersion::latest())
+                    .region(aws_config::Region::new("us-east-1"))
+                    .endpoint_url(base)
+                    .credentials_provider(aws_sdk_kms::config::Credentials::new(
+                        "test-key",
+                        "test-secret",
+                        None,
+                        None,
+                        "test",
+                    ))
+                    .load()
+                    .await;
+                aws_kms_decrypt_with_config(&cfg, b"x", arn, "SYMMETRIC_DEFAULT").await
+            });
+            assert_eq!(error.unwrap_err().to_string(), expected);
+            handle.join().unwrap();
+        }
+    }
+
     #[test]
     fn gcp_external_account_authorized_user_and_impersonation_flows() {
         let (base, handle) = mock_server(vec![(

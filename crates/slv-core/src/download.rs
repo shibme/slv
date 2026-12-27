@@ -1,8 +1,9 @@
 //! Files from web servers: vaults, and the files of profiles.
 
+use crate::commons;
 use crate::config;
 use crate::notices;
-use reqwest::blocking::Client;
+use reqwest::blocking::{Client, ClientBuilder};
 use reqwest::redirect::Policy;
 use reqwest::{StatusCode, Url};
 use std::io::Read;
@@ -45,6 +46,18 @@ pub(crate) fn server_of(address: &str) -> String {
     }
 }
 
+/// A client for web servers. Without root certificates, which many small containers don't have, it
+/// could not trust any of them.
+pub(crate) fn new_client(settings: ClientBuilder) -> Result<Client, String> {
+    settings.build().map_err(|error| {
+        let reason = commons::describe(&error);
+        match reason.contains("No CA certificates") {
+            true => "this system has no root certificates, so SLV can't trust any server. Install them, for example with the package ca-certificates".to_string(),
+            false => reason,
+        }
+    })
+}
+
 /// Reads a file. It is empty if it doesn't exist. `credentials` is the name and the value of a
 /// header, which only the server of this address will see.
 pub(crate) fn get(address: &str, credentials: Option<(&str, &str)>) -> Result<Vec<u8>, String> {
@@ -56,21 +69,22 @@ fn get_up_to(
     mut credentials: Option<(&str, &str)>,
     max_size: usize,
 ) -> Result<Vec<u8>, String> {
-    let client = Client::builder()
+    let settings = Client::builder()
         .user_agent(config::user_agent())
         .connect_timeout(CONNECT_TIMEOUT)
         .timeout(TIMEOUT)
         // The client would only leave out the header `Authorization` for another server.
-        .redirect(Policy::none())
-        .build()
-        .map_err(|error| describe(&error))?;
+        .redirect(Policy::none());
+    let client = new_client(settings)?;
     let mut url = Url::parse(address).map_err(|error| format!("{address}: {error}"))?;
     for _ in 0..=MAX_REDIRECTS {
         let mut request = client.get(url.clone());
         if let Some((name, value)) = credentials {
             request = request.header(name, value);
         }
-        let response = request.send().map_err(|error| describe(&error))?;
+        let response = request
+            .send()
+            .map_err(|error| format!("request failed: {}", commons::describe(&error)))?;
         let status = response.status();
         let location = response.headers().get(reqwest::header::LOCATION);
         if status.is_redirection()
@@ -119,17 +133,6 @@ fn get_up_to(
 fn is_same_server(from: &Url, to: &Url) -> bool {
     let is_upgrade = from.scheme() == "http" && to.scheme() == "https";
     from.host() == to.host() && (is_upgrade || from.origin() == to.origin())
-}
-
-/// What went wrong, with the reason, which `reqwest` keeps to itself.
-fn describe(error: &reqwest::Error) -> String {
-    let mut text = format!("request failed: {error}");
-    let mut source = std::error::Error::source(error);
-    while let Some(error) = source {
-        text = format!("{text}: {error}");
-        source = error.source();
-    }
-    text
 }
 
 #[cfg(test)]

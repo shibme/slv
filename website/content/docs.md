@@ -121,7 +121,7 @@ sudo dpkg -i slv_linux_amd64.deb
 docker run --rm ghcr.io/amagioss/slv version
 ```
 
-The image holds nothing but the `slv` program, for `amd64` and `arm64`. See [Containers](#containers).
+The image holds nothing but the `slv` program and root certificates, for `amd64` and `arm64`. See [Containers](#containers).
 
 **Source**
 
@@ -823,11 +823,12 @@ Protect the variable, so that only protected branches get it. SLV doesn't hide v
 
 ### Containers
 
-Copy the program from the SLV image into your own. It has no dependencies, so it runs in every Linux image, also with a read-only file system:
+Copy the program from the SLV image into your own. It has no dependencies, so it runs in every Linux image, also with a read-only file system. For a cloud key, it also needs root certificates, by which it recognizes the servers of the cloud. Slim images have none, but the image of SLV does:
 
 ```dockerfile
 FROM node:26-slim
 COPY --from=ghcr.io/amagioss/slv:latest /bin/slv /usr/local/bin/slv
+COPY --from=ghcr.io/amagioss/slv:latest /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/
 WORKDIR /app
 COPY . .
 ENTRYPOINT ["slv", "vault", "run", "-v", "shop.slv.yaml", "--"]
@@ -1709,6 +1710,9 @@ Post-quantum keys are too long for a normal YAML name. SLV then writes `? SLV_EP
 | `… is a link that leads out of the repository` | Somebody has put a link in place of a file in the profile. It could lead to any file on your computer, so SLV doesn't follow it. Find out who has changed the repository. |
 | `… timed out` | The server doesn't answer. Check the address and your network. |
 | `SSH agent not available: …` | Start an SSH agent, or pass a key with `--ssh-key`. |
+| `please configure AWS access: …` | The machine has no valid credentials for AWS, or its role may not use the key. The end of the message says what AWS has answered. |
+| `there are no credentials for Google Cloud …` | SLV has found none in the [usual places](#a-machine-with-a-cloud-key). |
+| `… no root certificates …`, `… UnknownIssuer` | The system doesn't know whom to trust. Install the package `ca-certificates`, or copy the certificates [from the SLV image](#containers). |
 | `invalid AWS KMS ARN` | Use the ARN of a key, not of an alias. |
 | `invalid Azure Key Vault URL: …` | The address must be `https://<name>.vault.azure.net/`, with the slash. |
 | `SLV has no folder for its files …` | The variable `HOME` is not set. Set it, or `SLV_APP_DATA_DIR`. |
