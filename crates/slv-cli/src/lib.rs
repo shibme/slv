@@ -1,4 +1,4 @@
-//! Command-line interface for the Rust port of SLV.
+//! The commands.
 
 #![forbid(unsafe_code)]
 
@@ -82,23 +82,16 @@ enum Commands {
         #[arg(value_enum)]
         shell: CompletionShell,
     },
-    /// Start the SLV web interface
-    #[command(hide = true)]
-    Web {
-        /// Port to serve the SLV web interface on
-        #[arg(short = 'p', long = "port", default_value_t = 0)]
-        port: u16,
-    },
     /// Start the SLV interactive TUI
     #[command(visible_aliases = ["ui", "interactive", "menu", "dashboard"])]
     Tui,
-    /// Hidden dynamic completion helper (Cobra-compatible)
+    /// Hidden dynamic completion helper (scripts in shells rely on it)
     #[command(name = "__complete", hide = true)]
     Complete {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Hidden dynamic completion helper without descriptions (Cobra-compatible)
+    /// Hidden dynamic completion helper without descriptions (scripts in shells rely on it)
     #[command(name = "__completeNoDesc", hide = true)]
     CompleteNoDesc {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -657,8 +650,8 @@ Rust Version : {}",
         config::RELEASE_URL,
         config::FULL_COMMIT,
         config::WEBSITE,
-        config::go_os(),
-        config::go_arch(),
+        config::os_name(),
+        config::arch_name(),
         config::RUST_VERSION
     )
 }
@@ -775,7 +768,7 @@ fn resolve_public_keys(
     Ok(keys)
 }
 
-/// The words that older versions, which were written in Go, take for yes and no.
+/// The words that every version so far takes for yes and no.
 fn parse_bool(text: &str) -> Result<bool, String> {
     match text {
         "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(true),
@@ -784,8 +777,8 @@ fn parse_bool(text: &str) -> Result<bool, String> {
     }
 }
 
-/// Reads the options in every way that those versions do: `--force=true` is `--force`, and an
-/// option that comes twice has its last value.
+/// Reads the options in every way that scripts use from the first versions on: `--force=true` is
+/// `--force`, and an option that comes twice has its last value.
 fn with_all_styles(command: clap::Command) -> clap::Command {
     let read_flag = |arg: clap::Arg| match arg.get_action() {
         ArgAction::SetTrue => arg
@@ -1151,7 +1144,6 @@ fn run_inner(cli: Cli) -> Result<(), String> {
         }
         Commands::Complete { args } => handle_dynamic_complete(args, true),
         Commands::CompleteNoDesc { args } => handle_dynamic_complete(args, false),
-        Commands::Web { port } => slv_api::run(port).map_err(|e| e.to_string()),
         Commands::Tui => slv_tui::run().map_err(|e| e.to_string()),
         Commands::System { command } => match command {
             SystemCommands::Reset { yes } => {
@@ -1503,7 +1495,7 @@ fn add_to_profile_if_wanted(profile: Option<Profile>, env: Environment) -> Resul
 }
 
 fn parse_interval(value: &str) -> Result<Duration, String> {
-    profiles::parse_go_duration(value)
+    profiles::parse_duration(value)
 }
 
 fn handle_profile(command: ProfileCommands) -> Result<(), String> {

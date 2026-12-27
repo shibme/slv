@@ -1,3 +1,6 @@
+//! The formats of keys, vaults and definitions. The files in `tests/fixtures` come from the first
+//! versions of SLV, which were written in Go, and every version has to read them.
+
 use base64::Engine;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -7,14 +10,14 @@ use slv_core::vaults::{Vault, VaultError};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn corpus_path(rel: &str) -> PathBuf {
+fn fixture_path(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/parity/fixtures/corpus")
+        .join("../../tests/fixtures")
         .join(rel)
 }
 
 fn read_json(rel: &str) -> Value {
-    serde_json::from_str(&fs::read_to_string(corpus_path(rel)).unwrap()).unwrap()
+    serde_json::from_str(&fs::read_to_string(fixture_path(rel)).unwrap()).unwrap()
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) {
@@ -45,7 +48,7 @@ fn key_from_fixture(keys_json: &Value, name: &str) -> (String, SecretKey, Public
 }
 
 #[test]
-fn crypto_keys_and_envelopes_match_go_fixtures() {
+fn keys_and_sealed_values_from_the_first_versions_can_be_read() {
     let keys = read_json("keys/keys.json");
     for entry in keys["keys"].as_array().unwrap() {
         let secret = SecretKey::from_string(entry["secret_key"].as_str().unwrap()).unwrap();
@@ -112,7 +115,6 @@ fn crypto_keys_and_envelopes_match_go_fixtures() {
     // regenerated from the password alone; it must still parse.
     assert!(PublicKey::from_string(pwd_fixture["public_key"].as_str().unwrap()).is_ok());
     assert_eq!(pwd_sk.to_slv_string(), "");
-    assert!(pwd_sk.is_serialization_restricted());
     assert_eq!(
         pwd_sk.bytes().unwrap_err().to_string(),
         pwd_fixture["serialize_error_text"].as_str().unwrap()
@@ -130,7 +132,6 @@ fn crypto_keys_and_envelopes_match_go_fixtures() {
     assert_eq!(restricted["secret_str"].as_str().unwrap(), "");
     restricted_sk.restrict_serialization();
     assert_eq!(restricted_sk.to_slv_string(), "");
-    assert!(restricted_sk.is_serialization_restricted());
 
     // Sealed/wrapped fixtures.
     let vaults = read_json("vaults/vaults.json");
@@ -193,22 +194,22 @@ fn crypto_keys_and_envelopes_match_go_fixtures() {
     let unwrapped = env_pq_secret.decrypt_key(&wrapped).unwrap();
     assert_eq!(unwrapped.to_slv_string(), env_pq_secret.to_slv_string());
 
-    // Encrypt/decrypt roundtrip in Rust using both ECC and PQ public keys.
+    // What is sealed now can be opened again.
     let public =
         PublicKey::from_string(env_pq_secret_entry["public_key"].as_str().unwrap()).unwrap();
-    let secret = public.encrypt_secret(b"rust-roundtrip", true).unwrap();
+    let secret = public.encrypt_secret(b"a new value", true).unwrap();
     assert_eq!(
         secret.hash(),
-        commons::encode(&crypto::hash_secret(b"rust-roundtrip"))
+        commons::encode(&crypto::hash_secret(b"a new value"))
     );
     assert_eq!(
         env_pq_secret.decrypt_secret(&secret).unwrap(),
-        b"rust-roundtrip"
+        b"a new value"
     );
 }
 
 #[test]
-fn vaults_read_and_decrypt_go_fixtures() {
+fn vaults_from_the_first_versions_can_be_read() {
     let keys = read_json("keys/keys.json");
     let vaults = read_json("vaults/vaults.json");
     let env_pq_secret = SecretKey::from_string(
@@ -246,7 +247,7 @@ fn vaults_read_and_decrypt_go_fixtures() {
     .unwrap();
 
     let temp = tempfile::tempdir().unwrap();
-    copy_dir_all(&corpus_path("vaults"), temp.path());
+    copy_dir_all(&fixture_path("vaults"), temp.path());
 
     // ECC vault: plaintext, encrypted, large multi-chunk secret, shared accessor.
     let ecc_path = temp.path().join("ecc.slv.yaml");
@@ -320,7 +321,7 @@ fn vaults_read_and_decrypt_go_fixtures() {
 }
 
 #[test]
-fn vault_crud_and_refs_work_in_rust() {
+fn a_vault_can_be_made_changed_and_shared() {
     let keys = read_json("keys/keys.json");
     let (_, _, env_pq_pub) = key_from_fixture(&keys, "env-pq");
     let (_, _, env_ecc_pub) = key_from_fixture(&keys, "env-ecc");
@@ -422,7 +423,7 @@ fn vault_crud_and_refs_work_in_rust() {
     assert_eq!(import_vault.get_value("k4").unwrap(), b"quoted");
     assert!(import_vault.get("k3").unwrap().is_plaintext());
 
-    // Ref/deref in Rust.
+    // References in a file, and back.
     let ref_vault_path = temp.path().join("ref.slv.yaml");
     let mut ref_vault = Vault::new(
         ref_vault_path.to_str().unwrap(),
@@ -479,7 +480,7 @@ fn vault_crud_and_refs_work_in_rust() {
 }
 
 #[test]
-fn environment_def_strings_parse_like_go() {
+fn definitions_can_be_read_and_written_again() {
     use slv_core::environments::Environment;
     let fixtures = read_json("environments/environments.json");
     let mut count = 0;

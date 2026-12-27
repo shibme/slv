@@ -24,21 +24,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v7
       - name: Render repository references
-        run: |
-          python3 - <<'PYREF'
-          import os
-          from pathlib import Path
-          repository = os.environ["GITHUB_REPOSITORY"]
-          owner = repository.split("/", 1)[0]
-          for path in Path("pages").rglob("*"):
-              if path.suffix not in {".html", ".sh", ".ps1"}:
-                  continue
-              text = path.read_text()
-              rendered = text.replace("ghcr.io/__SLV_REPOSITORY__", f"ghcr.io/{repository.lower()}")
-              rendered = rendered.replace("__SLV_REPOSITORY__", repository).replace("__SLV_OWNER__", owner)
-              if rendered != text:
-                  path.write_text(rendered)
-          PYREF
+        run: sed -i "s|__SLV_REPOSITORY__|$GITHUB_REPOSITORY|g" pages/scripts/install.sh pages/scripts/install.ps1
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
@@ -66,43 +52,17 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Pull Helm charts
         run: |
-          CHARTS_REPO_BASE="ghcr.io/${GITHUB_REPOSITORY,,}/charts"
-          HELM_PAGES_DIR="pages/charts"
-          mkdir -p "${HELM_PAGES_DIR}"
-          # Releases only publish the unified slv chart. slv-operator is its frozen
-          # predecessor: any versions still in this repository's registry are served too.
-          for chart in slv slv-operator; do
-            if ! versions=$(oras repo tags "${CHARTS_REPO_BASE}/${chart}" | sort -Vu) || [ -z "$versions" ]; then
-              echo "::warning::No published versions found for chart '${chart}'; skipping"
-              continue
-            fi
-            for v in $versions; do
-              helm pull "oci://${CHARTS_REPO_BASE}/${chart}" --version "$v" -d "${HELM_PAGES_DIR}" ||
-                echo "::warning::Could not pull chart '${chart}' version '${v}'; skipping"
-            done
-          done
-          helm repo index "${HELM_PAGES_DIR}" --url "${{ steps.pages.outputs.base_url }}/charts"
-        shell: bash
-      - name: Add Kubernetes samples
-        run: |
-          SAMPLES_DIR="pages/k8s/samples/deploy"
-          mkdir -p "${SAMPLES_DIR}"
-          # Render from the newest charts pulled into the Helm repo above.
-          latest_chart() { find pages/charts -name "$1-[0-9]*.tgz" | sort -V | tail -n 1; }
-          SLV_CHART=$(latest_chart slv)
-          OPERATOR_CHART=$(latest_chart slv-operator)
-          if [ -n "$SLV_CHART" ]; then
-            helm template slv "$SLV_CHART" --namespace slv --set mode=operator > "${SAMPLES_DIR}/operator.yaml"
-            helm template slv-job "$SLV_CHART" --namespace slv --set mode=job > "${SAMPLES_DIR}/job.yaml"
-            helm template slv-cron "$SLV_CHART" --namespace slv --set mode=cronjob --set 'cronjob.schedule=0 * * * *' > "${SAMPLES_DIR}/cronjob.yaml"
-          elif [ -n "$OPERATOR_CHART" ]; then
-            echo "::warning::No slv chart available; generating only the operator sample from slv-operator"
-            helm template slv "$OPERATOR_CHART" --namespace slv > "${SAMPLES_DIR}/operator.yaml"
-          else
-            echo "::warning::No charts available; skipping the deployment samples"
+          chart="ghcr.io/${GITHUB_REPOSITORY,,}/charts/slv"
+          mkdir -p pages/charts
+          if ! versions=$(oras repo tags "$chart" | sort -Vu) || [ -z "$versions" ]; then
+            echo "::warning::No published version of the chart found"
           fi
-          cp k8s/crd/slv.sh_slvs.yaml pages/k8s/crd.yaml
-          cp k8s/samples/slv_v1_slv.yaml pages/k8s/samples/pets.slv.yaml
+          for version in $versions; do
+            helm pull "oci://$chart" --version "$version" -d pages/charts ||
+              echo "::warning::Could not pull version $version of the chart; skipping"
+          done
+          helm repo index pages/charts --url "${{ steps.pages.outputs.base_url }}/charts"
+        shell: bash
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5
         with:

@@ -1,4 +1,4 @@
-//! Theme palette and semantic styles mirroring the Go tview TUI.
+//! The colors, and what they are used for.
 
 use ratatui::style::{Color, Modifier, Style};
 
@@ -263,10 +263,6 @@ pub fn fg(color: Color) -> Style {
     Style::default().fg(color)
 }
 
-pub fn fg_bold(color: Color) -> Style {
-    Style::default().fg(color).add_modifier(Modifier::BOLD)
-}
-
 pub fn selected_style(p: &Palette) -> Style {
     Style::default()
         .fg(p.text_primary)
@@ -281,11 +277,11 @@ pub fn list_selected_style(p: &Palette) -> Style {
 }
 
 pub fn style_form_palette() -> Palette {
-    // Go's theme.StyleForm uses the default palette even under NO_COLOR/high contrast.
+    // Forms have the same colors in every palette.
     Palette::default()
 }
 
-/// Approximate tcell RGB values for the indexed colors used when blending.
+/// About how the indexed colors look in most terminals, to mix them with others.
 fn color_rgb(color: Color) -> Option<(f64, f64, f64)> {
     Some(match color {
         Color::Rgb(r, g, b) => (r as f64, g as f64, b as f64),

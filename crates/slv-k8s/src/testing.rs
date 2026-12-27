@@ -103,7 +103,7 @@ pub async fn mock_kubernetes(
 }
 
 pub fn fixtures() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 
 /// A vault in the cluster, and the key of an environment that can open it.

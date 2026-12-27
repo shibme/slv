@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""PTY smoke test for interactive CLI prompts using isolated temp state."""
+"""Answers what `slv` asks, like a person in a terminal, with an empty folder for what SLV keeps.
+
+    python3 tests/terminal/cli.py path/to/slv
+"""
 from __future__ import annotations
 
 import fcntl
@@ -244,7 +247,7 @@ def main() -> int:
         check_unanswered_questions(work, env, sk)
         check_without_data_directory(work, env, sk)
         check_root_environment(base, env)
-    print("CLI PTY smoke: ok")
+    print("questions of slv: ok")
     return 0
 
 

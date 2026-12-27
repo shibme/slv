@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds Rust release artifacts matching the legacy release asset contract.
+# Builds the files of a release. Scripts, packages and pipelines rely on their names and contents.
 #
 # Usage:
 #   scripts/build-release.sh
@@ -22,49 +22,17 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-if [ -z "${SLV_VERSION:-}" ] && [ "${SLV_SNAPSHOT:-0}" = "1" ]; then
-  VERSION="$(python3 "$ROOT/scripts/version.py" --snapshot)"
-else
-  VERSION="${SLV_VERSION:-777.77.77}"
-fi
+VERSION="${SLV_VERSION:-777.77.77}"
 VERSION="${VERSION#v}"
-SLV_VERSION="$VERSION"
-COMMIT_DATE="${SLV_COMMIT_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
-FULL_COMMIT="${SLV_FULL_COMMIT:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)}"
-resolve_repository() {
-  if [ -n "${SLV_REPOSITORY:-}" ]; then
-    printf '%s' "$SLV_REPOSITORY"
-    return
-  fi
-  if [ -n "${GITHUB_REPOSITORY:-}" ]; then
-    printf '%s' "$GITHUB_REPOSITORY"
-    return
-  fi
-  local remote
-  remote="$(git -C "$ROOT" config --get remote.origin.url 2>/dev/null || true)"
-  case "$remote" in
-    git@github.com:*) remote="${remote#git@github.com:}"; remote="${remote%.git}" ;;
-    https://github.com/*) remote="${remote#https://github.com/}"; remote="${remote%.git}" ;;
-    ssh://git@github.com/*) remote="${remote#ssh://git@github.com/}"; remote="${remote%.git}" ;;
-    *) remote="" ;;
-  esac
-  printf '%s' "$remote"
-}
-REPOSITORY="$(resolve_repository)"
-if [ -n "${SLV_RELEASE_URL:-}" ]; then
-  RELEASE_URL="$SLV_RELEASE_URL"
-elif [ -n "$REPOSITORY" ]; then
-  RELEASE_URL="https://github.com/${REPOSITORY}/releases/tag/v${VERSION}"
-else
-  RELEASE_URL=""
-fi
+. "$ROOT/scripts/repo.sh"
+REPOSITORY="$(slv_resolve_repository "$ROOT" 2>/dev/null || true)"
 DIST_DIR="${SLV_DIST_DIR:-$ROOT/target/release-dist}"
 CARGO_BUILDER="${SLV_CARGO_BUILDER:-build}"
 
-export SLV_VERSION COMMIT_DATE FULL_COMMIT RELEASE_URL
-export SLV_COMMIT_DATE="$COMMIT_DATE"
-export SLV_FULL_COMMIT="$FULL_COMMIT"
-export SLV_RELEASE_URL="$RELEASE_URL"
+export SLV_VERSION="$VERSION"
+export SLV_COMMIT_DATE="${SLV_COMMIT_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
+export SLV_FULL_COMMIT="${SLV_FULL_COMMIT:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)}"
+export SLV_RELEASE_URL="${SLV_RELEASE_URL:-${REPOSITORY:+https://github.com/$REPOSITORY/releases/tag/v$VERSION}}"
 
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$ROOT=/slv"
 export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}"
@@ -174,8 +142,8 @@ with zipfile.ZipFile(sys.argv[1]) as zf:
 PY
   chmod +x "$stage/slv"
   local nfpm_conf="$stage/nfpm.yaml"
-  local nfpm_arch="$arch"
-  if [ "$arch" = "arm" ] || [ "$arch" = "armv7" ]; then nfpm_arch="arm6"; fi
+  local nfpm_arch="$arch" package_arch="$arch"
+  if [ "$arch" = "arm" ]; then nfpm_arch="arm6"; package_arch="armv6"; fi
   cat > "$nfpm_conf" <<YAML
 name: slv
 arch: ${nfpm_arch}
@@ -196,18 +164,9 @@ contents:
     file_info:
       mode: 0755
 YAML
-  local package_arch="$arch"
-  local package_suffix=""
-  if [ "$arch" = "arm" ]; then
-    package_arch="arm"
-    package_suffix="v6"
-  elif [ "$arch" = "armv7" ]; then
-    package_arch="arm"
-    package_suffix="v7"
-  fi
-  local target_base="slv_${os}_${package_arch}${package_suffix}"
   for packager in apk deb rpm; do
-    nfpm package --config "$nfpm_conf" --packager "$packager" --target "$DIST_DIR/${target_base}.${packager}"
+    nfpm package --config "$nfpm_conf" --packager "$packager" \
+      --target "$DIST_DIR/slv_linux_${package_arch}.${packager}"
   done
   rm -rf "$stage"
   echo "built Linux packages for ${os}/${arch}"
@@ -225,11 +184,7 @@ for spec in "${TARGET_SPECS[@]}"; do
   if [ "${SLV_NFPM:-0}" = "1" ]; then build_nfpm "$os" "$arch"; fi
 done
 
-if [ "${SLV_CASK:-0}" = "1" ] && [ -f "$DIST_DIR/slv_darwin_amd64.zip" ] && [ -f "$DIST_DIR/slv_darwin_arm64.zip" ]; then
-  python3 "$ROOT/scripts/generate-cask.py" "$DIST_DIR" "$VERSION"
-fi
-
-# Checksums (sorted by filename, two-space separator matching the legacy assets).
+# The checksums, in the format that `sha256sum -c` reads.
 python3 - "$DIST_DIR" <<'PY'
 import hashlib, os, sys
 dist = sys.argv[1]

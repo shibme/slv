@@ -194,7 +194,7 @@ fn draw_info_bar(buf: &mut Buffer, area: Rect, app: &App) {
         ("Web", config::WEBSITE.to_string()),
         (
             "Platform",
-            format!("{}/{}", config::go_os(), config::go_arch()),
+            format!("{}/{}", config::os_name(), config::arch_name()),
         ),
         ("Rust Version", rust_version_short),
     ];
@@ -1604,7 +1604,7 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
         } else {
             fields.len() + edit.focus - 1
         };
-        draw_go_form(
+        draw_form(
             buf,
             form_area,
             &format!("Edit {}", edit.field),
@@ -1820,7 +1820,7 @@ fn draw_wizard_form(
     note: Option<&str>,
     focused: bool,
 ) {
-    draw_go_form(
+    draw_form(
         buf,
         area,
         title,
@@ -1835,7 +1835,7 @@ fn draw_wizard_form(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn draw_go_form(
+fn draw_form(
     buf: &mut Buffer,
     box_area: Rect,
     title: &str,
@@ -2007,7 +2007,6 @@ fn draw_go_form(
                             _ => field.value.clone(),
                         };
                         if field.disabled {
-                            // Go disables input fields without showing their text.
                             if !field.value.is_empty() {
                                 put(
                                     buf,
@@ -2242,7 +2241,7 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
                 FormField::text("Tags (comma-separated)", &wizard.tags),
                 FormField::checkbox("Quantum Safe", wizard.quantum_safe),
             ];
-            draw_go_form(
+            draw_form(
                 buf,
                 mid,
                 " Environment Metadata ",
@@ -2263,7 +2262,7 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
             };
             let title = format!(" Configure {provider_name} Provider ");
             let fields = wizard.provider_fields.clone();
-            draw_go_form(
+            draw_form(
                 buf,
                 mid,
                 &title,
@@ -2359,7 +2358,7 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
                 "Add to active profile",
                 wizard.add_to_profile,
             )];
-            draw_go_form_no_panel(
+            draw_review_form(
                 buf,
                 form_area,
                 &fields,
@@ -2489,7 +2488,6 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
                 .sum::<u16>()
                 .saturating_sub(1);
             let mut bx = ri.x + ri.width.saturating_sub(total_w) / 2;
-            // Borderless tview Form has one row of border padding on top.
             let button_y = result_form_top + 1;
             for (idx, label) in buttons.iter().enumerate() {
                 let focused = wizard.result_focus_buttons && idx == wizard.result_buttons_focus;
@@ -2512,7 +2510,7 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
     }
 }
 
-fn draw_go_form_no_panel(
+fn draw_review_form(
     buf: &mut Buffer,
     area: Rect,
     fields: &[FormField],
@@ -2520,8 +2518,7 @@ fn draw_go_form_no_panel(
     focus: usize,
     palette: &Palette,
 ) {
-    // The review form is a borderless form inside the review panel; render its
-    // checkbox and buttons with the same padding convention as tview.
+    // This form has no border of its own, because it is part of the review.
     let form_palette = theme::style_form_palette();
     if let Some(field) = fields.first() {
         let check = if field.as_bool() {
@@ -2849,22 +2846,6 @@ fn draw_vault_form_page(buf: &mut Buffer, area: Rect, app: &App) {
                     Style::default().fg(p.form_label),
                 );
             }
-        }
-        if form.focus == 2 && app.overlay.is_none() {
-            // tview InputField renders its fixed 80-column field without
-            // clipping to the form border, so the focused Grant Access input
-            // visibly overlays the adjacent Quick Access panel.
-            draw_wizard_form(
-                buf,
-                grant_area,
-                grant_title,
-                std::slice::from_ref(&grant_field),
-                &[],
-                0,
-                p,
-                None,
-                true,
-            );
         }
         let lists_y = top_row.y + row_h;
         if access_area.y + access_area.height > lists_y {
@@ -3337,7 +3318,7 @@ fn draw_form_modal(buf: &mut Buffer, area: Rect, p: &Palette, form: &FormModal, 
     let buttons: Vec<&str> = form.buttons.iter().map(String::as_str).collect();
     let fields: Vec<FormField> = form.fields.iter().map(|f| f.on_screen(revealed)).collect();
     let title = format!(" {} ", form.title);
-    draw_go_form(
+    draw_form(
         buf,
         popup,
         &title,

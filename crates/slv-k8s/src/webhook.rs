@@ -130,11 +130,10 @@ mod tests {
     use crate::certs::from_files;
     use slv_core::commons;
     use slv_core::crypto::SecretKey;
-    use std::path::Path;
 
     #[test]
-    fn validates_go_vault_fixture_and_rejects_bad_unlock() {
-        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus");
+    fn a_vault_has_to_open_with_the_key_of_the_cluster() {
+        let base = crate::testing::fixtures();
         let vault_value = commons::read_yaml_value(base.join("vaults/pq-hashed.slv.yaml")).unwrap();
         let keys: Value =
             serde_json::from_str(&std::fs::read_to_string(base.join("keys/keys.json")).unwrap())

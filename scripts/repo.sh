@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Resolve the current GitHub repository slug, preferring explicit/CI env.
+# Finds out the GitHub repository, such as amagioss/slv: from the environment, or from the address
+# that Git pushes to.
 slv_resolve_repository() {
   local root="${1:?repo root required}"
   local repository="${SLV_REPOSITORY:-${GITHUB_REPOSITORY:-}}"

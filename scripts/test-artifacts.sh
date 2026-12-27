@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Validates staged Rust release artifacts in SLV_DIST_DIR (default: target/release-dist).
+# Checks the files of a release in SLV_DIST_DIR (default: target/release-dist).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 DIST_DIR="${SLV_DIST_DIR:-$ROOT/target/release-dist}"

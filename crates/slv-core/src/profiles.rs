@@ -6,7 +6,6 @@ use crate::download;
 use crate::environments::{EnvManifest, Environment};
 use crate::keystore;
 use crate::notices;
-use crate::settings::Settings;
 use base64::Engine;
 use chrono::{DateTime, Local, Utc};
 use serde_json::{Map, Value};
@@ -23,11 +22,9 @@ pub const PROFILE_CONFIG_FILE_NAME: &str = ".profile.yaml";
 pub const PROFILE_DATA_DIR_NAME: &str = "data";
 pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(3600);
 pub const DEFAULT_ENV_MANIFEST_FILE_NAME: &str = "environments.yaml";
-pub const DEFAULT_SETTINGS_FILE_NAME: &str = "settings.yaml";
 pub const PROFILE_CRYPTO_KEY_NAME: &[u8] = b"slv_profiles";
 
 pub const ENV_MANIFEST_FILE_NAMES: &[&str] = &[DEFAULT_ENV_MANIFEST_FILE_NAME, "environments.yml"];
-pub const SETTINGS_FILE_NAMES: &[&str] = &[DEFAULT_SETTINGS_FILE_NAME, "settings.yml"];
 
 const PROFILE_SETUP_LOCK_FILE_NAME: &str = ".setup.lock";
 const CONFIG_HTTP_URL_KEY: &str = "url";
@@ -35,8 +32,6 @@ const CONFIG_HTTP_HEADER_KEY: &str = "auth-header";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProfileError {
-    #[error("profile path exists already")]
-    PathExistsAlready,
     #[error("profile path does not exist")]
     PathDoesNotExist,
     #[error("error creating profiles home dir inside app data dir")]
@@ -61,10 +56,6 @@ pub enum ProfileError {
     DeletingActiveProfile,
     #[error("remote type does not exist")]
     RemoteTypeDoesNotExist,
-    #[error("remote setup not implemented")]
-    RemoteSetupNotImplemented,
-    #[error("remote pull not implemented")]
-    RemotePullNotImplemented,
     #[error("remote push not supported")]
     RemotePushNotSupported,
     #[error(
@@ -155,8 +146,8 @@ pub fn get_remote_type_args(name: &str) -> &'static [RemoteArg] {
     }
 }
 
-/// Go `time.Duration.String()` formatting for common values.
-pub fn format_go_duration(duration: Duration) -> String {
+/// A duration as it is written in the file of a profile: `1h0m0s`.
+pub fn format_duration(duration: Duration) -> String {
     let total_nanos = duration.as_nanos();
     if total_nanos == 0 {
         return "0s".to_string();
@@ -185,7 +176,8 @@ pub fn format_go_duration(duration: Duration) -> String {
     out
 }
 
-pub fn parse_go_duration(value: &str) -> Result<Duration, String> {
+/// Reads durations like `90s`, `30m` or `1h30m`.
+pub fn parse_duration(value: &str) -> Result<Duration, String> {
     if value == "0" || value == "0s" {
         return Ok(Duration::ZERO);
     }
@@ -304,8 +296,8 @@ impl ProfileConfig {
                     .map(str::to_string)
                     .unwrap_or_else(|| v.to_string())
             })
-            .unwrap_or_else(|| format_go_duration(DEFAULT_SYNC_INTERVAL));
-        let sync_interval = parse_go_duration(&interval_str).unwrap_or(DEFAULT_SYNC_INTERVAL);
+            .unwrap_or_else(|| format_duration(DEFAULT_SYNC_INTERVAL));
+        let sync_interval = parse_duration(&interval_str).unwrap_or(DEFAULT_SYNC_INTERVAL);
         let mut config = BTreeMap::new();
         if let Some(Value::Object(map)) = obj.get("config") {
             for (key, value) in map {
@@ -438,7 +430,7 @@ impl ProfileConfig {
         );
         root.insert(
             "syncInterval".to_string(),
-            Value::String(format_go_duration(self.sync_interval)),
+            Value::String(format_duration(self.sync_interval)),
         );
         let mut config_map = Map::new();
         for (key, value) in &self.config {
@@ -543,25 +535,10 @@ fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
             break;
         }
     }
-    let mut settings_bytes = Vec::new();
-    let mut settings_file = String::new();
-    for name in SETTINGS_FILE_NAMES {
-        let bytes = download::get(&format!("{url}/{name}"), credentials)
-            .map_err(|e| format!("failed to get settings manifest: {e}"))?;
-        if !bytes.is_empty() {
-            settings_bytes = bytes;
-            settings_file = (*name).to_string();
-            break;
-        }
-    }
     fs::create_dir_all(dir).map_err(|e| format!("failed to create profile directory: {e}"))?;
     if !environment_bytes.is_empty() {
         compare_and_write_file(&Path::new(dir).join(&env_manifest_file), &environment_bytes)
             .map_err(|e| format!("failed to write environments manifest: {e}"))?;
-    }
-    if !settings_bytes.is_empty() {
-        compare_and_write_file(&Path::new(dir).join(&settings_file), &settings_bytes)
-            .map_err(|e| format!("failed to write settings manifest: {e}"))?;
     }
     Ok(())
 }
@@ -918,18 +895,6 @@ impl Profile {
         Ok(manifest.search_envs(queries).into_iter().cloned().collect())
     }
 
-    pub fn get_settings(&self) -> Result<Settings, ProfileError> {
-        self.pull_on_due()?;
-        let settings = match self.find_file(SETTINGS_FILE_NAMES)? {
-            Some(path) => Settings::get_manifest(&path.to_string_lossy()),
-            None => {
-                let path = self.data_dir.join(DEFAULT_SETTINGS_FILE_NAME);
-                Settings::new_manifest(&path.to_string_lossy())
-            }
-        };
-        settings.map_err(ProfileError::Message)
-    }
-
     fn get_env_manifest_to_write(&mut self) -> Result<EnvManifest, ProfileError> {
         if !self.is_push_supported() {
             return Err(ProfileError::RemotePushNotSupported);
@@ -1144,40 +1109,36 @@ mod tests {
     use std::thread;
 
     #[test]
-    fn go_duration_format_round_trip() {
+    fn durations_are_read_as_they_are_written() {
         for (duration, text) in [
             (Duration::from_secs(0), "0s"),
             (Duration::from_secs(3600), "1h0m0s"),
             (Duration::from_secs(90), "1m30s"),
             (Duration::from_secs(45), "45s"),
         ] {
-            assert_eq!(format_go_duration(duration), text);
-            assert_eq!(parse_go_duration(text).unwrap(), duration);
+            assert_eq!(format_duration(duration), text);
+            assert_eq!(parse_duration(text).unwrap(), duration);
         }
     }
 
     #[test]
-    fn http_pull_fetches_manifests_and_settings() {
+    fn a_profile_on_a_web_server_is_one_file() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        // Whoever asks for another file never gets an answer.
         let server = thread::spawn(move || {
-            for _ in 0..2 {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buffer = [0u8; 2048];
-                let n = stream.read(&mut buffer).unwrap();
-                let request = String::from_utf8_lossy(&buffer[..n]);
-                let body = if request.contains("/environments.yaml") {
-                    "root:\n    publicKey: test\n    name: root\n    type: user\n"
-                } else {
-                    "allowChanges: true\n"
-                };
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                stream.write_all(response.as_bytes()).unwrap();
-            }
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0u8; 2048];
+            let n = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..n]);
+            assert!(request.contains("/environments.yaml"), "{request}");
+            let body = "root:\n    publicKey: test\n    name: root\n    type: user\n";
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(response.as_bytes()).unwrap();
         });
         let temp = tempfile::tempdir().unwrap();
         let mut cfg = BTreeMap::new();
@@ -1188,9 +1149,6 @@ mod tests {
             EnvManifest::get_manifest(temp.path().join("environments.yaml").to_str().unwrap())
                 .unwrap();
         assert_eq!(manifest.get_root().unwrap().name, "root");
-        let settings =
-            Settings::get_manifest(temp.path().join("settings.yaml").to_str().unwrap()).unwrap();
-        assert!(settings.allow_changes);
     }
 
     #[test]
@@ -1250,7 +1208,7 @@ mod tests {
             reloaded.config[CONFIG_HTTP_HEADER_KEY],
             "Authorization: Bearer token"
         );
-        // YAML field names/shape match Go's profileConfig struct.
+        // Older versions have to read the file as well.
         assert_eq!(yaml["type"], "http");
         assert_eq!(yaml["readOnly"], false);
         assert_eq!(yaml["syncInterval"], "1h0m0s");
@@ -1319,7 +1277,7 @@ mod tests {
         let data = &profile.data_dir;
         fs::create_dir_all(data.join(".git")).unwrap();
         fs::create_dir(data.join("shared")).unwrap();
-        let content = "allowChanges: true\nenvironments: {}\n";
+        let content = "environments: {}\n";
         for file in ["../private.yaml", ".git/config", "shared/all.yaml"] {
             fs::write(data.join(file), content).unwrap();
         }
@@ -1348,11 +1306,5 @@ mod tests {
         manifest.put_env(env).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(profile.list_envs().unwrap().len(), 1);
-
-        assert!(!profile.get_settings().unwrap().allow_changes);
-        symlink("../private.yaml", data.join("settings.yml")).unwrap();
-        assert!(profile.get_settings().is_err());
-        fs::write(data.join("settings.yaml"), content).unwrap();
-        assert!(profile.get_settings().unwrap().allow_changes);
     }
 }

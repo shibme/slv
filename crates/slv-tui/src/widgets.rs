@@ -1,6 +1,6 @@
-//! Direct ratatui buffer drawing helpers that mirror tview layout primitives.
+//! Panels, tables, lists and texts, drawn directly into the buffer of the screen.
 
-use crate::theme::{Palette, fg_bold, list_selected_style};
+use crate::theme::{Palette, list_selected_style};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
@@ -183,8 +183,7 @@ pub fn draw_panel(buf: &mut Buffer, area: Rect, style: PanelStyle<'_>) {
                 title_style,
             );
         } else if style.title_align == Align::Center {
-            // tview Print(AlignCenter) drops characters from the left until the
-            // title fits, then draws left-aligned and appends an ellipsis.
+            // The end of a path says more than its start, so the start is cut off.
             let diff = title_width - inner_width;
             let mut to_chop = diff / 2;
             let mut chopped = String::new();
@@ -538,26 +537,4 @@ fn draw_table_cell(buf: &mut Buffer, x: u16, y: u16, width: u16, text: &str, sty
     } else {
         put(buf, x, y, width, text, style);
     }
-}
-
-pub fn draw_muted_line(
-    buf: &mut Buffer,
-    x: u16,
-    y: u16,
-    width: u16,
-    text: &str,
-    palette: &Palette,
-) {
-    put(
-        buf,
-        x,
-        y,
-        width,
-        text,
-        Style::default().fg(palette.text_muted),
-    );
-}
-
-pub fn draw_bold_text(buf: &mut Buffer, x: u16, y: u16, width: u16, text: &str, color: Color) {
-    put(buf, x, y, width, text, fg_bold(color));
 }

@@ -1,7 +1,4 @@
-//! Git profile remote backed by libgit2 via the pure-Rust `git2` wrapper.
-//!
-//! Note: Gitoxide (`gix`) does not yet implement push/receive-pack, so libgit2
-//! is used as the unavoidable native dependency for full clone/pull/push parity.
+//! Profiles in a Git repository, with libgit2. The Rust library `gix` can't push yet.
 
 use crate::commons;
 use git2::{
@@ -525,7 +522,7 @@ mod tests {
             };
             fs::write(profile1.join("environments.yml"), "root: {newest: true}\n").unwrap();
             // Some systems can replace a file in a protected folder, but none can add one.
-            fs::write(profile1.join("settings.yaml"), "allowChanges: true\n").unwrap();
+            fs::write(profile1.join("README.md"), "# Our team\n").unwrap();
             commit_impl(profile1.to_str().unwrap(), &config, "Newest envs").unwrap();
             push_impl(profile1.to_str().unwrap(), &config, true, None).unwrap();
             set_mode(0o500);
@@ -537,7 +534,7 @@ mod tests {
             pull_impl(profile2.to_str().unwrap(), &config, true, None).unwrap();
             let content = fs::read_to_string(profile2.join("environments.yml")).unwrap();
             assert_eq!(content, "root: {newest: true}\n");
-            assert!(profile2.join("settings.yaml").is_file());
+            assert!(profile2.join("README.md").is_file());
         }
         let _ = fs::remove_dir_all(&work);
     }
@@ -598,8 +595,7 @@ mod tests {
                 .contains("failed to parse SSH key")
         );
 
-        // Inline OpenSSH ed25519 key content works like Go's ssh.ParsePrivateKey
-        // and libssh2's memory credential support.
+        // The key itself can take the place of its file.
         let ed25519_key = r#"-----BEGIN OPENSSH PRIVATE KEY-----
 b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMwAAAAtzc2gtZW
 QyNTUxOQAAACAJyK1vmQ+iVg1OA637XVpGNsuTBdoAURF16lzM4GqLxwAAAJBEcc1KRHHN

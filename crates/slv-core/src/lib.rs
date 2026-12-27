@@ -25,5 +25,4 @@ pub mod keystore;
 pub mod notices;
 pub mod profiles;
 pub mod session;
-pub mod settings;
 pub mod vaults;

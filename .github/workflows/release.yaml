@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to build for dry-run validation (without v prefix)'
+        description: 'Version for a trial run, which publishes nothing (without v prefix)'
         required: false
         default: '0.0.0'
 
@@ -65,7 +65,7 @@ jobs:
       - name: Download all target artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: rust-*
+          pattern: build-*
           path: staging
           merge-multiple: true
       - name: Assemble artifacts, checksums, cask
@@ -142,14 +142,14 @@ jobs:
       - name: Upload release bundle
         uses: actions/upload-artifact@v7
         with:
-          name: rust-release-bundle
+          name: release-bundle
           path: target/release-dist/**
           if-no-files-found: error
       - name: Upload release changelog
         uses: actions/upload-artifact@v7
         if: hashFiles('target/CHANGELOG.md') != ''
         with:
-          name: rust-release-changelog
+          name: release-changelog
           path: target/CHANGELOG.md
           if-no-files-found: ignore
       - name: Publish GitHub release
@@ -198,7 +198,7 @@ jobs:
         if: steps.config.outputs.enabled == 'true'
         uses: actions/download-artifact@v8
         with:
-          name: rust-release-bundle
+          name: release-bundle
           path: bundle
       - name: Publish cask to Homebrew tap
         if: steps.config.outputs.enabled == 'true'
@@ -240,7 +240,7 @@ jobs:
       - name: Download Linux app artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: rust-app-linux-*
+          pattern: build-app-linux-*
           path: staging
           merge-multiple: true
       - name: Stage binaries in Dockerfile layout
@@ -280,8 +280,8 @@ jobs:
         run: |
           set -euo pipefail
           for arch in amd64 arm64; do
-            docker buildx build --platform "linux/${arch}" --load -t "slv-rust-dryrun:${arch}" .
-            docker run --rm --platform "linux/${arch}" "slv-rust-dryrun:${arch}" version | grep -q "SLV Version"
+            docker buildx build --platform "linux/${arch}" --load -t "slv:test-${arch}" .
+            docker run --rm --platform "linux/${arch}" "slv:test-${arch}" version | grep -q "SLV Version"
           done
 
   helm:
@@ -316,7 +316,7 @@ jobs:
           chart="$(scripts/package-chart.sh "$VERSION" "ghcr.io/${repository_lower}" .)"
           helm registry login ghcr.io -u "${{ github.actor }}" -p "${{ secrets.GITHUB_TOKEN }}"
           helm push "$chart" "oci://ghcr.io/${repository_lower}/charts"
-      - name: Helm chart dry run
+      - name: Check Helm charts
         if: github.event_name != 'push'
         env:
           SLV_VERSION: ${{ steps.version.outputs.version }}
@@ -347,8 +347,8 @@ jobs:
           git tag -f "$major_ver_tag"
           git push origin "$major_ver_tag" --force
 
-  action-shadow:
-    name: Action Shadow Smoke - ${{ matrix.os }}
+  try-release:
+    name: Try the Release - ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     needs: assemble
     permissions:
@@ -363,15 +363,15 @@ jobs:
       - name: Download release bundle
         uses: actions/download-artifact@v8
         with:
-          name: rust-release-bundle
+          name: release-bundle
           path: bundle
-      - name: Run CLI smoke from release artifact
+      - name: Store and read a secret
         shell: bash
         env:
           EXPECTED_VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
         run: |
           set -euo pipefail
-          work="$RUNNER_TEMP/slv-action-shadow"
+          work="$RUNNER_TEMP/slv-try-release"
           rm -rf "$work" && mkdir -p "$work/home" "$work/app" "$work/work"
           python3 - "bundle/${{ matrix.zip }}" "$work/work" <<'PY'
           import sys, zipfile
@@ -387,22 +387,22 @@ jobs:
           expected_version="${EXPECTED_VERSION#v}"
           grep -q "v${expected_version}" "$work/work/version.txt"
           cd "$work/work"
-          out="$("$exe" env new service direct --name shadow)"
+          out="$("$exe" env new service direct --name ci)"
           pk="$(printf '%s\n' "$out" | sed -n 's/^Public Key:[[:space:]]*//p')"
           sk="$(printf '%s\n' "$out" | sed -n 's/^Secret Key:[[:space:]]*//p')"
           test -n "$pk"
           test -n "$sk"
-          "$exe" vault new -v shadow.slv.yaml --env-pubkey "$pk"
+          "$exe" vault new -v app.slv.yaml --env-pubkey "$pk"
           export SLV_ENV_SECRET_KEY="$sk"
-          "$exe" vault put -v shadow.slv.yaml --name db_pass --value supersecret
-          exported="$("$exe" vault get -v shadow.slv.yaml -n db_pass)"
+          "$exe" vault put -v app.slv.yaml --name db_pass --value supersecret
+          exported="$("$exe" vault get -v app.slv.yaml -n db_pass)"
           printf '%s\n' "$exported" | grep -q "supersecret"
 
   test-action:
     name: Test Action
     needs:
       - assemble
-      - action-shadow
+      - try-release
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')
     uses: ./.github/workflows/test-action.yaml
     permissions:

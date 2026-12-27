@@ -5,20 +5,24 @@ SLV is implemented as a single Rust workspace at the repository root.
 ## Layout
 
 - `crates/slv-core` — formats, crypto, vaults, environments, profiles, keystore, session, cloud KMS.
-- `crates/slv-cli` — CLI command tree and formatting.
-- `crates/slv-api` — a place for the hidden `slv web`, which doesn't exist yet and only says so.
+- `crates/slv-cli` — the commands and their output.
 - `crates/slv-tui` — interactive TUI.
 - `crates/slv-k8s` — Kubernetes operator, job, webhook, and certificate rotation.
 - `crates/slv-sharedlib` — native C ABI `cdylib`.
 - `crates/slv-app` — single `slv` binary with `SLV_MODE` dispatch. Its tests run this binary and check
   what scripts rely on: options, output, exit codes, and what happens to files.
-- `crates/slv-testkit` — test normalization helpers.
-- `xtask` — repository automation (`cargo xtask ...`).
 - `charts/slv` — single Helm chart supporting `operator`, `job`, and `cronjob` modes.
-- `k8s/` — CRD and sample manifests.
-- `tests/parity` — static fixtures and Rust/PTY/shared-library smoke tests.
+- `k8s/crd` — the definition of the resource `SLV`. `scripts/package-chart.sh` puts it into the chart.
+- `action/` — the GitHub Action. `action.yaml` runs `action/dist`, which `npm run all` makes from
+  `action/index.js`.
+- `pages/scripts` — the install scripts, which the website serves.
+- `tests/fixtures` — vaults, keys and profiles of older versions, which have to stay readable.
+- `tests/terminal` — uses `slv` like a person in a terminal: questions and the TUI.
+- `tests/c-library` — a C program that uses the shared library.
 - `tests/k8s` — the operator and the jobs in a real cluster.
 - `website/` — the website, with all documentation in `website/content/docs.md`.
+
+Ideas that wait for somebody to build them are in [backlog.md](backlog.md).
 
 ## Development
 
@@ -36,18 +40,18 @@ Build metadata is injected at compile time through environment variables
 (`SLV_VERSION`, `SLV_COMMIT_DATE`, `SLV_FULL_COMMIT`, `SLV_RELEASE_URL`);
 unstamped builds default to version `777.77.77`.
 
-Common smoke checks:
+In a terminal, and from C:
 
 ```bash
-python3 tests/parity/tui_pty_smoke.py target/debug/slv
-python3 tests/parity/cli_pty_smoke.py target/debug/slv
-tests/parity/sharedlib_smoke.sh
+python3 tests/terminal/cli.py target/debug/slv
+python3 tests/terminal/tui.py target/debug/slv
+tests/c-library/run.sh
 ```
 
-Release and packaging checks:
+The files of a release, the install scripts and the chart:
 
 ```bash
-scripts/local-dry-run.sh
+scripts/build-release.sh && scripts/test-artifacts.sh
 scripts/validate-installers.sh
 scripts/helm-dry-run.sh
 ```

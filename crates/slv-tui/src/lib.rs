@@ -1,5 +1,4 @@
-//! Interactive TUI for SLV, rewritten with ratatui/crossterm to match the Go
-//! tview interface in layout, palette, focus, modal, and page behavior.
+//! The terminal interface, `slv tui`.
 
 #![forbid(unsafe_code)]
 
@@ -26,10 +25,6 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
-
-pub fn version_art() -> &'static str {
-    logo::ART
-}
 
 pub fn run() -> anyhow::Result<()> {
     let mut app = App::new();
@@ -120,23 +115,13 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
     Ok(())
 }
 
-pub fn run_with_backend<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
-    app: &mut App,
-) -> Result<(), String> {
-    terminal
-        .draw(|frame| render::draw(frame, app))
-        .map(|_| ())
-        .map_err(|error| error.to_string())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use slv_core::environments::Environment;
-    use slv_core::envproviders;
+    use slv_core::envproviders::SecretBinding;
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
@@ -171,7 +156,7 @@ mod tests {
     }
 
     #[test]
-    fn main_menu_layout_matches_go_structure() {
+    fn the_main_menu_leads_to_every_page() {
         let mut app = App::new_without_splash();
         app.recent.clear();
         let text = draw_text(&app, 120, 40);
@@ -206,8 +191,7 @@ mod tests {
 
     #[test]
     fn vault_browser_two_pane_and_open_fixture() {
-        let fixture_dir =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults");
         let mut app = App::new_without_splash();
         app.cwd = fixture_dir;
         app.navigate(Page::Vaults);
@@ -236,8 +220,8 @@ mod tests {
 
     #[test]
     fn vault_view_tables_and_accessors() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults/ecc.slv.yaml");
         let mut app = App::new_without_splash();
         app.open_vault(source);
         app.handle_key(key(KeyCode::Tab));
@@ -277,8 +261,8 @@ mod tests {
 
     #[test]
     fn modal_add_secret_renders_form_and_cancel() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults/ecc.slv.yaml");
         let mut app = App::new_without_splash();
         app.open_vault(source);
         app.vault_view_focus = 2;
@@ -299,8 +283,8 @@ mod tests {
             .join(format!("tui-vault-edit-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults/ecc.slv.yaml");
         let target = dir.join("ecc.slv.yaml");
         fs::copy(&source, &target).unwrap();
         let mut app = App::new_without_splash();
@@ -377,7 +361,7 @@ mod tests {
     }
 
     #[test]
-    fn palettes_match_go_theme() {
+    fn every_palette_has_its_own_colors() {
         let default = theme::Palette::default();
         assert_eq!(default.accent, ratatui::style::Color::Rgb(0x9d, 0x3a, 0x4f));
         assert_eq!(default.focus, ratatui::style::Color::Rgb(0xc9, 0x6a, 0x82));
@@ -390,7 +374,6 @@ mod tests {
             ratatui::style::Color::Rgb(0xff, 0x7a, 0x96)
         );
         assert_eq!(high.warning, ratatui::style::Color::Indexed(226));
-        assert!(theme::motion_enabled() || true);
     }
 
     #[test]
@@ -425,10 +408,11 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
+
     #[test]
     fn details_and_confirm_modals_match_focus_layout() {
-        let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
+        let source =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults/ecc.slv.yaml");
         let mut app = App::new_without_splash();
         app.open_vault(source);
         app.vault_view_focus = 2;
@@ -476,8 +460,7 @@ mod tests {
     #[test]
     fn vault_edit_page_renders_sections_and_submit() {
         let mut app = App::new_without_splash();
-        let fixture_dir =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults");
         app.cwd = fixture_dir;
         app.navigate(Page::Vaults);
         app.vault_focus = 1;
@@ -501,7 +484,7 @@ mod tests {
 
     fn fixture_environment(key: &str) -> slv_core::environments::Environment {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/parity/fixtures/corpus/environments/environments.json");
+            .join("../../tests/fixtures/environments/environments.json");
         let value: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         let def = value[key]["def"].as_str().unwrap();
@@ -872,9 +855,12 @@ mod tests {
         app.env_focus = app::EnvFocus::Details;
         app.env_view = app::EnvView::Details(env.clone());
         assert!(shows(&app, "SLV_EDS_") && !shows(&app, "Secret Binding"));
-        let binding = |provider| {
-            let reference = BTreeMap::from([("ssk".to_string(), b"x".to_vec())]);
-            envproviders::encode_binding(provider, &reference).unwrap()
+        let binding = |provider: &str| {
+            let binding = SecretBinding {
+                provider: provider.to_string(),
+                reference: BTreeMap::from([("ssk".to_string(), b"x".to_vec())]),
+            };
+            binding.to_slv_string().unwrap()
         };
         let binding_of_definition = |env: &Environment| {
             let rows = App::env_detail_fields(env);

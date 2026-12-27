@@ -19,7 +19,7 @@ fn alloc_bytes(data: &[u8]) -> *mut c_char {
             return ptr::null_mut();
         }
         if !data.is_empty() {
-            ptr::copy_nonoverlapping(data.as_ptr(), ptr as *mut u8, data.len());
+            ptr::copy_nonoverlapping(data.as_ptr(), ptr.cast(), data.len());
         }
         ptr
     }
@@ -33,7 +33,7 @@ fn alloc_cstring(text: &str) -> *mut c_char {
             return ptr::null_mut();
         }
         if !bytes.is_empty() {
-            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast(), bytes.len());
         }
         *ptr.add(bytes.len()) = 0;
         ptr
@@ -113,10 +113,10 @@ fn get_secret_impl(vault_path: &str, secret_name: &str) -> Result<Vec<u8>, Strin
     item.value().map_err(|e| e.to_string())
 }
 
-/// The names aren't encrypted, so nobody needs a key for them.
+/// The names aren't encrypted, so nobody needs a key for them. The result has always looked like
+/// this: `{"name":{},"other":{}}`
 fn get_all_secrets_impl(vault_path: &str) -> Result<Vec<u8>, String> {
     let vault = Vault::open(vault_path).map_err(|e| e.to_string())?;
-    // Preserve the legacy JSON shape `{"name":{},"other":{}}`.
     let names = vault.get_item_names().into_iter();
     let map: serde_json::Map<_, _> = names.map(|name| (name, serde_json::json!({}))).collect();
     serde_json::to_vec(&map).map_err(|e| e.to_string())
@@ -162,7 +162,7 @@ pub unsafe extern "C" fn SLVGetSecret(
     }
 }
 
-/// Returns all secret names from a vault as a JSON object (Go-compatible shape).
+/// Returns the names of all secrets of a vault, as those of a JSON object.
 ///
 /// # Safety
 /// Pointers must be valid C strings/out pointers; returned buffers must be freed with C `free`.

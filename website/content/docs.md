@@ -1495,7 +1495,7 @@ Remove environments from the active profile, after a question. Also: `remove`, `
 
 | Option | Meaning |
 |---|---|
-| `-s`, `-k`, `--env-self`, `--env-k8s` | Which ones, at least one. Up to version 0.27.1, only `-s` works |
+| `-s`, `-k`, `--env-self`, `--env-k8s` | Which ones, at least one |
 
 ### slv profile
 
@@ -1753,8 +1753,6 @@ SLV is written in Rust. One program contains everything, and the variable `SLV_M
 | `slv-k8s` | Operator, job, check on apply and certificates |
 | `slv-sharedlib` | The C library |
 | `slv-app` | Puts it all together in `slv` |
-| `slv-api` | Placeholder for a local web interface that doesn't exist yet |
-| `slv-testkit` | Helpers for tests |
 
 <!-- flow: terminal: Commands and menus, operator, library | gear: slv-core | lock: xipher | file: Vaults -->
 
@@ -1767,7 +1765,7 @@ All ways to use SLV go through `slv-core`, so they behave the same and read the 
 
 When you change something, SLV writes the whole file anew, always in the same order. This keeps the changes in Git small.
 
-SLV started in Go. The Rust version reads and writes the same files, and tests compare the two.
+Files of all older versions stay readable. There are some in the folder `tests/fixtures`, and tests read them.
 
 ### Build and test
 
@@ -1785,8 +1783,8 @@ cargo test --workspace
 To try the commands and the terminal interface as a person would:
 
 ```bash
-python3 tests/parity/cli_pty_smoke.py target/debug/slv
-python3 tests/parity/tui_pty_smoke.py target/debug/slv
+python3 tests/terminal/cli.py target/debug/slv
+python3 tests/terminal/tui.py target/debug/slv
 ```
 
 Use `SLV_APP_DATA_DIR` when you try things out, so that your own environment and profiles stay as they are. This website is in the folder `website`. `npm install` and `npm start` show it on your computer.

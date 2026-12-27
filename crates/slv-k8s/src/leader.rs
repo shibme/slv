@@ -1,5 +1,5 @@
-//! Leader election with a Lease. It has the same name as that of the former Go operator, so the
-//! two never work at the same time.
+//! Leader election with a Lease. Its name never changes, so that two versions never work at the same
+//! time.
 
 use crate::reconcile::explain;
 use chrono::{SecondsFormat, Utc};

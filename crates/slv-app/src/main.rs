@@ -1,4 +1,4 @@
-//! Single SLV binary with `SLV_MODE` dispatch, matching `internal/app`.
+//! One program for everything. `SLV_MODE` decides whether it is the command or the operator.
 
 #![forbid(unsafe_code)]
 

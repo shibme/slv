@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""PTY smoke test for the Rust TUI using an isolated temp app-data dir.
+"""Uses `slv tui` like a person does, in a terminal and with an empty folder for what SLV keeps.
 
-Uses a minimal ANSI screen emulator so ratatui's diff updates are
-reconstructed into the actual final screen rather than naively stripping ANSI.
+    python3 tests/terminal/tui.py path/to/slv
+
+`slv tui` only sends what changes. `screen.py` puts it together to what a person sees.
 """
 from __future__ import annotations
 
@@ -23,7 +24,7 @@ import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import pty_screen  # noqa: E402
+import screen  # noqa: E402
 
 BIN = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/slv").resolve()
 WIDTH, HEIGHT = 120, 40
@@ -50,9 +51,9 @@ def pump(master: int, raw: bytearray, seconds: float) -> None:
 
 
 def screen_text(raw: bytes) -> str:
-    screen = pty_screen.Screen(WIDTH, HEIGHT)
-    pty_screen.feed(screen, raw)
-    return screen.text()
+    shown = screen.Screen(WIDTH, HEIGHT)
+    screen.feed(shown, raw)
+    return shown.text()
 
 
 def cli(args: list[str], cwd: pathlib.Path, env: dict[str, str]) -> str:
@@ -223,10 +224,7 @@ def main() -> int:
             "NO_COLOR": "1",
             "SLV_TUI_MOTION": "off",
         }
-        fixture_vault = (
-            pathlib.Path(__file__).resolve().parent
-            / "fixtures/corpus/vaults/ecc.slv.yaml"
-        )
+        fixture_vault = pathlib.Path(__file__).resolve().parents[1] / "fixtures/vaults/ecc.slv.yaml"
         (base / "work" / "ecc.slv.yaml").write_bytes(fixture_vault.read_bytes())
         proc, master, raw = start(base / "work", env)
 
@@ -302,7 +300,7 @@ def main() -> int:
         if problem:
             print(problem, file=sys.stderr)
             return 1
-    print("TUI PTY smoke: ok")
+    print("slv tui: ok")
     return 0
 
 

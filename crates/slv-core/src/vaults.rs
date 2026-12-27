@@ -18,8 +18,8 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
 
-pub const VAULT_FILE_NAME_RAW_EXT: &str = config::APP_NAME_LOWERCASE;
-pub const VAULT_FILE_NAME_DESIRED_EXT: &str = ".slv.yaml";
+/// The first one is for new vaults.
+const VAULT_FILE_NAME_ENDINGS: [&str; 3] = [".slv.yaml", ".slv.yml", ".slv"];
 pub const VAULT_KEY_TYPE: KeyType = KeyType::Vault;
 /// Tools that write to a cluster keep a copy of the whole resource in an annotation. For a secret,
 /// that is a copy of all its values in plain text.
@@ -122,10 +122,10 @@ fn reference_regex(vault: &str) -> Regex {
     Regex::new(&pattern).expect("valid reference regex")
 }
 
-fn is_valid_vault_file_name(file_name: &str) -> bool {
-    file_name.ends_with(&format!(".{VAULT_FILE_NAME_RAW_EXT}"))
-        || file_name.ends_with(".slv.yaml")
-        || file_name.ends_with(".slv.yml")
+pub(crate) fn is_vault_file_name(name: &str) -> bool {
+    VAULT_FILE_NAME_ENDINGS
+        .iter()
+        .any(|end| name.ends_with(end))
 }
 
 /// The annotation that holds the values of a Kubernetes secret, if there is one. Up to v0.28.0,
@@ -185,16 +185,10 @@ fn validate_and_update_metadata(
 pub fn get_name_from_file_path(path: &str) -> String {
     let trimmed = path.trim_end_matches(['/', '\\']);
     let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
-    let stripped = if let Some(stem) = base.strip_suffix(".slv.yaml") {
-        stem
-    } else if let Some(stem) = base.strip_suffix(".slv.yml") {
-        stem
-    } else if let Some(stem) = base.strip_suffix(".slv") {
-        stem
-    } else {
-        base
-    };
-    stripped.replace(|ch| !is_word(ch) && ch != '-', "_")
+    let mut endings = VAULT_FILE_NAME_ENDINGS.iter();
+    let stem = endings.find_map(|end| base.strip_suffix(end));
+    stem.unwrap_or(base)
+        .replace(|ch| !is_word(ch) && ch != '-', "_")
 }
 
 impl Vault {
@@ -255,8 +249,8 @@ impl Vault {
         public_keys: &[PublicKey],
     ) -> Result<Self, VaultError> {
         let mut vault_file = vault_file.to_string();
-        if !is_valid_vault_file_name(&vault_file) {
-            vault_file.push_str(VAULT_FILE_NAME_DESIRED_EXT);
+        if !is_vault_file_name(&vault_file) {
+            vault_file.push_str(VAULT_FILE_NAME_ENDINGS[0]);
         }
         if commons::file_exists(&vault_file) {
             return Err(VaultError::Exists);
@@ -1075,11 +1069,6 @@ pub struct Referenced {
     pub count: usize,
 }
 
-/// Package-level `Get` mirroring Go `vaults.Get` (file path or URL).
-pub fn get_vault(vault_file_or_url: &str) -> Result<Vault, VaultError> {
-    Vault::open(vault_file_or_url)
-}
-
 pub struct VaultItem {
     raw_value: String,
     plaintext: bool,
@@ -1266,8 +1255,7 @@ mod tests {
 
     #[test]
     fn rewrite_go_vault_fixtures_is_byte_identical() {
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults");
         for name in ["ecc.slv.yaml", "pq-hashed.slv.yaml", "ref-source.slv.yaml"] {
             let original = fs::read(fixtures.join(name)).unwrap();
             let temp = tempfile::tempdir().unwrap();
@@ -1286,8 +1274,7 @@ mod tests {
 
     #[test]
     fn a_damaged_secret_is_an_error_and_no_plaintext() {
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults");
         let mut vault = Vault::open(fixtures.join("ecc.slv.yaml").to_str().unwrap()).unwrap();
         let mut read = |value: &str| {
             let data = &mut vault.spec.data;
@@ -1427,8 +1414,7 @@ mod tests {
         }
         assert_eq!(find_copy_of_secret(&Map::new()), None);
 
-        let fixtures =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/vaults");
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("old.slv.yaml");
         fs::copy(fixtures.join("ecc.slv.yaml"), &path).unwrap();

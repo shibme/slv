@@ -1,4 +1,5 @@
-use base64::Engine;
+//! Environments, their definitions and their bindings, also as the first versions of SLV wrote them.
+
 use rsa::pkcs1::DecodeRsaPrivateKey;
 use rsa::{Oaep, PrivateKey};
 use serde_json::Value;
@@ -6,22 +7,19 @@ use sha2::Sha256;
 use slv_core::commons;
 use slv_core::crypto::SecretKey;
 use slv_core::environments::{EnvManifest, Environment, SERVICE, USER};
-use slv_core::envproviders;
-use slv_core::helpers;
-use slv_core::settings::Settings;
-use slv_core::vaults::Vault;
+use slv_core::envproviders::{self, SecretBinding};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn corpus(rel: &str) -> PathBuf {
+fn fixture_path(rel: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/parity/fixtures/corpus")
+        .join("../../tests/fixtures")
         .join(rel)
 }
 
 fn read_json(rel: &str) -> Value {
-    serde_json::from_str(&fs::read_to_string(corpus(rel)).unwrap()).unwrap()
+    serde_json::from_str(&fs::read_to_string(fixture_path(rel)).unwrap()).unwrap()
 }
 
 fn unique_test_dir(name: &str) -> PathBuf {
@@ -34,7 +32,7 @@ fn unique_test_dir(name: &str) -> PathBuf {
 }
 
 #[test]
-fn environment_defs_and_manifests_match_go_fixtures() {
+fn definitions_and_manifests_from_the_first_versions_can_be_read() {
     let fixture = read_json("environments/environments.json");
     for key in ["service_pq", "user_ecc"] {
         let entry = &fixture[key];
@@ -60,32 +58,24 @@ fn environment_defs_and_manifests_match_go_fixtures() {
     assert_eq!(env_without.public_key, pwd["public_key"].as_str().unwrap());
     let env_with = Environment::from_def_str(pwd["def_with_binding"].as_str().unwrap()).unwrap();
     assert_eq!(env_with.binding, pwd["binding"].as_str().unwrap());
-    assert_eq!(
-        env_with.to_def_str(false).unwrap(),
-        env_with.to_def_str(false).unwrap()
-    );
 
-    // Go-generated manifests.
-    let manifest =
-        EnvManifest::get_manifest(corpus("manifests/environments.yaml").to_str().unwrap()).unwrap();
+    let manifest = EnvManifest::get_manifest(
+        fixture_path("manifests/environments.yaml")
+            .to_str()
+            .unwrap(),
+    )
+    .unwrap();
     let root = manifest.get_root().unwrap();
     assert_eq!(root.name, "alice");
     assert_eq!(root.env_type, USER);
     assert_eq!(manifest.list_envs().len(), 1);
     assert_eq!(manifest.list_envs()[0].name, "service-pq");
 
-    let self_env: Environment = commons::read_from_yaml(corpus("manifests/self.yaml")).unwrap();
+    let self_env: Environment =
+        commons::read_from_yaml(fixture_path("manifests/self.yaml")).unwrap();
     assert_eq!(self_env.name, "alice-pwd");
     assert_eq!(self_env.env_type, USER);
     assert!(!self_env.binding.is_empty());
-
-    let settings: Settings = commons::read_from_yaml(corpus("manifests/settings.yaml")).unwrap();
-    assert!(settings.allow_changes);
-    assert!(settings.allow_create_env);
-    assert!(!settings.allow_create_group);
-    assert_eq!(settings.sync_interval, 3600);
-    assert!(!settings.allow_groups);
-    assert!(settings.allow_vault_sharing);
 }
 
 /// Quantum-safe public keys are over 2,500 characters, too long for a `key:` line.
@@ -107,10 +97,10 @@ fn environment_manifests_with_quantum_safe_keys_stay_readable() {
     let manifest = EnvManifest::get_manifest(&path).unwrap();
     assert_eq!(manifest.list_envs(), [&second]);
 
-    // Changing a manifest from the Go version keeps its long key as Go wrote it.
-    let path = work.join("go.yaml").to_str().unwrap().to_string();
-    fs::copy(corpus("manifests/environments.yaml"), &path).unwrap();
-    let go_yaml = fs::read_to_string(&path).unwrap();
+    // In an old manifest, the long key stays as it is, so that only the change shows up in Git.
+    let path = work.join("old.yaml").to_str().unwrap().to_string();
+    fs::copy(fixture_path("manifests/environments.yaml"), &path).unwrap();
+    let old_yaml = fs::read_to_string(&path).unwrap();
     let mut manifest = EnvManifest::get_manifest(&path).unwrap();
     let (root, existing) = (manifest.root.clone(), manifest.list_envs()[0].clone());
     let added = new_env("added", false);
@@ -120,15 +110,15 @@ fn environment_manifests_with_quantum_safe_keys_stay_readable() {
     assert_eq!(manifest.get_env(&existing.public_key), Some(&existing));
     assert_eq!(manifest.get_env(&added.public_key), Some(&added));
     let long_key = format!("\n    ? {}\n    :   ", existing.public_key);
-    assert!(go_yaml.contains(&long_key));
+    assert!(old_yaml.contains(&long_key));
     assert!(fs::read_to_string(&path).unwrap().contains(&long_key));
 }
 
 #[test]
-fn offline_rsa_binding_interops_with_go_fixture() {
+fn a_key_can_be_sealed_without_access_to_the_cloud() {
     let fixture = read_json("providers/offline_rsa.json");
-    let binding = fixture["binding"].as_str().unwrap();
-    let parsed = envproviders::parse_binding(binding).unwrap();
+    // One that an old version has made.
+    let parsed = SecretBinding::from_string(fixture["binding"].as_str().unwrap()).unwrap();
     assert_eq!(parsed.provider, "aws");
     assert_eq!(
         parsed.reference["arn"],
@@ -142,9 +132,7 @@ fn offline_rsa_binding_interops_with_go_fixture() {
     let private_key = PrivateKey::from_pkcs1_pem(fixture["rsa_privkey_pem"].as_str().unwrap())
         .expect("valid RSA private key fixture");
     let padding = Oaep::<Sha256>::new();
-    let sk_bytes = private_key
-        .decrypt(padding, sealed)
-        .expect("Rust decrypts Go RSA-OAEP binding");
+    let sk_bytes = private_key.decrypt(padding, sealed).unwrap();
     let mut secret_key = SecretKey::from_bytes(&sk_bytes).unwrap();
     secret_key.restrict_serialization();
     let public_key = secret_key.public_key(true).unwrap();
@@ -153,7 +141,7 @@ fn offline_rsa_binding_interops_with_go_fixture() {
         fixture["public_key"].as_str().unwrap()
     );
 
-    // Rust binds an offline AWS environment; Go-compatible binding structure & OAEP ciphertext.
+    // And a new one.
     let mut inputs = BTreeMap::new();
     inputs.insert(
         "arn".to_string(),
@@ -164,61 +152,15 @@ fn offline_rsa_binding_interops_with_go_fixture() {
         fixture["rsa_pubkey_pem"].as_str().unwrap().to_string(),
     );
     let env = envproviders::new_env("aws", "aws-offline-rs", "service", &inputs, true).unwrap();
-    let parsed_rs = envproviders::parse_binding(&env.binding).unwrap();
-    assert_eq!(parsed_rs.provider, "aws");
-    assert_eq!(parsed_rs.reference["alg"], b"RSAES_OAEP_SHA_256");
+    let new = SecretBinding::from_string(&env.binding).unwrap();
+    assert_eq!(new.provider, "aws");
+    assert_eq!(new.reference["alg"], b"RSAES_OAEP_SHA_256");
     let decoded = private_key
-        .decrypt(Oaep::<Sha256>::new(), &parsed_rs.reference["ssk"])
+        .decrypt(Oaep::<Sha256>::new(), &new.reference["ssk"])
         .unwrap();
     let mut secret_key = SecretKey::from_bytes(&decoded).unwrap();
     let public_key = secret_key.public_key(true).unwrap();
     assert_eq!(public_key.to_slv_string().unwrap(), env.public_key);
-
-    // Go fixture binding decoded by Rust reference map and base64 round-trip.
-    let reencoded = envproviders::encode_binding(&parsed.provider, &parsed.reference).unwrap();
-    assert_eq!(
-        envproviders::parse_binding(&reencoded).unwrap().reference,
-        parsed.reference
-    );
-}
-
-#[test]
-fn vault_info_helper_reports_items_without_touching_user_profile() {
-    let work = unique_test_dir("vault-info");
-    let source = corpus("vaults/ecc.slv.yaml");
-    let vault_path = work.join("ecc.slv.yaml");
-    fs::copy(&source, &vault_path).unwrap();
-    let keys = read_json("keys/keys.json");
-    let env_ecc_secret = SecretKey::from_string(
-        keys["keys"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|k| k["name"] == "env-ecc")
-            .unwrap()["secret_key"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
-    let mut vault = Vault::open(vault_path.to_str().unwrap()).unwrap();
-    // Locked report works without accessors (avoids touching user profile/app data).
-    let locked_info = helpers::get_vault_info(&vault, false, false).unwrap();
-    assert!(locked_info.locked);
-    assert_eq!(locked_info.items["api_key"].value, "(Locked)");
-    assert_eq!(locked_info.items["plain_text"].value, "hello plaintext");
-    vault.unlock(&env_ecc_secret).unwrap();
-    let info = helpers::get_vault_info(&vault, false, false).unwrap();
-    assert!(!info.locked);
-    assert_eq!(info.items["api_key"].value, "secret-value-123");
-    assert!(!info.items["api_key"].plaintext);
-    assert!(info.items["plain_text"].plaintext);
-    let encoded = helpers::get_vault_info(&vault, false, true).unwrap();
-    assert_eq!(encoded.items["api_key"].value, "c2VjcmV0LXZhbHVlLTEyMw==");
-    assert_eq!(
-        encoded.items["plain_text"].value,
-        base64::engine::general_purpose::STANDARD.encode(b"hello plaintext")
-    );
-    let _ = fs::remove_dir_all(&work);
 }
 
 #[test]

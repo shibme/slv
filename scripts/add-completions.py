@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Adds generated shell completions to staged CLI release archives."""
+"""Adds the completion scripts to the zip files of a release. The Homebrew cask installs them."""
 import os
 import re
 import subprocess

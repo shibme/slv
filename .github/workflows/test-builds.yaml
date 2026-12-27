@@ -6,12 +6,9 @@ on:
       - 'crates/**'
       - 'scripts/**'
       - 'tests/**'
-      - 'xtask/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'deny.toml'
-      - '.cargo/**'
       - 'Dockerfile'
       - 'charts/**'
       - 'k8s/**'
@@ -24,12 +21,9 @@ on:
       - 'crates/**'
       - 'scripts/**'
       - 'tests/**'
-      - 'xtask/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'rust-toolchain.toml'
-      - 'deny.toml'
-      - '.cargo/**'
       - 'Dockerfile'
       - 'charts/**'
       - 'k8s/**'
@@ -76,10 +70,12 @@ jobs:
         run: cargo test --workspace
       - name: Build
         run: cargo build --workspace
-      - name: TUI and CLI PTY smoke
+      - name: Test in a terminal
         run: |
-          python3 tests/parity/tui_pty_smoke.py target/debug/slv
-          python3 tests/parity/cli_pty_smoke.py target/debug/slv
+          python3 tests/terminal/cli.py target/debug/slv
+          python3 tests/terminal/tui.py target/debug/slv
+      - name: Test the C library
+        run: tests/c-library/run.sh
 
   host-release-artifacts:
     name: Host Release Artifacts
@@ -240,7 +236,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: rust-app-${{ matrix.os }}-${{ matrix.arch }}
+          name: build-app-${{ matrix.os }}-${{ matrix.arch }}
           path: target/release-dist/
           if-no-files-found: error
 
@@ -333,7 +329,7 @@ jobs:
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: rust-shared-lib-${{ matrix.os }}-${{ matrix.arch }}
+          name: build-shared-lib-${{ matrix.os }}-${{ matrix.arch }}
           path: target/release-dist/slv-shared-lib_${{ matrix.os }}_${{ matrix.arch }}.zip
           if-no-files-found: error
 
@@ -349,7 +345,7 @@ jobs:
       - name: Download Linux app
         uses: actions/download-artifact@v8
         with:
-          name: rust-app-linux-amd64
+          name: build-app-linux-amd64
           path: staging
       - name: Run the operator and the jobs in a cluster
         run: |
@@ -369,7 +365,7 @@ jobs:
       - name: Download Linux app artifacts
         uses: actions/download-artifact@v8
         with:
-          pattern: rust-app-linux-*
+          pattern: build-app-linux-*
           path: staging
           merge-multiple: true
       - name: Stage binaries in Dockerfile layout

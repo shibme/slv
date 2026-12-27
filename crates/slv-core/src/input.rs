@@ -71,7 +71,7 @@ impl PasswordPolicy {
     }
 }
 
-/// Go `input.GetHiddenInput`.
+/// Asks for a text that stays invisible.
 pub fn get_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
     print!("{prompt}");
     let _ = io::stdout().flush();
@@ -80,7 +80,7 @@ pub fn get_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
     Ok(password.into_bytes())
 }
 
-/// Go `input.GetMultiLineHiddenInput`.
+/// Asks for a text of several lines that stays invisible. Two empty lines end it.
 pub fn get_multi_line_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
     if !prompt.is_empty() {
         println!("{prompt}");
@@ -108,7 +108,7 @@ pub fn get_multi_line_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
     Ok(input)
 }
 
-/// Go `input.GetVisibleInput` (`fmt.Scanln` token semantics).
+/// Asks for a single word. Everything after it is left out.
 pub fn get_visible_input(prompt: &str) -> Result<String, String> {
     if !prompt.is_empty() {
         print!("{prompt}");
@@ -128,7 +128,7 @@ pub fn get_visible_input(prompt: &str) -> Result<String, String> {
     Ok(token)
 }
 
-/// Go `input.ReadBufferFromStdin`.
+/// Reads everything that is given to SLV.
 pub fn read_buffer_from_stdin(prompt: &str) -> Vec<u8> {
     if !prompt.is_empty() {
         println!("{prompt}");
@@ -138,18 +138,18 @@ pub fn read_buffer_from_stdin(prompt: &str) -> Vec<u8> {
     input
 }
 
-/// Go `input.GetConfirmation` (case-insensitive match against `allow_for`).
+/// Asks a question. Only `allow_for` means yes, in upper or lower case.
 pub fn get_confirmation(prompt: &str, allow_for: &str) -> Result<bool, String> {
     let input = get_visible_input(prompt)?;
     Ok(input.eq_ignore_ascii_case(allow_for))
 }
 
-/// Go `input.IsInteractive`.
+/// True if a person can answer.
 pub fn is_interactive() -> bool {
     io::stdin().is_terminal()
 }
 
-/// Go `input.NewPasswordFromUser`.
+/// Asks for a new password, and once more to be sure.
 pub fn new_password_from_user(policy: Option<&PasswordPolicy>) -> Result<Vec<u8>, String> {
     let password = get_hidden_input("Enter a Password: ")?;
     let password_str = String::from_utf8_lossy(&password).into_owned();

@@ -140,9 +140,9 @@ fn map_windows_keyring_error(err: keyring_core::Error) -> KeyringError {
     }
 }
 
-/// Go's `go-keyring` stores values on macOS with a well-known prefix so that
-/// binary data survives `/usr/bin/security` output handling. Rust must decode
-/// and encode the same representation to interoperate with existing Go data.
+/// The values in the keychain of macOS begin with one of these, because `/usr/bin/security` can't
+/// print every byte. The names are those of a Go library that the first versions of SLV used, and
+/// what they have stored is still there.
 #[cfg(any(target_os = "macos", test))]
 const GO_KEYRING_ENCODED_PREFIX: &str = "go-keyring-encoded:";
 #[cfg(any(target_os = "macos", test))]
@@ -153,7 +153,7 @@ const SECURITY_BINARY: &str = "/usr/bin/security";
 const MAX_SECURITY_LINE_LEN: usize = 4095;
 
 #[cfg(any(target_os = "macos", test))]
-fn go_shell_quote(value: &str) -> String {
+fn shell_quote(value: &str) -> String {
     if value.is_empty() {
         return "''".to_string();
     }
@@ -170,7 +170,7 @@ fn go_shell_quote(value: &str) -> String {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn decode_go_hex(value: &str) -> Option<Vec<u8>> {
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
     if !value.len().is_multiple_of(2) {
         return None;
     }
@@ -185,7 +185,7 @@ fn decode_go_hex(value: &str) -> Option<Vec<u8>> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn decode_go_keyring_output(output: &[u8]) -> Result<Vec<u8>, KeyringError> {
+fn decode_keychain_output(output: &[u8]) -> Result<Vec<u8>, KeyringError> {
     let text = match std::str::from_utf8(output) {
         Ok(text) => text.trim().to_string(),
         Err(_) => {
@@ -200,8 +200,8 @@ fn decode_go_keyring_output(output: &[u8]) -> Result<Vec<u8>, KeyringError> {
         }
     };
     if let Some(encoded) = text.strip_prefix(GO_KEYRING_ENCODED_PREFIX) {
-        return decode_go_hex(encoded)
-            .ok_or_else(|| KeyringError::Other("invalid go-keyring hex encoding".to_string()));
+        return decode_hex(encoded)
+            .ok_or_else(|| KeyringError::Other("invalid value in the keychain".to_string()));
     }
     if let Some(encoded) = text.strip_prefix(GO_KEYRING_BASE64_PREFIX) {
         use base64::Engine;
@@ -234,9 +234,9 @@ impl KeyringBackend for OsKeyring {
         );
         let command = format!(
             "add-generic-password -U -s {} -a {} -w {}\n",
-            go_shell_quote(KEYRING_SERVICE_NAME),
-            go_shell_quote(store_id),
-            go_shell_quote(&encoded)
+            shell_quote(KEYRING_SERVICE_NAME),
+            shell_quote(store_id),
+            shell_quote(&encoded)
         );
         if command.len() > MAX_SECURITY_LINE_LEN {
             return Err(KeyringError::Other(
@@ -284,7 +284,7 @@ impl KeyringBackend for OsKeyring {
             .output()
             .map_err(map_security_io_error)?;
         if output.status.success() {
-            return decode_go_keyring_output(&output.stdout);
+            return decode_keychain_output(&output.stdout);
         }
         let mut message = String::from_utf8_lossy(&output.stdout).into_owned();
         message.push_str(&String::from_utf8_lossy(&output.stderr));
@@ -300,8 +300,7 @@ impl KeyringBackend for OsKeyring {
     }
 }
 
-/// Match Go's `decodeCredentialBlob` behavior on Windows so Rust can read
-/// credentials written by go-keyring and by other Windows tools.
+/// The value of an entry, which can be UTF-16 if another Windows program has written it.
 #[cfg(target_os = "windows")]
 fn decode_windows_credential_blob(blob: &[u8]) -> Vec<u8> {
     if blob.is_empty()
@@ -347,6 +346,7 @@ fn ensure_windows_store() -> Result<(), KeyringError> {
 #[cfg(target_os = "windows")]
 fn windows_entry(store_id: &str) -> Result<keyring_core::Entry, KeyringError> {
     ensure_windows_store()?;
+    // Every version of SLV has used this name.
     let target = format!("{KEYRING_SERVICE_NAME}:{store_id}");
     let modifiers = std::collections::HashMap::from([("target", target.as_str())]);
     keyring_core::Entry::new_with_modifiers(KEYRING_SERVICE_NAME, store_id, &modifiers)
@@ -356,7 +356,6 @@ fn windows_entry(store_id: &str) -> Result<keyring_core::Entry, KeyringError> {
 #[cfg(target_os = "windows")]
 impl KeyringBackend for OsKeyring {
     fn set(&self, store_id: &str, payload: &[u8]) -> Result<(), KeyringError> {
-        // go-keyring uses target "service:username" on Windows.
         let entry = windows_entry(store_id)?;
         entry.set_secret(payload).map_err(map_windows_keyring_error)
     }
@@ -383,9 +382,7 @@ impl KeyringBackend for OsKeyring {
     }
 }
 
-/// Once the user denies keychain/keyring access in this process, do not keep
-/// prompting on every subsequent profile or vault operation. Go's profile
-/// cache normally prevents this; latching also protects other keystore users.
+/// Once the user has denied access to the keychain, SLV doesn't ask again in this process.
 static KEYRING_DISABLED: std::sync::Mutex<Option<KeyringError>> = std::sync::Mutex::new(None);
 
 fn keyring_resolution() -> Result<(), KeyringError> {
@@ -455,7 +452,7 @@ fn get_with_backend(
     }
 }
 
-/// Go `keystore.Put`: try OS keyring, fall back to local encrypted store when allowed.
+/// Stores a value in the keychain. If there is none, it goes into a file, if that is allowed.
 pub fn put(id: &[u8], payload: &[u8], use_local_store: bool) -> Result<(), String> {
     let store_id = store_id(id);
     match os_keyring_set(&store_id, payload) {
@@ -467,7 +464,8 @@ pub fn put(id: &[u8], payload: &[u8], use_local_store: bool) -> Result<(), Strin
     }
 }
 
-/// Go `keystore.Get`: keyring first; missing entry is `ERR_NOT_FOUND`; local fallback on backend errors.
+/// Reads a value from the keychain. The file only counts if there is no keychain, and not if the
+/// keychain doesn't know the value, which is `ERR_NOT_FOUND`.
 pub fn get(id: &[u8], use_local_store: bool) -> Result<Vec<u8>, String> {
     let store_id = store_id(id);
     match os_keyring_get(&store_id) {
@@ -485,9 +483,9 @@ mod tests {
     use serde_json::Value;
 
     #[test]
-    fn local_keystore_matches_go_fixture_and_round_trips() {
+    fn a_value_from_an_old_file_can_be_read() {
         let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/parity/fixtures/corpus/keystore/keystore.json");
+            .join("../../tests/fixtures/keystore/keystore.json");
         let fixture: Value =
             serde_json::from_str(&fs::read_to_string(fixture_path).unwrap()).unwrap();
         let id = fixture["id"].as_str().unwrap().as_bytes();
@@ -574,19 +572,20 @@ mod tests {
             get_with_backend(&failing, &store_dir, id, true).unwrap(),
             b"local-secret"
         );
-        // Fallback without local store returns Go-compatible errors.
+        // Without a file, the problem is reported.
         let err = put_with_backend(&failing, &store_dir, id, b"x", false).unwrap_err();
         assert!(err.starts_with("error saving data to keystore: mock backend unavailable"));
         let err = get_with_backend(&failing, &store_dir, id, false).unwrap_err();
         assert!(err.starts_with("error reading data from keystore: mock backend unavailable"));
-        // Missing local entry after backend failure returns ERR_NOT_FOUND matching Go.
+        // A value that is in neither of them is no other problem.
         assert_eq!(
             get_with_backend(&failing, &store_dir, b"absent", true),
             Err(ERR_NOT_FOUND.to_string())
         );
     }
+
     #[test]
-    fn macos_go_keyring_encoding_matches_go() {
+    fn values_from_every_version_can_be_read_from_the_keychain() {
         use base64::Engine;
         let payload = b"\x00binary-slv-profile-key\xff";
         let encoded = format!(
@@ -594,24 +593,24 @@ mod tests {
             base64::engine::general_purpose::STANDARD.encode(payload)
         );
         assert_eq!(
-            decode_go_keyring_output(format!("{encoded}\n").as_bytes()).unwrap(),
+            decode_keychain_output(format!("{encoded}\n").as_bytes()).unwrap(),
             payload
         );
         assert_eq!(
-            decode_go_keyring_output(format!("{GO_KEYRING_ENCODED_PREFIX}00ff\n").as_bytes())
+            decode_keychain_output(format!("{GO_KEYRING_ENCODED_PREFIX}00ff\n").as_bytes())
                 .unwrap(),
             vec![0x00, 0xff]
         );
         assert_eq!(
-            decode_go_keyring_output(b"  plain value \n").unwrap(),
+            decode_keychain_output(b"  plain value \n").unwrap(),
             b"plain value"
         );
-        assert_eq!(go_shell_quote("slv"), "slv");
+        assert_eq!(shell_quote("slv"), "slv");
         assert_eq!(
-            go_shell_quote("go-keyring-base64:abc+/="),
+            shell_quote("go-keyring-base64:abc+/="),
             "go-keyring-base64:abc+/="
         );
-        assert_eq!(go_shell_quote("value with space"), "'value with space'");
-        assert_eq!(go_shell_quote("a'b"), "'a'\"'\"'b'");
+        assert_eq!(shell_quote("value with space"), "'value with space'");
+        assert_eq!(shell_quote("a'b"), "'a'\"'\"'b'");
     }
 }

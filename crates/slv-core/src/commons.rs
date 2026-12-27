@@ -1,7 +1,8 @@
 //! File/dir helpers, base32, zlib compression, JSON/YAML serialization, HTTP helpers.
 //!
-//! Persisted formats and wire compatibility are kept stable across SLV
-//! versions.
+//! The formats stay as they are. People have files from years ago, and every version has to read
+//! them. The first versions were written in Go, so the YAML of SLV looks like that of its library
+//! yaml.v3. If it didn't, the first change of an old vault would change the whole file.
 
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -28,7 +29,7 @@ pub fn dir_exists(path: impl AsRef<Path>) -> bool {
     fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
 }
 
-/// Base32 RFC4648 uppercase without padding (Go `base32.StdEncoding.WithPadding(NoPadding)`).
+/// Base32 (RFC 4648) with uppercase letters and without padding.
 pub fn encode(data: &[u8]) -> String {
     let mut out = String::with_capacity(data.len().div_ceil(5) * 8);
     let mut buffer: u32 = 0;
@@ -47,11 +48,8 @@ pub fn encode(data: &[u8]) -> String {
     out
 }
 
-/// Decoding matching Go's uppercase no-padding base32 decoder.
-///
-/// Go processes input in 8-character quanta and ignores incomplete trailing
-/// quanta of length 1, 3 or 6 instead of rejecting them, and it discards
-/// non-zero trailing bits instead of reporting an error. Newlines are ignored.
+/// The inverse of `encode`. As in every version so far, it is generous: newlines, bits that are
+/// left over, and an incomplete group of 1, 3 or 6 characters at the end are no error.
 pub fn decode(encoded: &str) -> Result<Vec<u8>, String> {
     let bytes: Vec<u8> = encoded
         .bytes()
@@ -117,7 +115,7 @@ fn z_decompress(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Prepend a marker byte: 0 = raw, 1 = zlib (only when smaller), matching Go `Compress`.
+/// Prepend a marker byte: 0 = raw, 1 = zlib (only when smaller).
 pub fn compress(data: &[u8]) -> Result<Vec<u8>, String> {
     let compressed = z_compress(data)?;
     if data.len() <= compressed.len() {
@@ -145,23 +143,21 @@ pub fn decompress(compressed: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
-/// `json.Marshal` compatible output for wire formats (HTML escaping and U+2028/U+2029).
-pub fn go_json_marshal_string<T: serde::Serialize>(value: &T) -> Result<String, String> {
+/// JSON in one line, as it is part of definitions and bindings.
+pub fn to_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
     let json = serde_json::to_string(value).map_err(|e| e.to_string())?;
-    Ok(go_escape_json_strings(&json))
+    Ok(escape_markup(&json))
 }
 
-pub fn go_json_marshal<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    Ok(go_json_marshal_string(value)?.into_bytes())
-}
-
-/// `json.MarshalIndent(value, "", "  ")` compatible output.
-pub fn go_json_marshal_pretty<T: serde::Serialize>(value: &T) -> Result<String, String> {
+/// JSON for people, with two spaces for every level.
+pub fn to_pretty_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
     let json = serde_json::to_string_pretty(value).map_err(|e| e.to_string())?;
-    Ok(go_escape_json_strings(&json))
+    Ok(escape_markup(&json))
 }
 
-fn go_escape_json_strings(json: &str) -> String {
+/// SLV has always written `<`, `>`, `&` and two unusual line breaks as escape sequences, so that
+/// the JSON can also be a part of a web page.
+fn escape_markup(json: &str) -> String {
     let mut out = String::with_capacity(json.len());
     let mut in_string = false;
     let mut escaped = false;
@@ -198,10 +194,9 @@ fn go_escape_json_strings(json: &str) -> String {
     out
 }
 
-/// JSON -> zlib -> base32, matching `commons.Serialize`.
+/// JSON -> zlib -> base32
 pub fn serialize<T: serde::Serialize>(value: &T) -> Result<String, String> {
-    let serialized = go_json_marshal(value)?;
-    let compressed = compress(&serialized)?;
+    let compressed = compress(to_json(value)?.as_bytes())?;
     Ok(encode(&compressed))
 }
 
@@ -212,7 +207,7 @@ pub fn deserialize<T: DeserializeOwned>(serialized: &str) -> Result<T, String> {
     serde_json::from_slice(&decompressed).map_err(|e| e.to_string())
 }
 
-/// Convert a YAML value to Go's JSON-like generic model (`string`, bool, number, map, slice, null).
+/// Reads YAML as a JSON value. All names become strings.
 pub fn parse_yaml_value(bytes: &[u8]) -> Result<Value, String> {
     let yaml: serde_yaml::Value = serde_yaml::from_slice(bytes).map_err(|e| e.to_string())?;
     yaml_to_json(yaml)
@@ -329,7 +324,7 @@ fn to_managed_yaml(value: &Value) -> Result<String, String> {
     Ok(format!("{SLV_YAML_NOTICE}{}", marshal_yaml_value(value)?))
 }
 
-/// Write a YAML file with the SLV managed-file notice, matching Go `WriteToYAML`.
+/// Writes a YAML file of the user, with the notice that SLV manages it.
 pub fn write_to_yaml(path: impl AsRef<Path>, value: &Value) -> Result<(), String> {
     write_in_place(path, to_managed_yaml(value)?).map_err(|e| e.to_string())
 }
@@ -344,7 +339,7 @@ pub fn read_from_yaml<T: DeserializeOwned>(path: impl AsRef<Path>) -> Result<T, 
     serde_json::from_value(value).map_err(|e| e.to_string())
 }
 
-/// Serialize a JSON-like value to YAML with formatting compatible with Go `yaml.v3`.
+/// Writes a JSON value as YAML, in the format of yaml.v3.
 pub fn marshal_yaml_value(value: &Value) -> Result<String, String> {
     let mut out = String::new();
     emit_yaml_value(value, 0, &mut out)?;
@@ -721,7 +716,7 @@ mod tests {
     }
 
     #[test]
-    fn natural_sort_matches_yaml_v3_examples() {
+    fn names_are_sorted_as_yaml_v3_does_it() {
         // The strings from yaml.v3's own TestSortedOutput, in order.
         let sorted = [
             "", ".1", ".2", ".a", "1", "2", "a!10", "a/0001", "a/002", "a/3", "a/10", "a/11",
@@ -772,7 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn yaml_emitter_quotes_like_go_fixtures() {
+    fn yaml_has_quotes_only_where_it_needs_them() {
         let value = serde_json::json!({
             "metadata": {
                 "annotations": {"slv.sh/version": "v777.77.77"},
@@ -790,10 +785,10 @@ mod tests {
         assert!(yaml.contains("    name: '{{SLV.app.app__app__name}}'\n"));
     }
 
-    /// The expected text is what Go `yaml.v3` writes for the same value. `SHORT` and `LONG`
+    /// The expected text is what yaml.v3 writes for the same value. `SHORT` and `LONG`
     /// stand for keys of 128 and 129 bytes, either side of its limit for `key:` lines.
     #[test]
-    fn yaml_emitter_lays_out_nested_values_like_go() {
+    fn yaml_has_the_layout_of_yaml_v3() {
         let expand = |text: &str| {
             text.replace("SHORT", &"s".repeat(128))
                 .replace("LONG", &"l".repeat(129))
@@ -862,17 +857,15 @@ mod tests {
     }
 
     #[test]
-    fn go_json_pretty_matches_html_escaping() {
-        let value = serde_json::json!({"secret": "Go->Rust<&>"});
-        let json = go_json_marshal_pretty(&value).unwrap();
+    fn markup_in_json_is_escaped() {
+        let value = serde_json::json!({"<a>": "b&c\u{2028}"});
         assert_eq!(
-            json,
-            "{\n  \"secret\": \"Go-\\u003eRust\\u003c\\u0026\\u003e\"\n}"
+            to_json(&value).unwrap(),
+            r#"{"\u003ca\u003e":"b\u0026c\u2028"}"#
         );
-        let compact = go_json_marshal_string(&value).unwrap();
         assert_eq!(
-            compact,
-            "{\"secret\":\"Go-\\u003eRust\\u003c\\u0026\\u003e\"}"
+            to_pretty_json(&value).unwrap(),
+            "{\n  \"\\u003ca\\u003e\": \"b\\u0026c\\u2028\"\n}"
         );
     }
 }

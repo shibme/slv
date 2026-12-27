@@ -720,6 +720,7 @@ impl App {
         Self::build(recent_file, false)
     }
 
+    #[cfg(test)]
     pub fn new_without_splash() -> Self {
         let mut app = Self::build(None, true);
         app.show_splash = false;
@@ -1049,18 +1050,6 @@ impl App {
         }
     }
 
-    pub fn refresh_page_data(&mut self) {
-        match self.page {
-            Page::Main => {}
-            Page::Vaults => self.refresh_vault_browser(),
-            Page::VaultView => self.refresh_current_vault_if_any(),
-            Page::Profiles => self.reload_profiles(),
-            Page::Environments => self.reload_environments(),
-            _ => {}
-        }
-        self.refresh_ui_context();
-    }
-
     pub fn navigate(&mut self, page: Page) {
         if self.page != page {
             self.history.push(self.page);
@@ -1152,13 +1141,6 @@ impl App {
         }
         let prev = self.history.pop().unwrap_or(Page::Main);
         self.enter_page(prev, true);
-    }
-
-    fn refresh_current_vault_if_any(&mut self) {
-        if let Some((path, _, _)) = &self.vault {
-            let path = path.clone();
-            self.refresh_current_vault(&path);
-        }
     }
 
     pub fn refresh_current_vault(&mut self, path: &str) {
@@ -5256,7 +5238,7 @@ impl App {
             ("Release".to_string(), value_or_dash(config::RELEASE_URL)),
             (
                 "Platform".to_string(),
-                format!("{}/{}", config::go_os(), config::go_arch()),
+                format!("{}/{}", config::os_name(), config::arch_name()),
             ),
             (
                 "Rust Version".to_string(),

@@ -1,7 +1,7 @@
 //! Kubernetes operator, job, admission webhook, and certificate rotation.
 //!
-//! The flags, the environment variables and the names of all resources are those of the former Go
-//! operator, so that this one can take its place.
+//! The options, the environment variables and the names of all resources never change, so that every
+//! version can take the place of the one before.
 
 #![forbid(unsafe_code)]
 
@@ -89,14 +89,7 @@ fn parse_operator_args(args: &[String]) -> OperatorConfig {
             "--enable-http2" => {
                 config.enable_http2 = inline != Some("false");
             }
-            // Accept zap/logging flags used by controller-runtime for compatibility.
-            other
-                if other.starts_with("--zap-")
-                    && inline.is_none()
-                    && args.get(index + 1).is_some_and(|v| !v.starts_with('-')) =>
-            {
-                index += 1;
-            }
+            // Older versions had more options, for example for their log.
             _ => {}
         }
         index += 1;
@@ -126,7 +119,7 @@ fn parse_bool(value: &str) -> Option<bool> {
 fn env_duration(env_key: &str, default_value: Duration) -> Duration {
     match std::env::var(env_key) {
         Ok(value) if !value.is_empty() => {
-            slv_core::profiles::parse_go_duration(&value.to_lowercase()).unwrap_or(default_value)
+            slv_core::profiles::parse_duration(&value.to_lowercase()).unwrap_or(default_value)
         }
         _ => default_value,
     }
@@ -481,35 +474,38 @@ mod tests {
         assert!(parsed.enable_http2);
     }
 
+    /// Kubernetes drops every field that the definition doesn't know, without a word.
     #[test]
-    fn parses_go_vault_fixture_as_slv_crd() {
-        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/parity/fixtures/corpus/vaults/ecc.slv.yaml");
-        let value = slv_core::commons::read_yaml_value(&fixture).unwrap();
-        let vault = Vault::from_value(&value).unwrap();
-        assert_eq!(vault.name(), "ecc-vault");
-        assert_eq!(vault.spec.config.wrapped_keys.len(), 2);
+    fn the_resource_definition_knows_every_field_of_a_vault() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../k8s/crd/slv.sh_slvs.yaml"
+        );
+        let definition = slv_core::commons::read_yaml_value(path).unwrap();
+        assert_eq!(definition["spec"]["names"]["kind"], "SLV");
+        let schema = &definition["spec"]["versions"][0]["schema"]["openAPIV3Schema"];
+        for name in ["vaults/ecc.slv.yaml", "vaults/pq-hashed.slv.yaml"] {
+            let vault = slv_core::commons::read_yaml_value(testing::fixtures().join(name)).unwrap();
+            assert!(Vault::from_value(&vault).is_ok());
+            assert_known(&vault, schema, name);
+        }
     }
 
-    #[test]
-    fn crd_and_sample_manifests_parse() {
-        let sample = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../k8s/samples/slv_v1_slv.yaml");
-        let sample_value = slv_core::commons::read_yaml_value(&sample).unwrap();
-        assert_eq!(sample_value["apiVersion"], "slv.sh/v1");
-        assert_eq!(sample_value["kind"], "SLV");
-        assert!(sample_value.get("spec").is_some());
-        let vault = Vault::from_value(&sample_value);
-        assert!(
-            vault.is_ok(),
-            "sample CR should parse as vault: {:?}",
-            vault.err()
-        );
-        let crd =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../k8s/crd/slv.sh_slvs.yaml");
-        let crd_value = slv_core::commons::read_yaml_value(&crd).unwrap();
-        assert_eq!(crd_value["kind"], "CustomResourceDefinition");
-        assert_eq!(crd_value["spec"]["names"]["kind"], "SLV");
+    fn assert_known(value: &serde_json::Value, schema: &serde_json::Value, path: &str) {
+        let Some(fields) = value.as_object() else {
+            return;
+        };
+        // The metadata is the same for all resources, and Kubernetes knows it.
+        let Some(known) = schema["properties"].as_object() else {
+            let is_free = path.ends_with("/metadata") || path.ends_with("/slvData");
+            assert!(is_free, "{path} has no properties");
+            return;
+        };
+        for (field, value) in fields {
+            let path = format!("{path}/{field}");
+            assert!(known.contains_key(field), "{path} is not in the definition");
+            assert_known(value, &known[field], &path);
+        }
     }
 
     #[test]

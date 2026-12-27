@@ -1,9 +1,9 @@
 //! Minimal Argon2id implementation supporting an empty salt.
 //!
-//! The `argon2` crate rejects salt inputs shorter than 8 bytes, while Go's
-//! `argon2.IDKey(data, nil, ...)` (and therefore SLV's seal hash) uses an empty
-//! salt. Core block/compression logic is adapted from the `argon2` crate
-//! (MIT/Apache-2.0) to keep byte-identical output for those parameters.
+//! The hashes in vaults have no salt, so that they show whether two values are
+//! the same. The `argon2` crate rejects salts that are shorter than 8 bytes. Core
+//! block/compression logic is adapted from it (MIT/Apache-2.0) to keep
+//! byte-identical output for those parameters.
 
 use blake2::{
     Blake2b512, Blake2bVarCore,
@@ -215,7 +215,7 @@ pub fn argon2id(
         return Err("argon2: parallelism degree too low".to_string());
     }
     let lanes = threads as usize;
-    // Go normalizes memory to a multiple of 4*threads, with a minimum of 8*threads.
+    // The memory is a multiple of 4*threads, and at least 8*threads.
     let mut memory = memory_kib as usize / (SYNC_POINTS * lanes) * (SYNC_POINTS * lanes);
     if memory < 2 * SYNC_POINTS * lanes {
         memory = 2 * SYNC_POINTS * lanes;

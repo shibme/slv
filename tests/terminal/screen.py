@@ -1,4 +1,4 @@
-"""Minimal ANSI terminal screen reconstruction for PTY smoke tests."""
+"""Puts the output of a program together to what a person sees in the terminal."""
 from __future__ import annotations
 
 

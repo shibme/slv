@@ -1,11 +1,7 @@
-local_test
 /dist/
 /target/
 .DS_Store
-slv-dev
 .vscode
-.ignore/*
-/tests/parity/tmp
 .claude/
 action/node_modules/
 website/node_modules/

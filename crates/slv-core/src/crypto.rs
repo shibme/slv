@@ -172,7 +172,6 @@ impl PublicKey {
     }
 
     fn encrypt(&self, data: &[u8]) -> Result<Ciphered, CryptoError> {
-        // Go: publicKey.pubKey.Encrypt(data, true, false)
         let ciphertext = self
             .pub_key
             .encrypt(data, true, false)
@@ -259,7 +258,7 @@ impl SecretKey {
         })
     }
 
-    /// Derive the PQ or ECC public key. Takes `&mut self` to mirror Go's caching.
+    /// The post-quantum or the classic public key. It is only derived once.
     pub fn public_key(&mut self, post_quantum: bool) -> Result<PublicKey, CryptoError> {
         if post_quantum {
             if self.pq_public_key.is_none() {
@@ -326,10 +325,6 @@ impl SecretKey {
         self.restricted = true;
     }
 
-    pub fn is_serialization_restricted(&self) -> bool {
-        self.restricted
-    }
-
     pub fn to_slv_string(&self) -> String {
         if self.restricted {
             return String::new();
@@ -372,7 +367,7 @@ impl SecretKey {
 }
 
 pub fn hash_secret(data: &[u8]) -> Vec<u8> {
-    // Go: argon2.IDKey(data, nil, 16, 64, 1, 4) — memory cost is 64 KiB.
+    // Without a salt, so that the same value always has the same hash. The memory is 64 KiB.
     let mut out = vec![0u8; HASH_MAX_LENGTH];
     crate::argon2id::argon2id(data, &[], 16, 64, 1, &mut out)
         .expect("argon2id hash with fixed parameters");

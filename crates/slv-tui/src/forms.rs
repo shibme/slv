@@ -515,7 +515,7 @@ impl App {
                 let interval = if interval_raw.is_empty() {
                     profiles::DEFAULT_SYNC_INTERVAL
                 } else {
-                    match profiles::parse_go_duration(&interval_raw) {
+                    match profiles::parse_duration(&interval_raw) {
                         Ok(duration) => duration,
                         Err(error) => {
                             self.show_error(format!("Invalid sync interval: {error}"));

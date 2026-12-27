@@ -17,8 +17,6 @@ pub const K8S_LV_VERSION: &str = "v1";
 pub const K8S_LV_KIND: &str = APP_NAME_UPPERCASE;
 /// Annotation carrying the SLV version.
 pub const K8S_LV_ANNOTATION_VERSION_KEY: &str = "slv.sh/version";
-/// Vault field inside the CRD.
-pub const K8S_LV_VAULT_FIELD: &str = "spec";
 
 /// Version without the leading `v`, injected at build time (or `777.77.77`
 /// for an unstamped local build).
@@ -36,37 +34,35 @@ pub const WEBSITE: &str = "https://slv.sh";
 /// Environment variable overriding the app data directory.
 pub const ENVAR_SLV_APP_DATA_DIR: &str = "SLV_APP_DATA_DIR";
 
-/// Go `runtime.GOOS` equivalent string.
-pub fn go_os() -> &'static str {
+/// The name of this system, as in the names of the released files.
+pub fn os_name() -> &'static str {
     match std::env::consts::OS {
         "macos" => "darwin",
         other => other,
     }
 }
 
-/// Go `runtime.GOARCH` equivalent string.
-pub fn go_arch() -> &'static str {
+/// The name of the kind of processor, as in the names of the released files.
+pub fn arch_name() -> &'static str {
     match std::env::consts::ARCH {
         "x86_64" => "amd64",
         "aarch64" => "arm64",
-        "x86" => "386",
-        "arm" => "arm",
         other => other,
     }
 }
 
-/// `SLV-<version> (<goos>/<goarch>)` User-Agent used by Go for HTTP requests.
+/// How SLV introduces itself to web servers.
 pub fn user_agent() -> String {
     format!(
         "{}-{} ({}/{})",
         APP_NAME_UPPERCASE,
         VERSION,
-        go_os(),
-        go_arch()
+        os_name(),
+        arch_name()
     )
 }
 
-/// Go `os.UserConfigDir` equivalent.
+/// Where the programs of this user keep their files.
 pub fn user_config_dir() -> Result<String, String> {
     if cfg!(target_os = "windows") {
         if let Ok(appdata) = std::env::var("AppData")
@@ -90,7 +86,7 @@ pub fn user_config_dir() -> Result<String, String> {
 }
 
 /// Where SLV keeps its own files: `SLV_APP_DATA_DIR`, or `slv` in the folder for settings.
-/// Like Go, resolve and create the directory once per process.
+/// It is found and created once, when somebody needs it for the first time.
 ///
 /// Many containers have a read-only file system or no home, and most commands can do without the
 /// directory. So it may be missing, and only those who write into it have to report that.
@@ -111,7 +107,7 @@ pub fn get_app_data_dir() -> Result<PathBuf, String> {
         .clone()
 }
 
-/// Go `config.ResetAppDataDir`.
+/// Deletes everything that SLV keeps on this computer.
 pub fn reset_app_data_dir() -> Result<(), String> {
     std::fs::remove_dir_all(get_app_data_dir()?).map_err(|e| e.to_string())
 }

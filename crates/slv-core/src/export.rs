@@ -101,7 +101,7 @@ pub fn export(format: Format, entries: &[Entry], with_details: bool) -> Result<V
         values.insert(&entry.name, shown);
     }
     let text = match format {
-        Format::Json => commons::go_json_marshal_pretty(&values)?,
+        Format::Json => commons::to_pretty_json(&values)?,
         _ => {
             let values = serde_json::to_value(&values).map_err(|error| error.to_string())?;
             commons::marshal_yaml_value(&values)?

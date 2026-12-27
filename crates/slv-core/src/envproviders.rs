@@ -24,7 +24,6 @@ const ENVAR_SLV_ENV_SECRET_PASSWORD: &str = "SLV_ENV_SECRET_PASSWORD";
 
 const AWS_PROVIDER_ID: &str = "aws";
 const AWS_PROVIDER_NAME: &str = "AWS KMS";
-const AWS_PROVIDER_DESC: &str = "AWS Key Management Service";
 const AWS_ARN_REF_NAME: &str = "arn";
 const AWS_ALG_REF_NAME: &str = "alg";
 const AWS_KMS_ASYM_ALGO: &str = "RSAES_OAEP_SHA_256";
@@ -32,7 +31,6 @@ const AWS_KMS_ARN_PATTERN: &str = r"^arn:aws:kms:[a-z0-9-]+:[0-9]+:key/[a-z0-9-]
 
 const GCP_PROVIDER_ID: &str = "gcp";
 const GCP_PROVIDER_NAME: &str = "GCP KMS";
-const GCP_PROVIDER_DESC: &str = "Google Cloud Key Management Service";
 const GCP_RESOURCE_NAME_REF: &str = "resource-name";
 const GCP_SYMM_ALGO_REF: &str = "sym";
 const GCP_RESOURCE_NAME_PATTERN: &str = concat!(
@@ -42,7 +40,6 @@ const GCP_RESOURCE_NAME_PATTERN: &str = concat!(
 
 const AZURE_PROVIDER_ID: &str = "azure";
 const AZURE_PROVIDER_NAME: &str = "Azure Key Vault";
-const AZURE_PROVIDER_DESC: &str = "Azure Key Vault (RSA keys only)";
 const AZURE_VAULT_URL_REF: &str = "vault-url";
 const AZURE_KEY_NAME_REF: &str = "key-name";
 const AZURE_KEY_VERSION_REF: &str = "key-version";
@@ -155,12 +152,14 @@ const AZURE_ARGS: &[ProviderArg] = &[
     RSA_ARG,
 ];
 
+/// How to get the secret key of an environment: from a password, or from a key service.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct EnvSecretBinding {
+pub struct SecretBinding {
     #[serde(rename = "p")]
-    provider: String,
+    pub provider: String,
+    /// The sealed key, and what the provider needs to open it
     #[serde(rename = "r", with = "base64_byte_map")]
-    reference: BTreeMap<String, Vec<u8>>,
+    pub reference: BTreeMap<String, Vec<u8>>,
 }
 
 mod base64_byte_map {
@@ -197,8 +196,8 @@ mod base64_byte_map {
     }
 }
 
-impl EnvSecretBinding {
-    fn to_string_value(&self) -> Result<String, String> {
+impl SecretBinding {
+    pub fn to_slv_string(&self) -> Result<String, String> {
         let data = commons::serialize(self)?;
         Ok(format!(
             "{}_{}_{}",
@@ -208,7 +207,7 @@ impl EnvSecretBinding {
         ))
     }
 
-    fn from_string_value(value: &str) -> Result<Self, ProviderError> {
+    pub fn from_string(value: &str) -> Result<Self, ProviderError> {
         let sliced: Vec<&str> = value.split('_').collect();
         if sliced.len() != 3
             || sliced[0] != config::APP_NAME_UPPERCASE
@@ -243,16 +242,6 @@ pub fn get_name(provider_id: &str) -> &'static str {
     }
 }
 
-pub fn get_desc(provider_id: &str) -> &'static str {
-    match provider_id {
-        PASSWORD_PROVIDER_ID => "Password to set for the environment",
-        AWS_PROVIDER_ID => AWS_PROVIDER_DESC,
-        GCP_PROVIDER_ID => GCP_PROVIDER_DESC,
-        AZURE_PROVIDER_ID => AZURE_PROVIDER_DESC,
-        _ => "",
-    }
-}
-
 pub fn get_args(provider_id: &str) -> &'static [ProviderArg] {
     match provider_id {
         PASSWORD_PROVIDER_ID => PASSWORD_ARGS,
@@ -261,13 +250,6 @@ pub fn get_args(provider_id: &str) -> &'static [ProviderArg] {
         AZURE_PROVIDER_ID => AZURE_ARGS,
         _ => &[],
     }
-}
-
-fn provider_ref_required(provider_id: &str) -> bool {
-    matches!(
-        provider_id,
-        PASSWORD_PROVIDER_ID | AWS_PROVIDER_ID | GCP_PROVIDER_ID | AZURE_PROVIDER_ID
-    )
 }
 
 fn rsa_encrypt(plain: &[u8], rsa_public_key: &[u8]) -> Result<Vec<u8>, ProviderError> {
@@ -286,7 +268,6 @@ fn rsa_encrypt(plain: &[u8], rsa_public_key: &[u8]) -> Result<Vec<u8>, ProviderE
     }
     let pem_str =
         std::str::from_utf8(&key_bytes).map_err(|_| ProviderError::InvalidRsaPublicKey)?;
-    // Go x509.ParsePKIXPublicKey expects a PKIX PUBLIC KEY block.
     let pem = pem::parse(pem_str).map_err(|_| ProviderError::InvalidRsaPublicKey)?;
     if pem.tag() != "PUBLIC KEY" {
         return Err(ProviderError::InvalidRsaPublicKey);
@@ -615,14 +596,11 @@ pub fn new_env(
     }
     let (mut env, secret_key) = Environment::new(env_name, env_type, quantum_safe)?;
     let sk_bytes = secret_key.bytes()?;
-    let reference = bind(provider_id, &sk_bytes, inputs)?;
-    if provider_ref_required(provider_id) {
-        let binding = EnvSecretBinding {
-            provider: provider_id.to_string(),
-            reference,
-        };
-        env.binding = binding.to_string_value().map_err(ProviderError::Message)?;
-    }
+    let binding = SecretBinding {
+        provider: provider_id.to_string(),
+        reference: bind(provider_id, &sk_bytes, inputs)?,
+    };
+    env.binding = binding.to_slv_string().map_err(ProviderError::Message)?;
     Ok(env)
 }
 
@@ -630,8 +608,8 @@ pub fn get_secret_key_from_secret_binding(binding: &str) -> Result<SecretKey, Pr
     if binding.is_empty() {
         return Err(ProviderError::BindingUnspecified);
     }
-    let esb = EnvSecretBinding::from_string_value(binding)?;
-    let secret_key_bytes = unbind(&esb.provider, &esb.reference)?;
+    let binding = SecretBinding::from_string(binding)?;
+    let secret_key_bytes = unbind(&binding.provider, &binding.reference)?;
     let mut secret_key = SecretKey::from_bytes(&secret_key_bytes)?;
     secret_key.restrict_serialization();
     Ok(secret_key)
@@ -645,7 +623,8 @@ pub fn shareable_definition(env: &Environment) -> Result<String, String> {
 }
 
 pub fn has_shareable_binding(env: &Environment) -> bool {
-    parse_binding(&env.binding).is_ok_and(|binding| binding.provider != PASSWORD_PROVIDER_ID)
+    SecretBinding::from_string(&env.binding)
+        .is_ok_and(|binding| binding.provider != PASSWORD_PROVIDER_ID)
 }
 
 /// Testable password unbind using an explicit password instead of env/TTY.
@@ -655,32 +634,6 @@ pub(crate) fn unbind_password_for_test(
     password: &str,
 ) -> Result<Vec<u8>, ProviderError> {
     unbind_with_password_ref(reference, Some(password))
-}
-
-/// Expose binding parsing for tests and future CLI inspection.
-#[derive(Debug, Clone)]
-pub struct ParsedBinding {
-    pub provider: String,
-    pub reference: BTreeMap<String, Vec<u8>>,
-}
-
-pub fn parse_binding(binding: &str) -> Result<ParsedBinding, ProviderError> {
-    let esb = EnvSecretBinding::from_string_value(binding)?;
-    Ok(ParsedBinding {
-        provider: esb.provider,
-        reference: esb.reference,
-    })
-}
-
-pub fn encode_binding(
-    provider: &str,
-    reference: &BTreeMap<String, Vec<u8>>,
-) -> Result<String, String> {
-    EnvSecretBinding {
-        provider: provider.to_string(),
-        reference: reference.clone(),
-    }
-    .to_string_value()
 }
 
 #[cfg(test)]
@@ -693,15 +646,14 @@ mod tests {
     #[test]
     fn password_binding_fixture_round_trips_and_unbinds() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/parity/fixtures/corpus/environments/environments.json");
+            .join("../../tests/fixtures/environments/environments.json");
         let fixture: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
         let entry = &fixture["password_user"];
         let binding_str = entry["binding"].as_str().unwrap();
-        let parsed = parse_binding(binding_str).unwrap();
+        let parsed = SecretBinding::from_string(binding_str).unwrap();
         assert_eq!(parsed.provider, PASSWORD_PROVIDER_ID);
         assert!(parsed.reference.contains_key(SEALED_SECRET_KEY_REF_NAME));
-        let reencoded = encode_binding(&parsed.provider, &parsed.reference).unwrap();
-        let parsed_again = parse_binding(&reencoded).unwrap();
+        let parsed_again = SecretBinding::from_string(&parsed.to_slv_string().unwrap()).unwrap();
         assert_eq!(parsed_again.provider, parsed.provider);
         assert_eq!(parsed_again.reference, parsed.reference);
 
@@ -716,16 +668,21 @@ mod tests {
             public_key.to_slv_string().unwrap(),
             entry["public_key"].as_str().unwrap()
         );
-        assert!(secret_key.is_serialization_restricted());
         assert!(unbind_password_for_test(&parsed.reference, "wrong-password").is_err());
+    }
+
+    fn encoded(provider: &str, reference: &[(&str, &[u8])]) -> String {
+        let reference = reference.iter().map(|(k, v)| (k.to_string(), v.to_vec()));
+        let binding = SecretBinding {
+            provider: provider.to_string(),
+            reference: reference.collect(),
+        };
+        binding.to_slv_string().unwrap()
     }
 
     #[test]
     fn a_definition_for_others_never_has_a_binding_with_a_password() {
-        let binding = |provider: &str| {
-            let reference = BTreeMap::from([("x".to_string(), b"y".to_vec())]);
-            encode_binding(provider, &reference).unwrap()
-        };
+        let binding = |provider: &str| encoded(provider, &[("x", b"y")]);
         let shared = |binding: String| {
             let env = Environment {
                 public_key: "key".to_string(),
@@ -748,16 +705,13 @@ mod tests {
     #[test]
     fn azure_bindings_only_lead_to_azure() {
         let unbind_error = |url: &str, name: &str, version: &str| {
-            let reference = BTreeMap::from([
-                (AZURE_VAULT_URL_REF.to_string(), url.as_bytes().to_vec()),
-                (AZURE_KEY_NAME_REF.to_string(), name.as_bytes().to_vec()),
-                (
-                    AZURE_KEY_VERSION_REF.to_string(),
-                    version.as_bytes().to_vec(),
-                ),
-                (SEALED_SECRET_KEY_REF_NAME.to_string(), b"sealed".to_vec()),
-            ]);
-            let binding = encode_binding(AZURE_PROVIDER_ID, &reference).unwrap();
+            let reference = [
+                (AZURE_VAULT_URL_REF, url.as_bytes()),
+                (AZURE_KEY_NAME_REF, name.as_bytes()),
+                (AZURE_KEY_VERSION_REF, version.as_bytes()),
+                (SEALED_SECRET_KEY_REF_NAME, b"sealed"),
+            ];
+            let binding = encoded(AZURE_PROVIDER_ID, &reference);
             get_secret_key_from_secret_binding(&binding)
                 .err()
                 .unwrap()
