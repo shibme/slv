@@ -524,6 +524,8 @@ mod tests {
                 fs::set_permissions(&profile2, fs::Permissions::from_mode(mode)).unwrap();
             };
             fs::write(profile1.join("environments.yml"), "root: {newest: true}\n").unwrap();
+            // Some systems can replace a file in a protected folder, but none can add one.
+            fs::write(profile1.join("settings.yaml"), "allowChanges: true\n").unwrap();
             commit_impl(profile1.to_str().unwrap(), &config, "Newest envs").unwrap();
             push_impl(profile1.to_str().unwrap(), &config, true, None).unwrap();
             set_mode(0o500);
@@ -535,6 +537,7 @@ mod tests {
             pull_impl(profile2.to_str().unwrap(), &config, true, None).unwrap();
             let content = fs::read_to_string(profile2.join("environments.yml")).unwrap();
             assert_eq!(content, "root: {newest: true}\n");
+            assert!(profile2.join("settings.yaml").is_file());
         }
         let _ = fs::remove_dir_all(&work);
     }
