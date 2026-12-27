@@ -127,7 +127,7 @@ jobs:
           )
           expected_packages = sorted(
               f"slv_linux_{arch}.{ext}"
-              for arch in ("amd64", "arm64", "armv6")
+              for arch in ("amd64", "arm64", "armv7")
               for ext in ("apk", "deb", "rpm")
           )
           assert zips == expected_zips, f"unexpected zip asset set: {zips}"

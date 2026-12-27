@@ -108,12 +108,14 @@ The script puts `slv.exe` into `.slv\bin` in your user folder and adds that fold
 
 **Linux packages**
 
-Every [release](https://github.com/amagioss/slv/releases) has packages for Debian and Ubuntu (`.deb`), Fedora and Red Hat (`.rpm`) and Alpine (`.apk`).
+Every [release](https://github.com/amagioss/slv/releases) has packages for Debian and Ubuntu (`.deb`), Fedora and Red Hat (`.rpm`) and Alpine (`.apk`), each for `amd64`, `arm64` and `armv7`.
 
 ```bash
 curl -fsSLO https://github.com/amagioss/slv/releases/latest/download/slv_linux_amd64.deb
 sudo dpkg -i slv_linux_amd64.deb
 ```
+
+On Fedora and Red Hat, install the `.rpm` with `sudo dnf install ./slv_linux_amd64.rpm`, and on Alpine the `.apk` with `apk add --allow-untrusted slv_linux_amd64.apk`. The packages are not signed. Compare them with `slv_checksums.txt` of the same release if you want to be sure that nothing went wrong on the way.
 
 **Container**
 

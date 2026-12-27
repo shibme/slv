@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Verify nfpm apk/deb/rpm package metadata and payloads."""
+"""Checks the Linux packages: what they say about themselves, and that the program inside fits to it.
+
+Usage: scripts/verify-nfpm.py <dist-dir> <version>
+"""
 from __future__ import annotations
 import gzip
 import io
@@ -18,11 +21,19 @@ DESCRIPTION = (
     "your codebase with modern encryption techniques."
 )
 
+# What each package manager calls a processor, and its number in a program (`e_machine`).
 ARCHES = {
-    "amd64": {"deb": "amd64", "apk": "x86_64", "rpm": "x86_64"},
-    "arm64": {"deb": "arm64", "apk": "aarch64", "rpm": "aarch64"},
-    "armv6": {"deb": "armhf", "apk": "armhf", "rpm": "armv6hl"},
+    "amd64": {"deb": "amd64", "apk": "x86_64", "rpm": "x86_64", "elf": 62},
+    "arm64": {"deb": "arm64", "apk": "aarch64", "rpm": "aarch64", "elf": 183},
+    "armv7": {"deb": "armhf", "apk": "armv7", "rpm": "armv7hl", "elf": 40},
 }
+
+
+def check_program(path: Path, program: bytes, mode: int, arch: dict) -> None:
+    assert mode & 0o777 == 0o755, f"{path}: wrong mode {oct(mode)}"
+    assert program[:4] == b"\x7fELF", f"{path}: usr/bin/slv is no program"
+    machine = struct.unpack_from("<H", program, 18)[0]
+    assert machine == arch["elf"], f"{path}: the program is for the processor {machine}"
 
 
 def parse_ar(data: bytes) -> dict[str, bytes]:
@@ -38,7 +49,7 @@ def parse_ar(data: bytes) -> dict[str, bytes]:
     return out
 
 
-def check_deb(path: Path, version: str, arch: dict[str, str]) -> None:
+def check_deb(path: Path, version: str, arch: dict) -> None:
     members = parse_ar(path.read_bytes())
     control_tar = members.get("control.tar.gz")
     data_tar = members.get("data.tar.gz")
@@ -64,8 +75,7 @@ def check_deb(path: Path, version: str, arch: dict[str, str]) -> None:
     assert fields.get("Description", "").startswith(DESCRIPTION[:40]), f"{path}: bad description"
     with tarfile.open(fileobj=io.BytesIO(data_tar), mode="r:gz") as tf:
         member = tf.getmember("./usr/bin/slv")
-        assert member.mode & 0o777 == 0o755, f"{path}: wrong mode {oct(member.mode)}"
-        assert member.size > 0
+        check_program(path, tf.extractfile(member).read(), member.mode, arch)
 
 
 def parse_pkginfo(text: str) -> dict[str, str]:
@@ -77,7 +87,7 @@ def parse_pkginfo(text: str) -> dict[str, str]:
     return fields
 
 
-def check_apk(path: Path, version: str, arch: dict[str, str]) -> None:
+def check_apk(path: Path, version: str, arch: dict) -> None:
     with tarfile.open(path, "r:gz") as tf:
         pkginfo = parse_pkginfo(tf.extractfile(".PKGINFO").read().decode())
         expected = {
@@ -92,8 +102,7 @@ def check_apk(path: Path, version: str, arch: dict[str, str]) -> None:
         for key, value in expected.items():
             assert pkginfo.get(key) == value, f"{path}: {key}={pkginfo.get(key)!r} != {value!r}"
         member = tf.getmember("usr/bin/slv")
-        assert member.mode & 0o777 == 0o755, f"{path}: wrong mode {oct(member.mode)}"
-        assert member.size > 0
+        check_program(path, tf.extractfile(member).read(), member.mode, arch)
 
 
 def parse_rpm_header(data: bytes, pos: int) -> tuple[dict[int, tuple[int, int, int, bytes]], int]:
@@ -119,7 +128,7 @@ def rpm_string(entries: dict[int, tuple[int, int, int, bytes]], tag: int) -> str
     return store.split(b"\0", 1)[0].decode()
 
 
-def check_rpm(path: Path, version: str, arch: dict[str, str]) -> None:
+def check_rpm(path: Path, version: str, arch: dict) -> None:
     data = path.read_bytes()
     assert data[:4] == b"\xed\xab\xee\xdb", f"{path}: invalid RPM lead magic"
     _sig, end = parse_rpm_header(data, 96)
@@ -157,8 +166,7 @@ def check_rpm(path: Path, version: str, arch: dict[str, str]) -> None:
         name = payload[name_start : name_start + namesize - 1].decode("utf-8", "replace")
         data_start = (name_start + namesize + 3) & ~3
         if name in ("usr/bin/slv", "./usr/bin/slv"):
-            assert mode & 0o777 == 0o755, f"{path}: wrong CPIO mode {oct(mode)}"
-            assert filesize > 0, f"{path}: empty payload file"
+            check_program(path, payload[data_start : data_start + filesize], mode, arch)
             found = True
         if name == "TRAILER!!!":
             break
@@ -173,9 +181,8 @@ def main() -> int:
     version = sys.argv[2].removeprefix("v")
     checked = 0
     for arch_name, arch in ARCHES.items():
-        filename_arch = arch_name
         for kind in ("apk", "deb", "rpm"):
-            path = dist / f"slv_linux_{filename_arch}.{kind}"
+            path = dist / f"slv_linux_{arch_name}.{kind}"
             if not path.exists():
                 raise SystemExit(f"missing package: {path}")
             if kind == "deb":

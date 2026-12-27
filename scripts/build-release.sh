@@ -142,8 +142,9 @@ with zipfile.ZipFile(sys.argv[1]) as zf:
 PY
   chmod +x "$stage/slv"
   local nfpm_conf="$stage/nfpm.yaml"
+  # Packages have to tell which generation of ARM they are for.
   local nfpm_arch="$arch" package_arch="$arch"
-  if [ "$arch" = "arm" ]; then nfpm_arch="arm6"; package_arch="armv6"; fi
+  if [ "$arch" = "arm" ]; then nfpm_arch="arm7"; package_arch="armv7"; fi
   cat > "$nfpm_conf" <<YAML
 name: slv
 arch: ${nfpm_arch}

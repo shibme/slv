@@ -229,7 +229,7 @@ jobs:
               expected = ["LICENSE", "README.md", "slv.exe"] if os_name == "windows" else ["LICENSE", "README.md", "slv"]
               assert names == expected, names
           if os_name == "linux":
-              package_arch = "armv6" if arch == "arm" else arch
+              package_arch = "armv7" if arch == "arm" else arch
               for ext in ("apk", "deb", "rpm"):
                   package = os.path.join(dist, f"slv_linux_{package_arch}.{ext}")
                   assert os.path.exists(package), f"missing {package}"
