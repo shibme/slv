@@ -1591,6 +1591,10 @@ impl App {
 
     fn route_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.should_quit = true;
+            return;
+        }
         if self.show_splash {
             if key.code != KeyCode::Null || key.modifiers != KeyModifiers::NONE {
                 self.show_splash = false;
@@ -1599,10 +1603,6 @@ impl App {
         }
         if self.overlay.is_some() {
             self.handle_overlay_key(key);
-            return;
-        }
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            self.should_quit = true;
             return;
         }
         if self.motion_enabled {
@@ -4685,12 +4685,8 @@ impl App {
             0 => {
                 // Config form fields
                 match key.code {
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        form.config_field = (form.config_field + 2) % 3;
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        form.config_field = (form.config_field + 1) % 3;
-                    }
+                    KeyCode::Up => form.config_field = (form.config_field + 2) % 3,
+                    KeyCode::Down => form.config_field = (form.config_field + 1) % 3,
                     KeyCode::Char(ch) if !ch.is_control() => match form.config_field {
                         0 => {
                             form.name.push(ch);

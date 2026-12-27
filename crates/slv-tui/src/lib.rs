@@ -595,6 +595,41 @@ mod tests {
     }
 
     #[test]
+    fn ctrl_c_always_quits() {
+        let mut app = App::new_without_splash();
+        for open in [
+            |_: &mut App| {},
+            |app: &mut App| app.show_info("something"),
+            |app: &mut App| {
+                app.navigate(Page::Vaults);
+                app.vault_focus = 1;
+                app.handle_key(key(KeyCode::Char('/')));
+                assert!(matches!(app.overlay, Some(app::Overlay::Form(_))));
+            },
+            |app: &mut App| app.navigate(Page::VaultNew),
+            |app: &mut App| app.show_splash = true,
+        ] {
+            open(&mut app);
+            assert!(!app.should_quit);
+            app.handle_key(ctrl('c'));
+            assert!(app.should_quit);
+            app.should_quit = false;
+        }
+    }
+
+    #[test]
+    fn every_letter_can_be_part_of_a_name() {
+        let mut app = App::new_without_splash();
+        app.navigate(Page::VaultNew);
+        for ch in "kafka-jobs q?1".chars() {
+            app.handle_key(key(KeyCode::Char(ch)));
+        }
+        let form = app.vault_form.as_ref().unwrap();
+        assert_eq!(form.name, "kafka-jobs q?1");
+        assert_eq!(form.file_name, "kafka-jobs q?1.slv.yaml");
+    }
+
+    #[test]
     fn vault_form_search_placeholder_and_granted_access() {
         let mut app = App::new_without_splash();
         app.navigate(Page::VaultNew);
