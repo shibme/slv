@@ -7,6 +7,8 @@ reconstructed into the actual final screen rather than naively stripping ANSI.
 from __future__ import annotations
 
 import fcntl
+import functools
+import http.server
 import os
 import pathlib
 import pty
@@ -17,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -63,6 +66,62 @@ def new_environment(name: str, cwd: pathlib.Path, env: dict[str, str]) -> tuple[
     created = cli(["env", "new", "service", "direct", "--name", name, "--ecc"], cwd, env)
     fields = dict(line.split(":", 1) for line in created.splitlines() if ":" in line)
     return fields["Public Key"].strip(), fields["Secret Key"].strip()
+
+
+def check_root_environment(base: pathlib.Path, env: dict[str, str]) -> str:
+    """Whoever gets access to a new vault, the root environment gets it too, for everybody to see."""
+    work = base / "root"
+    work.mkdir()
+    env = {**env, "SLV_APP_DATA_DIR": str(base / "app-with-profile")}
+    (root, _), (bob, _) = (new_environment(name, work, env) for name in ("recovery", "bob"))
+    site = base / "site"
+    site.mkdir()
+    environment = "{{publicKey: {}, name: {}, type: service}}"
+    (site / "environments.yaml").write_text(
+        f"root: {environment.format(root, 'recovery')}\nenvironments:\n  {bob}: {environment.format(bob, 'bob')}\n"
+    )
+    handler = functools.partial(QuietHandler, directory=site)
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    cli(["profile", "new", "http", "--name", "team", "--url", f"http://127.0.0.1:{server.server_port}"], work, env)
+    server.shutdown()
+    proc, master, raw = start(work, env)
+
+    def press(keys: bytes, seconds: float = 0.3) -> str:
+        os.write(master, keys)
+        pump(master, raw, seconds)
+        return screen_text(bytes(raw))
+
+    try:
+        pump(master, raw, 0.8)
+        press(b" ")  # skip splash
+        press(b"1a")
+        # The letters j and k move the selection elsewhere, but here, they are part of a name.
+        if "kafka-jobs.slv.yaml" not in press(b"kafka-jobs"):
+            return f"the name can't be typed:\n{screen_text(bytes(raw))}"
+        text = press(b"\t\tbob", 0.5)
+        if "recovery" in text:
+            return f"the root environment is there before anybody else:\n{text}"
+        press(b"\x1b[B")
+        text = press(b"\r", 0.5)
+        if "recovery" not in text:
+            return f"the root environment is not on the list:\n{text}"
+        text = press(b"\x13", 0.8)
+        if "recovery" not in text or "Root" not in text:
+            return f"the root environment is not among the readers:\n{text}"
+        press(b"\x03")
+        if proc.wait(timeout=3) != 0:
+            return f"TUI exited with {proc.returncode}"
+    finally:
+        stop(proc, master)
+    content = (work / "kafka-jobs.slv.yaml").read_text()
+    readers = content.count("SLV_EWK_")
+    return "" if readers == 2 else f"{readers} readers instead of 2:\n{content}"
+
+
+class QuietHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, *_: object) -> None:
+        pass
 
 
 def check_secrets_on_screen(base: pathlib.Path, env: dict[str, str]) -> str:
@@ -239,7 +298,7 @@ def main() -> int:
                 return 1
         finally:
             stop(proc, master)
-        problem = check_secrets_on_screen(base, env)
+        problem = check_secrets_on_screen(base, env) or check_root_environment(base, env)
         if problem:
             print(problem, file=sys.stderr)
             return 1

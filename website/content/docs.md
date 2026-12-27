@@ -641,7 +641,7 @@ slv vault new -v shop.slv.yaml -s alice -s ci
 
 ### The root environment
 
-The root environment is your spare key. SLV gives it access to every vault that you create, and every time you give someone else access, while the profile is active. If everybody loses their keys, the root environment can still open the vaults.
+The root environment is your spare key. SLV gives it access to every vault that you create, and every time you give someone else access, while the profile is active. If everybody loses their keys, the root environment can still open the vaults. In the terminal interface, you see it in the list of readers, where you can also take it off.
 
 ```bash
 slv env new service direct --name recovery
@@ -675,6 +675,8 @@ SLV updates its copy by itself when it is older than an hour, and before every c
 ```bash
 slv profile sync
 ```
+
+Without a network, SLV uses the copy that it has, and warns you that it may be out of date. It waits for a server that doesn't answer for a minute at most.
 
 ### More than one profile
 
@@ -1701,7 +1703,9 @@ Post-quantum keys are too long for a normal YAML name. SLV then writes `? SLV_EP
 | `invalid git URL: …` | The address must end with `.git`. |
 | `reference 'refs/heads/…' not found` | The repository is empty. Add a first commit, then create the profile again. |
 | `root environment exists already` | A profile has only one. Change it in `environments.yaml`. |
+| `the root environment can't be read: …` | The profile is damaged, so SLV doesn't know who else has to get access. Repair `environments.yaml` in the repository, or activate another profile. |
 | `others on the way could read the credentials …` | The address starts with `http://`. Use `https://`, or add `--allow-http` if that is no problem in your network. |
+| `failed to read environments.yaml from …` | The server has answered with something else. If it wants you to sign in, pass a header with `--auth-header`. |
 | `… is a link that leads out of the repository` | Somebody has put a link in place of a file in the profile. It could lead to any file on your computer, so SLV doesn't follow it. Find out who has changed the repository. |
 | `… timed out` | The server doesn't answer. Check the address and your network. |
 | `SSH agent not available: …` | Start an SSH agent, or pass a key with `--ssh-key`. |
@@ -1715,6 +1719,7 @@ Warnings start with `Warning:` or, in the terminal interface, with `Please note:
 | Warning | Reason and remedy |
 |---|---|
 | `… contains the values of a Kubernetes secret in plain text …` | The file came from a secret in a cluster, with a copy of all values in an annotation. [Change these secrets](#turn-a-secret-into-a-vault). |
+| `the profile … can't be updated …` | SLV has used its copy, which may be out of date. `slv profile sync` shows if it works again. |
 | `the profile … comes from … without encryption …` | Its address starts with `http://`, so somebody on the way could change it. Create it again with `https://`. |
 | `there is no format …` | SLV has ignored the option. Use `json`, `yaml` or `envar`. |
 | `deref can't turn … into what it was before …` | A value would mean something else in quotes, see [Keep secrets out of configuration files](#keep-secrets-out-of-configuration-files). Or the file is YAML, but its name doesn't end with `.yaml` or `.yml`. |

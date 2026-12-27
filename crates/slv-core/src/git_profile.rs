@@ -289,13 +289,13 @@ fn pull_impl(
                 .to_string(),
         );
     }
+    // The files come first. If they can't be written, the next pull has to know that.
+    let files = remote_commit.as_object();
+    repo.checkout_tree(files, Some(CheckoutBuilder::new().force()))
+        .map_err(map_git_error)?;
     let mut head_ref = repo.head().map_err(map_git_error)?;
     head_ref
         .set_target(remote_commit.id(), "pull: Fast-forward")
-        .map_err(map_git_error)?;
-    repo.set_head(&format!("refs/heads/{branch}"))
-        .map_err(map_git_error)?;
-    repo.checkout_head(Some(CheckoutBuilder::new().force()))
         .map_err(map_git_error)?;
     Ok(())
 }
@@ -503,6 +503,39 @@ mod tests {
             fs::read_to_string(profile2.join("environments.yaml")).unwrap(),
             "root: {updated: true}\n"
         );
+
+        // What is gone in the repository goes away here too, and nobody brings it back.
+        fs::rename(
+            profile1.join("environments.yaml"),
+            profile1.join("environments.yml"),
+        )
+        .unwrap();
+        commit_impl(profile1.to_str().unwrap(), &config, "Rename envs").unwrap();
+        push_impl(profile1.to_str().unwrap(), &config, true, None).unwrap();
+        pull_impl(profile2.to_str().unwrap(), &config, true, None).unwrap();
+        assert!(profile2.join("environments.yml").is_file());
+        assert!(!profile2.join("environments.yaml").exists());
+
+        // If the files can't be written, the next pull has to do that.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let set_mode = |mode| {
+                fs::set_permissions(&profile2, fs::Permissions::from_mode(mode)).unwrap();
+            };
+            fs::write(profile1.join("environments.yml"), "root: {newest: true}\n").unwrap();
+            commit_impl(profile1.to_str().unwrap(), &config, "Newest envs").unwrap();
+            push_impl(profile1.to_str().unwrap(), &config, true, None).unwrap();
+            set_mode(0o500);
+            // The administrator may write everywhere.
+            let is_protected = fs::write(profile2.join("probe"), "").is_err();
+            let result = pull_impl(profile2.to_str().unwrap(), &config, true, None);
+            assert_eq!(result.is_err(), is_protected);
+            set_mode(0o700);
+            pull_impl(profile2.to_str().unwrap(), &config, true, None).unwrap();
+            let content = fs::read_to_string(profile2.join("environments.yml")).unwrap();
+            assert_eq!(content, "root: {newest: true}\n");
+        }
         let _ = fs::remove_dir_all(&work);
     }
 

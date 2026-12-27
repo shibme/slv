@@ -406,6 +406,8 @@ pub struct VaultFormState {
     pub share_with_self: bool,
     pub share_with_k8s: bool,
     pub k8s_env: Option<Environment>,
+    /// The root environment was put on the list, where the user can take it off again.
+    pub has_offered_root: bool,
     pub focus: usize,
     pub search_selected: usize,
     pub granted_selected: usize,
@@ -1126,6 +1128,7 @@ impl App {
                     share_with_self: false,
                     share_with_k8s: false,
                     k8s_env: None,
+                    has_offered_root: false,
                     focus: 0,
                     search_selected: 0,
                     granted_selected: 0,
@@ -2145,6 +2148,7 @@ impl App {
                     share_with_self: share_self,
                     share_with_k8s: false,
                     k8s_env: None,
+                    has_offered_root: false,
                     focus: 0,
                     search_selected: 0,
                     granted_selected: 0,
@@ -2908,6 +2912,7 @@ impl App {
             share_with_self: share_self,
             share_with_k8s: false,
             k8s_env: None,
+            has_offered_root: false,
             focus: 0,
             search_selected: 0,
             granted_selected: 0,
@@ -4984,8 +4989,6 @@ impl App {
     }
 
     pub fn add_granted_env(&mut self, env: Environment) {
-        let editing = self.vault_form.as_ref().is_some_and(|f| f.editing);
-        let mut added = false;
         if let Some(form) = self.vault_form.as_mut()
             && !form.granted.iter().any(|e| e.public_key == env.public_key)
         {
@@ -5000,14 +5003,32 @@ impl App {
             {
                 form.share_with_self = true;
             }
-            form.granted.push(env);
-            added = true;
-            if !editing {
-                form.granted.sort_by(|a, b| a.name.cmp(&b.name));
+            self.put_on_access_list(env);
+        }
+        self.update_vault_search_results();
+    }
+
+    /// Whoever gets access, the root environment of the profile gets it too.
+    fn put_on_access_list(&mut self, env: Environment) {
+        let root = match self.vault_form.as_ref() {
+            Some(form) if !form.has_offered_root && !self.isolated => profiles::get_active_root(),
+            _ => Ok(None),
+        };
+        let Some(form) = self.vault_form.as_mut() else {
+            return;
+        };
+        form.has_offered_root |= root.is_ok();
+        for env in std::iter::once(env).chain(root.iter().flatten().cloned()) {
+            if !form.granted.iter().any(|e| e.public_key == env.public_key) {
+                form.granted.push(env);
             }
         }
-        let _ = added;
-        self.update_vault_search_results();
+        if !form.editing {
+            form.granted.sort_by(|a, b| a.name.cmp(&b.name));
+        }
+        if let Err(error) = root {
+            self.show_error(format!("The root environment can't be read: {error}"));
+        }
     }
 
     pub fn remove_granted_env(&mut self, public_key: &str) {
@@ -5049,12 +5070,7 @@ impl App {
             };
             if let Some(form) = self.vault_form.as_mut() {
                 form.share_with_self = true;
-                if !form.granted.iter().any(|e| e.public_key == env.public_key) {
-                    form.granted.push(env);
-                    if !form.editing {
-                        form.granted.sort_by(|a, b| a.name.cmp(&b.name));
-                    }
-                }
+                self.put_on_access_list(env);
             }
         } else if let Some(form) = self.vault_form.as_mut() {
             form.share_with_self = false;
@@ -5095,10 +5111,7 @@ impl App {
                             if let Some(form) = self.vault_form.as_mut() {
                                 form.share_with_k8s = true;
                                 form.k8s_env = Some(env.clone());
-                                if !form.granted.iter().any(|e| e.public_key == env.public_key) {
-                                    form.granted.push(env);
-                                    form.granted.sort_by(|a, b| a.name.cmp(&b.name));
-                                }
+                                self.put_on_access_list(env);
                             }
                         }
                         Err(error) => {

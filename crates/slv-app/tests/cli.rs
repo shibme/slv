@@ -231,6 +231,82 @@ fn the_name_of_a_profile_is_one_part_of_a_path() {
     assert!(!lab.dir.join("app/profiles/my team").exists());
 }
 
+/// What a server says at the moment, which can change.
+fn changing_answer() -> (Arc<Mutex<String>>, String) {
+    let answer = Arc::new(Mutex::new(String::new()));
+    let current = answer.clone();
+    let (url, _) = serve(move |path| {
+        let body = current.lock().unwrap().clone();
+        match (path, body.is_empty()) {
+            (_, true) => (503, String::new(), String::new()),
+            ("/environments.yaml", _) => (200, String::new(), body),
+            _ => (404, String::new(), String::new()),
+        }
+    });
+    (answer, url)
+}
+
+#[test]
+fn a_profile_can_be_used_without_its_server() {
+    let lab = Lab::new("offline");
+    let (root, _) = lab.new_env("recovery");
+    let (bob, _) = lab.new_env("bob");
+    let environment =
+        |key: &str, name: &str| format!("{{publicKey: {key}, name: {name}, type: service}}");
+    let manifest = format!(
+        "root: {}\nenvironments:\n  {bob}: {}\n",
+        environment(&root, "recovery"),
+        environment(&bob, "bob")
+    );
+    let (answer, url) = changing_answer();
+    let create = ["profile", "new", "http", "--name", "team", "--url", &url];
+    let message = lab.fails(&create);
+    assert!(message.contains("unexpected status code: 503"), "{message}");
+    *answer.lock().unwrap() = manifest;
+    lab.ok(&[&create[..], &["--sync-interval", "0s"]].concat());
+    let readers = |vault: &str| lab.read(vault).matches("SLV_EWK_").count();
+
+    // Neither a server that is down nor a page to sign in takes the place of the copy.
+    for (number, problem) in ["", "<!DOCTYPE html><html>", "Please sign in", "a: b: c"]
+        .iter()
+        .enumerate()
+    {
+        *answer.lock().unwrap() = problem.to_string();
+        let output = lab.run(&["env", "ls"]);
+        assert!(output.status.success(), "{problem}: {output:?}");
+        let found = String::from_utf8(output.stdout).unwrap();
+        assert!(found.contains("bob") && !found.contains("html"), "{found}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert_eq!(message.matches("Warning:").count(), 1, "{message}");
+        assert!(
+            message.contains("the profile team can't be updated, so its copy from 2"),
+            "{message}"
+        );
+
+        let vault = format!("v{number}.slv.yaml");
+        lab.ok(&["vault", "new", "-v", &vault, "-k", &lab.public_key]);
+        assert_eq!(readers(&vault), 2, "the root environment is missing");
+        lab.ok(&["vault", "access", "grant", "-v", &vault, "-s", "bob"]);
+        assert_eq!(readers(&vault), 3);
+
+        // Whoever wants to have the latest state has to know that there is none.
+        let message = lab.fails(&["profile", "sync"]);
+        assert!(!message.contains("Warning:"), "{message}");
+    }
+
+    // Nobody can say who the root environment is, so there is no vault without it.
+    let copy = "app/profiles/team/data/environments.yaml";
+    fs::write(lab.dir.join(copy), "root: [\n").unwrap();
+    let message = lab.fails(&["vault", "new", "-v", "x", "-k", &lab.public_key]);
+    assert!(
+        message.contains("the root environment can't be read"),
+        "{message}"
+    );
+    assert!(!lab.path("x.slv.yaml").exists());
+    // For this, it doesn't matter.
+    lab.ok(&["vault", "access", "rm", "-v", "v0.slv.yaml", "-k", &bob]);
+}
+
 #[test]
 fn a_profile_that_is_being_made_is_left_alone() {
     let lab = Lab::new("profile-parallel");

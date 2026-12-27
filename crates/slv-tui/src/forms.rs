@@ -45,6 +45,29 @@ fn check_vault_file_name(name: &str) -> Result<(), &'static str> {
 }
 
 impl App {
+    /// Gives an environment access to the open vault, and the root environment of the profile along
+    /// with it. Returns whether that was new.
+    fn grant_access(&mut self, public_key: &PublicKey) -> Result<bool, String> {
+        let mut keys = vec![public_key.clone()];
+        if !self.isolated {
+            let root = profiles::get_active_root()
+                .map_err(|error| format!("the root environment can't be read: {error}"))?;
+            if let Some(root) = root {
+                keys.push(PublicKey::from_string(&root.public_key).map_err(|e| e.to_string())?);
+            }
+        }
+        let Some((path, vault, _)) = self.vault.as_mut() else {
+            return Err("no vault is open".to_string());
+        };
+        let path = path.clone();
+        let mut added = Vec::new();
+        for key in &keys {
+            added.push(vault.share(key).map_err(|error| error.to_string())?);
+        }
+        self.refresh_current_vault(&path);
+        Ok(added[0])
+    }
+
     pub fn submit_form(&mut self) {
         let Some(Overlay::Form(form)) = self.overlay.take() else {
             return;
@@ -180,25 +203,11 @@ impl App {
             FormKind::GrantAccess => {
                 let pk_str = value(&fields, 0);
                 match PublicKey::from_string(&pk_str) {
-                    Ok(public_key) => {
-                        let Some((path, vault, _)) = self.vault.as_mut() else {
-                            return;
-                        };
-                        let path = path.clone();
-                        match vault.share(&public_key) {
-                            Ok(added) => {
-                                self.set_message(if added {
-                                    "Access granted"
-                                } else {
-                                    "Access already exists"
-                                });
-                                self.refresh_current_vault(&path);
-                            }
-                            Err(error) => {
-                                self.show_error(format!("Error granting access: {error}"))
-                            }
-                        }
-                    }
+                    Ok(public_key) => match self.grant_access(&public_key) {
+                        Ok(true) => self.set_message("Access granted"),
+                        Ok(false) => self.set_message("Access already exists"),
+                        Err(error) => self.show_error(format!("Error granting access: {error}")),
+                    },
                     Err(error) => self.show_error(format!("Invalid public key: {error}")),
                 }
             }
@@ -395,23 +404,14 @@ impl App {
                 }
                 match session::get_cluster_public_key(pq) {
                     Ok(public_key_str) => match PublicKey::from_string(&public_key_str) {
-                        Ok(public_key) => {
-                            let Some((path, vault, _)) = self.vault.as_mut() else {
-                                return;
-                            };
-                            let path = path.clone();
-                            match vault.share(&public_key) {
-                                Ok(_) => {
-                                    self.set_message(
-                                        "Granted vault access to Kubernetes environment",
-                                    );
-                                    self.refresh_current_vault(&path);
-                                }
-                                Err(error) => {
-                                    self.show_error(format!("Error granting vault access: {error}"))
-                                }
+                        Ok(public_key) => match self.grant_access(&public_key) {
+                            Ok(_) => {
+                                self.set_message("Granted vault access to Kubernetes environment")
                             }
-                        }
+                            Err(error) => {
+                                self.show_error(format!("Error granting vault access: {error}"))
+                            }
+                        },
                         Err(error) => {
                             self.show_error(format!("Invalid Kubernetes public key: {error}"))
                         }
@@ -806,10 +806,11 @@ impl App {
                         "Cancel",
                         false,
                         move |app| {
-                            if let Some(form) = app.vault_form.as_mut() {
-                                form.granted.push(self_env.clone());
+                            app.add_granted_env(self_env.clone());
+                            // Something may be wrong with the root environment.
+                            if app.overlay.is_none() {
+                                app.submit_vault_form();
                             }
-                            app.submit_vault_form();
                         },
                     );
                     return;

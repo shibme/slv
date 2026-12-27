@@ -330,6 +330,7 @@ mod tests {
             share_with_self: false,
             share_with_k8s: false,
             k8s_env: None,
+            has_offered_root: false,
             focus: 0,
             search_selected: 0,
             granted_selected: 0,

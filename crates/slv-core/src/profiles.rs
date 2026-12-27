@@ -8,7 +8,7 @@ use crate::keystore;
 use crate::notices;
 use crate::settings::Settings;
 use base64::Engine;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Local, Utc};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -500,6 +500,17 @@ fn compare_and_write_file(file_path: &Path, data: &[u8]) -> Result<(), String> {
     fs::write(file_path, data).map_err(|e| format!("failed to write environments manifest: {e}"))
 }
 
+/// The answer of a server only replaces the copy of a profile if it can be read.
+fn check_env_manifest(content: &[u8]) -> Result<(), String> {
+    if content.trim_ascii_start().starts_with(b"<") {
+        return Err("it is a web page, maybe because somebody has to sign in".to_string());
+    }
+    match commons::parse_yaml_value(content)? {
+        Value::Object(_) | Value::Null => Ok(()),
+        _ => Err("it is no list of environments".to_string()),
+    }
+}
+
 fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
     let url = cfg
         .get(CONFIG_HTTP_URL_KEY)
@@ -523,6 +534,10 @@ fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
         let bytes = download::get(&format!("{url}/{name}"), credentials)
             .map_err(|e| format!("failed to get environments manifest: {e}"))?;
         if !bytes.is_empty() {
+            check_env_manifest(&bytes).map_err(|error| {
+                let server = download::server_of(&url);
+                format!("failed to read {name} from {server}: {error}")
+            })?;
             environment_bytes = bytes;
             env_manifest_file = (*name).to_string();
             break;
@@ -770,10 +785,23 @@ impl Profile {
         match result {
             Ok(()) => {
                 config.write()?;
+                self.set_loaded();
                 Ok(())
             }
             Err(err) => Err(ProfileError::Message(err)),
         }
+    }
+
+    /// Nobody updates it again in this process, unless the user wants that.
+    fn set_loaded(&self) {
+        let dir = self.dir.to_string_lossy().into_owned();
+        let mut loaded = PROFILE_LOADED.lock().expect("profile loaded cache lock");
+        loaded.insert(dir);
+    }
+
+    fn is_loaded(&self) -> bool {
+        let loaded = PROFILE_LOADED.lock().expect("profile loaded cache lock");
+        loaded.contains(&*self.dir.to_string_lossy())
     }
 
     pub fn pull(&mut self) -> Result<(), ProfileError> {
@@ -785,17 +813,32 @@ impl Profile {
         self.pull_with_config(&mut config)
     }
 
-    fn pull_on_due(&mut self) -> Result<(), ProfileError> {
-        let mut config = self.get_config()?;
-        let interval =
-            chrono::Duration::from_std(config.sync_interval).unwrap_or(chrono::Duration::MAX);
-        if commons::dir_exists(&self.data_dir)
-            && chrono::Utc::now().signed_duration_since(config.synced_at) < interval
-        {
+    /// Updates the copy of the profile if it is too old. If that isn't possible, for example without
+    /// a network, the old copy has to do.
+    fn pull_on_due(&self) -> Result<(), ProfileError> {
+        let has_copy = commons::dir_exists(&self.data_dir);
+        if has_copy && self.is_loaded() {
             return Ok(());
         }
-        config.decrypt()?;
-        self.pull_with_config(&mut config)
+        let mut config = self.get_config()?;
+        let synced_at = config.synced_at;
+        let interval =
+            chrono::Duration::from_std(config.sync_interval).unwrap_or(chrono::Duration::MAX);
+        if !has_copy || Utc::now().signed_duration_since(synced_at) >= interval {
+            let result = config
+                .decrypt()
+                .and_then(|()| self.pull_with_config(&mut config));
+            match result {
+                Err(error) if has_copy => notices::add(format!(
+                    "the profile {} can't be updated, so its copy from {} is used: {error}",
+                    self.name,
+                    synced_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
+                )),
+                result => result?,
+            }
+        }
+        self.set_loaded();
+        Ok(())
     }
 
     pub fn is_push_supported(&self) -> bool {
@@ -839,6 +882,7 @@ impl Profile {
     }
 
     fn get_env_manifest(&self) -> Result<EnvManifest, ProfileError> {
+        self.pull_on_due()?;
         if !commons::dir_exists(&self.data_dir) {
             return Err(ProfileError::Message(
                 "profile data directory not found".to_string(),
@@ -875,6 +919,7 @@ impl Profile {
     }
 
     pub fn get_settings(&self) -> Result<Settings, ProfileError> {
+        self.pull_on_due()?;
         let settings = match self.find_file(SETTINGS_FILE_NAMES)? {
             Some(path) => Settings::get_manifest(&path.to_string_lossy()),
             None => {
@@ -1028,27 +1073,12 @@ pub fn get(profile_name: &str) -> Result<Profile, ProfileError> {
     if !dir.exists() {
         return Err(ProfileError::PathDoesNotExist);
     }
-    let data_dir = dir.join(PROFILE_DATA_DIR_NAME);
     let profile = Profile {
         name: profile_name.to_string(),
+        data_dir: dir.join(PROFILE_DATA_DIR_NAME),
         dir,
-        data_dir,
     };
-    let loaded_key = profile.dir.to_string_lossy().into_owned();
-    let already_loaded = PROFILE_LOADED
-        .lock()
-        .expect("profile loaded cache lock")
-        .contains(&loaded_key);
-    if !already_loaded {
-        let _ = profile.get_config()?;
-        let mut profile = profile;
-        profile.pull_on_due()?;
-        PROFILE_LOADED
-            .lock()
-            .expect("profile loaded cache lock")
-            .insert(loaded_key);
-        return Ok(profile);
-    }
+    profile.get_config()?;
     Ok(profile)
 }
 
@@ -1074,6 +1104,19 @@ pub fn get_active_profile() -> Result<Profile, ProfileError> {
     }
     let profile = get(&active)?;
     Ok(profile)
+}
+
+/// The root environment of the active profile, if there are both. If it can't be read, that is an
+/// error, so that nobody goes on as if there was none.
+pub fn get_active_root() -> Result<Option<Environment>, ProfileError> {
+    // Without a folder for profiles, as in many containers, none of them can be active.
+    if !manager_config_path().is_ok_and(|path| path.is_file()) {
+        return Ok(None);
+    }
+    match get_active_profile() {
+        Err(ProfileError::NoActiveProfileSet) => Ok(None),
+        profile => profile?.get_root(),
+    }
 }
 
 pub fn delete(profile_name: &str) -> Result<(), ProfileError> {
@@ -1272,6 +1315,7 @@ mod tests {
             dir: temp.path().to_path_buf(),
             data_dir: temp.path().join("data"),
         };
+        profile.set_loaded();
         let data = &profile.data_dir;
         fs::create_dir_all(data.join(".git")).unwrap();
         fs::create_dir(data.join("shared")).unwrap();

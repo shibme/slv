@@ -747,9 +747,8 @@ fn resolve_public_keys(
     for pk_str in pubkeys {
         keys.push(PublicKey::from_string(pk_str).map_err(|e| e.to_string())?);
     }
-    let profile = profiles::get_active_profile();
     if !searches.is_empty() {
-        let profile = profile.as_ref().map_err(|e| e.to_string())?;
+        let profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
         let queries: Vec<&str> = searches.iter().map(String::as_str).collect();
         let envs = profile.search_envs(&queries).map_err(|e| e.to_string())?;
         for env in envs {
@@ -766,11 +765,12 @@ fn resolve_public_keys(
     if keys.is_empty() {
         return Err("no matching environments found".to_string());
     }
-    if root
-        && let Ok(profile) = profile
-        && let Ok(Some(root_env)) = profile.get_root()
-    {
-        keys.push(PublicKey::from_string(&root_env.public_key).map_err(|e| e.to_string())?);
+    if root {
+        let root_env = profiles::get_active_root()
+            .map_err(|error| format!("the root environment can't be read: {error}"))?;
+        if let Some(root_env) = root_env {
+            keys.push(PublicKey::from_string(&root_env.public_key).map_err(|e| e.to_string())?);
+        }
     }
     Ok(keys)
 }
