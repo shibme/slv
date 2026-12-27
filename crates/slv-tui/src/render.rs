@@ -317,11 +317,7 @@ fn colorize_help_spans(text: &str, palette: &Palette) -> Vec<(String, Style)> {
     let multi_keys = [
         "Shift+Tab",
         "Ctrl+C",
-        "Ctrl+E",
-        "Ctrl+N",
-        "Ctrl+R",
         "Ctrl+S",
-        "Ctrl+D",
         "Backspace",
         "Enter",
         "Tab",

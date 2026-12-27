@@ -1029,7 +1029,7 @@ impl App {
                 };
                 if let Some((title, env)) = top {
                     let reveal = env.as_ref().map(reveal).unwrap_or_default();
-                    return format!("{title} Environment: ↑↓ Navigate{reveal} | c: Copy field | Tab: Switch | Ctrl+N: New Environment");
+                    return format!("{title} Environment: ↑↓ Navigate{reveal} | c: Copy field | a: New environment | Tab: Switch");
                 }
                 match (&self.env_view, self.env_focus) {
                     (EnvView::List, EnvFocus::Search) => "Search Environments: Type to search (name, email, tag, public key or EDS)".to_string(),
@@ -1560,7 +1560,13 @@ impl App {
         }
     }
 
-    pub fn handle_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
+    pub fn handle_key(&mut self, mut key: ratatui::crossterm::event::KeyEvent) {
+        use ratatui::crossterm::event::KeyModifiers;
+        // Windows reports AltGr as Ctrl and Alt. Whoever types an `@` with it means just that.
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        if key.modifiers.contains(alt_gr) {
+            key.modifiers.remove(alt_gr);
+        }
         self.revealed_at = if self.keeps_revealed(key) {
             // Somebody who reads on or types is still there, so the time starts again.
             self.revealed_at.map(|_| Instant::now())
@@ -1596,6 +1602,23 @@ impl App {
         if key.code == KeyCode::F(1) {
             self.navigate(Page::Help);
             return;
+        }
+        if let KeyCode::Char(letter) = key.code
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+        {
+            let is_form = matches!(
+                self.page,
+                Page::VaultEdit | Page::VaultNew | Page::NewEnvironment
+            );
+            match letter.to_ascii_lowercase() {
+                's' if is_form => {}
+                'v' if is_form => {
+                    self.type_text(&clipboard::read().unwrap_or_default());
+                    return;
+                }
+                // `Ctrl+D` must not do what `d` does, and it is no part of a name either.
+                _ => return,
+            }
         }
         let typing = self.is_typing_focus();
         if !typing && key.code == KeyCode::Char('?') {
@@ -1643,6 +1666,27 @@ impl App {
             Page::NewEnvironment => self.handle_new_env_key(key),
             Page::System => self.handle_system_key(key),
             Page::Help => self.handle_help_key(key),
+        }
+    }
+
+    /// Puts a text into the current field of a page with a form, as if somebody had typed it.
+    pub fn type_text(&mut self, text: &str) {
+        let is_text_field = match self.page {
+            Page::VaultEdit | Page::VaultNew => {
+                let form = self.vault_form.as_ref();
+                form.is_some_and(|form| matches!(form.focus, 0 | 2))
+            }
+            Page::NewEnvironment => match self.env_wizard.step {
+                1 => self.env_wizard.metadata_focus < 3,
+                2 => self.env_wizard.provider_focus < self.env_wizard.provider_fields.len(),
+                _ => false,
+            },
+            _ => false,
+        };
+        if is_text_field {
+            for ch in text.chars().filter(|ch| !ch.is_control()) {
+                self.route_key(ratatui::crossterm::event::KeyCode::Char(ch).into());
+            }
         }
     }
 
@@ -1930,43 +1974,7 @@ impl App {
     }
 
     fn handle_vaults_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
-        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
-            let dir = self.displayed_directory();
-            self.cwd = dir;
-            self.navigate(Page::VaultNew);
-            return;
-        }
-        if ctrl
-            && self.vault_focus == 1
-            && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E'))
-        {
-            self.edit_selected_vault();
-            return;
-        }
-        if ctrl
-            && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R'))
-            && self.vault_focus == 1
-        {
-            if let Some(file) = self.selected_vault_file() {
-                let form = FormModal::new(
-                    FormKind::RenameVault,
-                    "Rename Vault",
-                    vec![FormField::text("New File Name", &file.name)],
-                )
-                .buttons(&["Cancel", "Rename"]);
-                self.show_form(form);
-            }
-            return;
-        }
-        if ctrl
-            && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D'))
-            && self.vault_focus == 1
-        {
-            self.delete_selected_vault();
-            return;
-        }
+        use ratatui::crossterm::event::KeyCode;
         if key.code == KeyCode::Tab || key.code == KeyCode::BackTab {
             self.vault_focus = if self.vault_focus == 0 { 1 } else { 0 };
             return;
@@ -2362,34 +2370,7 @@ impl App {
     }
 
     fn handle_vault_view_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
-        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && matches!(key.code, KeyCode::Char('e') | KeyCode::Char('E')) {
-            if self.vault_view_focus == 2 {
-                self.edit_selected_secret_modal();
-            } else {
-                self.open_vault_edit_page();
-            }
-            return;
-        }
-        if ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N')) {
-            if self.vault_view_focus == 2 {
-                self.add_secret_modal();
-            }
-            return;
-        }
-        if ctrl && matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
-            if self.vault_view_focus == 2 {
-                self.delete_selected_secret();
-            }
-            return;
-        }
-        if ctrl && matches!(key.code, KeyCode::Char('r') | KeyCode::Char('R')) {
-            if let Some(path) = self.vault.as_ref().map(|v| v.0.clone()) {
-                self.refresh_current_vault(&path);
-            }
-            return;
-        }
+        use ratatui::crossterm::event::KeyCode;
         if key.code == KeyCode::Tab {
             self.vault_view_focus = (self.vault_view_focus + 1) % 3;
             if self.vault_view_focus == 2 {
@@ -3126,30 +3107,7 @@ impl App {
     }
 
     fn handle_profiles_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
-        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl {
-            match key.code {
-                KeyCode::Char('n') | KeyCode::Char('N') => {
-                    self.new_profile_menu();
-                    return;
-                }
-                KeyCode::Char('d') | KeyCode::Char('D') => {
-                    self.delete_selected_profile();
-                    return;
-                }
-                KeyCode::Char('s') | KeyCode::Char('S') => {
-                    self.sync_active_profile();
-                    return;
-                }
-                KeyCode::Char('r') | KeyCode::Char('R') => {
-                    self.reload_profiles();
-                    self.set_message("Refreshed profiles");
-                    return;
-                }
-                _ => {}
-            }
-        }
+        use ratatui::crossterm::event::KeyCode;
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
                 self.profile_selected = self.profile_selected.saturating_sub(1)
@@ -3406,7 +3364,7 @@ impl App {
     }
 
     fn handle_env_search_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
-        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        use ratatui::crossterm::event::KeyCode;
         match key.code {
             KeyCode::Esc => {
                 if matches!(self.env_view, EnvView::Eds(_)) {
@@ -3420,10 +3378,7 @@ impl App {
                 self.env_query.pop();
                 self.update_env_search();
             }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {}
-            KeyCode::Char(ch)
-                if !ch.is_control() && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
+            KeyCode::Char(ch) if !ch.is_control() => {
                 self.env_query.push(ch);
                 self.update_env_search();
             }
@@ -3432,7 +3387,7 @@ impl App {
     }
 
     fn handle_envs_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
-        use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+        use ratatui::crossterm::event::KeyCode;
         if let Some(edit) = self.env_edit.as_mut() {
             match key.code {
                 KeyCode::Esc => {
@@ -3459,11 +3414,7 @@ impl App {
                 KeyCode::Enter => {
                     edit.focus = 1;
                 }
-                KeyCode::Char(ch) if edit.focus == 0 => {
-                    if !key.modifiers.contains(KeyModifiers::CONTROL) && !ch.is_control() {
-                        edit.value.push(ch);
-                    }
-                }
+                KeyCode::Char(ch) if edit.focus == 0 && !ch.is_control() => edit.value.push(ch),
                 KeyCode::Backspace if edit.focus == 0 => {
                     edit.value.pop();
                 }
@@ -3471,8 +3422,9 @@ impl App {
             }
             return;
         }
-        if key.modifiers.contains(KeyModifiers::CONTROL)
-            && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('N'))
+        // The two tables above the list have no other use for this key.
+        if matches!(self.env_focus, EnvFocus::Session | EnvFocus::SelfEnv)
+            && matches!(key.code, KeyCode::Char('a') | KeyCode::Char('A'))
         {
             self.navigate(Page::NewEnvironment);
             return;
@@ -5471,10 +5423,6 @@ Modals:
 - Ctrl+S: Save form
 - c (text viewers): Copy content to clipboard
 - x (text viewers) or Ctrl+X (forms): Show / hide secrets
-
-Legacy shortcuts:
-- Ctrl+N (new), Ctrl+E (edit), Ctrl+D (delete), Ctrl+S (save/sync),
-  Ctrl+R (refresh/rename) remain supported as aliases in most views.
 
 Appearance:
 - Subtle transition effects and semantic colors are enabled by default.

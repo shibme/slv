@@ -690,6 +690,100 @@ mod tests {
         KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL)
     }
 
+    /// The same letters without Ctrl do something, and `d` even deletes.
+    #[test]
+    fn letters_with_ctrl_do_nothing_outside_of_forms() {
+        let (mut app, dir, _) = app_with_secrets("ctrl");
+        let pages = [
+            Page::Main,
+            Page::Vaults,
+            Page::VaultView,
+            Page::Profiles,
+            Page::Environments,
+            Page::System,
+            Page::Help,
+        ];
+        app.cwd = dir.clone();
+        app.refresh_vault_browser();
+        app.vault_focus = 1;
+        for page in pages {
+            app.page = page;
+            let before = draw_text(&app, 120, 40);
+            for ch in "abdehlmnpqrstvx/?123456NEDR".chars() {
+                app.handle_key(ctrl(ch));
+                assert!(app.page == page && app.overlay.is_none(), "{page:?} {ch}");
+            }
+            assert_eq!(draw_text(&app, 120, 40), before, "{page:?}");
+        }
+        assert!(!app.should_quit);
+        app.page = Page::VaultView;
+        app.handle_key(key(KeyCode::Char('d')));
+        assert!(
+            app.overlay.is_some(),
+            "without Ctrl, it asks before it deletes"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn letters_with_ctrl_are_no_part_of_a_name() {
+        let mut app = App::new_without_splash();
+        app.navigate(Page::VaultNew);
+        app.handle_key(key(KeyCode::Char('a')));
+        for ch in "wudk".chars() {
+            app.handle_key(ctrl(ch));
+        }
+        app.type_text("pp\n-1");
+        let form = app.vault_form.as_ref().unwrap();
+        assert_eq!((&*form.name, &*form.file_name), ("app-1", "app-1.slv.yaml"));
+        // On the options, a space would change something.
+        app.handle_key(key(KeyCode::Tab));
+        app.type_text(" ");
+        let form = app.vault_form.as_ref().unwrap();
+        assert!((form.focus, form.hash, form.pq) == (1, false, true));
+
+        app.navigate(Page::NewEnvironment);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(ctrl('w'));
+        app.type_text("ci");
+        assert_eq!(app.env_wizard.name, "ci");
+        app.handle_key(ctrl('s'));
+        assert_eq!(app.env_wizard.step, 3, "Ctrl+S goes on");
+    }
+
+    #[test]
+    fn a_new_environment_can_be_made_from_every_table() {
+        for focus in [
+            app::EnvFocus::Session,
+            app::EnvFocus::SelfEnv,
+            app::EnvFocus::Results,
+        ] {
+            let mut app = App::new_without_splash();
+            app.navigate(Page::Environments);
+            app.env_focus = focus;
+            assert!(draw_text(&app, 120, 40).contains("a: New"));
+            app.handle_key(key(KeyCode::Char('a')));
+            assert_eq!(app.page, Page::NewEnvironment);
+        }
+    }
+
+    /// Windows reports AltGr as Ctrl and Alt, and many keyboards need it for `@`.
+    #[test]
+    fn characters_can_be_typed_with_alt_gr() {
+        let alt_gr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut app = App::new_without_splash();
+        app.navigate(Page::Environments);
+        app.env_focus = app::EnvFocus::Search;
+        app.handle_key(KeyEvent::new(KeyCode::Char('@'), alt_gr));
+        assert_eq!(app.env_query, "@");
+        app.navigate(Page::NewEnvironment);
+        app.handle_key(key(KeyCode::Down));
+        app.handle_key(key(KeyCode::Enter));
+        app.handle_key(KeyEvent::new(KeyCode::Char('@'), alt_gr));
+        assert!(draw_text(&app, 120, 40).contains('@'));
+    }
+
     #[test]
     fn secrets_stay_concealed_until_somebody_asks() {
         let (mut app, dir, _) = app_with_secrets("conceal");
