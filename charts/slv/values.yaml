@@ -41,6 +41,19 @@ affinity: {}
 # The tolerations to be set for SLV pods.
 tolerations: []
 
+# The security settings of SLV pods and of their container. SLV needs no privileges, so it also runs
+# in namespaces that enforce the "restricted" Pod Security Standard.
+podSecurityContext:
+  runAsNonRoot: true
+  seccompProfile:
+    type: RuntimeDefault
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop:
+      - ALL
+
 # Environment variables to be set for the SLV container.
 # Cannot override existing environment variables.
 # E.g. - name: AWS_ROLE_ARN
@@ -81,6 +94,10 @@ operator:
   volumeMounts: []
 
   webhook:
+    # Whether Kubernetes asks SLV about every vault before it accepts a change.
+    # If set to false, a vault that SLV can't open is accepted, and the reason is in its status.
+    enabled: true
+
     # If set to false, SLV automatically manages TLS certificates for the webhook.
     # If set to true, you must create the TLS certificates and configuration manually.
     disableAutomaticCertManagement: false

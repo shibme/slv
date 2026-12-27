@@ -1,32 +1,22 @@
 //! Validating admission webhook HTTPS server.
 
+use crate::certs::Certificate;
+use crate::reconcile::OwnSecrets;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper::{Request, Response};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as HttpBuilder;
+use kube::api::DynamicObject;
 use serde_json::{Value, json};
 use slv_core::crypto::SecretKey;
 use slv_core::session;
 use slv_core::vaults::Vault;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::TlsAcceptor;
-
-pub fn load_server_config_with_http2(
-    cert_dir: &str,
-    enable_http2: bool,
-) -> Result<rustls::ServerConfig, String> {
-    let cert_path = format!("{cert_dir}/tls.crt");
-    let key_path = format!("{cert_dir}/tls.key");
-    let cert_pem = std::fs::read_to_string(&cert_path).map_err(|e| e.to_string())?;
-    let key_pem = std::fs::read_to_string(&key_path).map_err(|e| e.to_string())?;
-    crate::certs::tls_server_config(&cert_pem, &key_pem, enable_http2)
-}
 
 pub fn validate_slv_object(object: &Value, secret_key: &SecretKey) -> Result<(), String> {
     let mut vault = Vault::from_value(object).map_err(|e| e.to_string())?;
@@ -35,38 +25,30 @@ pub fn validate_slv_object(object: &Value, secret_key: &SecretKey) -> Result<(),
     Ok(())
 }
 
-pub fn admission_response(review: &Value) -> Value {
-    let request = review.get("request").cloned().unwrap_or(Value::Null);
-    let uid = request
-        .get("uid")
-        .cloned()
-        .unwrap_or_else(|| Value::String(String::new()));
-    let operation = request
-        .get("operation")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_uppercase();
-    let response = if operation == "DELETE" {
-        json!({"uid": uid, "allowed": true})
-    } else {
-        match session::get_secret_key() {
-            Ok(secret_key) => {
-                let object = request.get("object").cloned().unwrap_or(Value::Null);
-                match validate_slv_object(&object, &secret_key) {
-                    Ok(()) => json!({"uid": uid, "allowed": true}),
-                    Err(err) => json!({
-                        "uid": uid,
-                        "allowed": false,
-                        "status": {"message": err}
-                    }),
-                }
-            }
-            Err(err) => json!({
-                "uid": uid,
-                "allowed": false,
-                "status": {"message": err.to_string()}
-            }),
-        }
+fn check_request(request: &Value, own_secrets: &OwnSecrets) -> Result<(), String> {
+    let operation = request["operation"].as_str().unwrap_or_default();
+    let vault = &request["object"];
+    // Kubernetes changes a vault while it deletes it. That must be possible even if nobody can open it.
+    let is_deleted = !vault["metadata"]["deletionTimestamp"].is_null();
+    if operation.eq_ignore_ascii_case("DELETE") || is_deleted {
+        return Ok(());
+    }
+    let object: DynamicObject = serde_json::from_value(vault.clone()).map_err(|e| e.to_string())?;
+    own_secrets.check(&object).map_err(|e| e.to_string())?;
+    let secret_key = session::get_secret_key().map_err(|e| e.to_string())?;
+    validate_slv_object(vault, &secret_key)
+}
+
+fn admission_response(review: &Value, own_secrets: &OwnSecrets) -> Value {
+    let request = &review["request"];
+    let uid = request["uid"].as_str().unwrap_or_default();
+    let response = match check_request(request, own_secrets) {
+        Ok(()) => json!({"uid": uid, "allowed": true}),
+        Err(reason) => json!({
+            "uid": uid,
+            "allowed": false,
+            "status": {"message": reason}
+        }),
     };
     json!({
         "apiVersion": "admission.k8s.io/v1",
@@ -77,6 +59,7 @@ pub fn admission_response(review: &Value) -> Value {
 
 async fn handle_admission_request(
     request: Request<Incoming>,
+    own_secrets: Arc<OwnSecrets>,
 ) -> Result<Response<Full<Bytes>>, Infallible> {
     let collected = match request.into_body().collect().await {
         Ok(body) => body.to_bytes(),
@@ -86,7 +69,7 @@ async fn handle_admission_request(
         }
     };
     let review: Value = serde_json::from_slice(&collected).unwrap_or(Value::Null);
-    let response = admission_response(&review);
+    let response = admission_response(&review, &own_secrets);
     let body = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
     let response = Response::builder()
         .status(200)
@@ -97,12 +80,16 @@ async fn handle_admission_request(
     Ok(response)
 }
 
-async fn handle_connection(stream: TcpStream, acceptor: TlsAcceptor) -> Result<(), String> {
+async fn handle_connection(
+    stream: TcpStream,
+    acceptor: TlsAcceptor,
+    own_secrets: Arc<OwnSecrets>,
+) -> Result<(), String> {
     let tls_stream = acceptor.accept(stream).await.map_err(|e| e.to_string())?;
     HttpBuilder::new(TokioExecutor::new())
         .serve_connection(
             TokioIo::new(tls_stream),
-            service_fn(handle_admission_request),
+            service_fn(move |request| handle_admission_request(request, own_secrets.clone())),
         )
         .await
         .map_err(|e| e.to_string())
@@ -116,83 +103,32 @@ pub fn bind_listener() -> Result<TcpListener, String> {
     TcpListener::from_std(listener).map_err(|e| e.to_string())
 }
 
+/// Answers as soon as there is a certificate, and always with the latest one.
 pub(crate) async fn serve_webhook(
     listener: TcpListener,
-    cert_dir: &str,
-    enable_http2: bool,
-    ready: Arc<AtomicBool>,
+    certificate: Certificate,
+    own_secrets: OwnSecrets,
 ) -> Result<(), String> {
-    let current: Arc<Mutex<Option<Arc<rustls::ServerConfig>>>> = Arc::new(Mutex::new(None));
-    let initial_config = loop {
-        match load_server_config_with_http2(cert_dir, enable_http2) {
-            Ok(config) => break Arc::new(config),
-            Err(error) => {
-                ready.store(false, Ordering::SeqCst);
-                eprintln!("webhook server waiting for certificate files in {cert_dir}: {error}");
-                tokio::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    };
-    *current.lock().expect("cert config lock") = Some(initial_config);
-    ready.store(true, Ordering::SeqCst);
-
-    // Periodically re-read the mounted Secret files so rotated certificates
-    // are picked up without restarting the pod, and keep readiness in sync.
-    let reload_config = current.clone();
-    let reload_ready = ready.clone();
-    let reload_dir = cert_dir.to_string();
-    let reload_task = tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(250));
-        interval.tick().await;
-        loop {
-            interval.tick().await;
-            match load_server_config_with_http2(&reload_dir, enable_http2) {
-                Ok(config) => {
-                    *reload_config.lock().expect("cert config lock") = Some(Arc::new(config));
-                    reload_ready.store(true, Ordering::SeqCst);
-                }
-                Err(error) => {
-                    reload_ready.store(false, Ordering::SeqCst);
-                    eprintln!("webhook certificate reload failed: {error}");
-                }
-            }
-        }
-    });
-
-    let result = loop {
-        let (stream, _) = match listener.accept().await {
-            Ok(pair) => pair,
-            Err(error) => break Err(format!("webhook accept failed: {error}")),
-        };
-        // Re-load on accept for immediate hot reload and readiness updates.
-        if let Ok(config) = load_server_config_with_http2(cert_dir, enable_http2) {
-            *current.lock().expect("cert config lock") = Some(Arc::new(config));
-            ready.store(true, Ordering::SeqCst);
-        }
-        let config = current.lock().expect("cert config lock").clone();
-        let Some(config) = config else {
-            ready.store(false, Ordering::SeqCst);
+    let own_secrets = Arc::new(own_secrets);
+    loop {
+        let stream = crate::accept(&listener).await?;
+        let Some(config) = certificate.borrow().clone() else {
             continue;
         };
-        let acceptor = TlsAcceptor::from(config);
+        let own_secrets = own_secrets.clone();
         tokio::spawn(async move {
-            if let Err(error) = handle_connection(stream, acceptor).await {
+            let acceptor = TlsAcceptor::from(config);
+            if let Err(error) = handle_connection(stream, acceptor, own_secrets).await {
                 eprintln!("webhook request error: {error}");
             }
         });
-    };
-    reload_task.abort();
-    result
-}
-
-#[cfg(test)]
-pub(crate) async fn serve_webhook_on(listener: TcpListener, cert_dir: &str) -> Result<(), String> {
-    serve_webhook(listener, cert_dir, false, Arc::new(AtomicBool::new(false))).await
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::certs::from_files;
     use slv_core::commons;
     use slv_core::crypto::SecretKey;
     use std::path::Path;
@@ -229,6 +165,38 @@ mod tests {
         )
         .unwrap();
         assert!(validate_slv_object(&vault_value, &ecc_sk).is_err());
+    }
+
+    async fn serve_webhook_on(listener: TcpListener, cert_dir: &str) -> Result<(), String> {
+        let own_secrets = OwnSecrets::new("slv", ["slv".to_string()]);
+        serve_webhook(listener, from_files(cert_dir, false), own_secrets).await
+    }
+
+    #[test]
+    fn a_vault_can_always_be_deleted_but_never_replace_our_own_secret() {
+        let own_secrets = OwnSecrets::new("slv", ["slv".to_string()]);
+        let check = |operation: &str, metadata: Value| {
+            let object = json!({
+                "apiVersion": "slv.sh/v1", "kind": "SLV", "metadata": metadata, "spec": {}
+            });
+            check_request(
+                &json!({"operation": operation, "object": object}),
+                &own_secrets,
+            )
+        };
+        let deleted =
+            json!({"name": "x", "namespace": "web", "deletionTimestamp": "2026-12-27T00:00:00Z"});
+        assert_eq!(check("UPDATE", deleted), Ok(()));
+        assert_eq!(check("DELETE", json!({})), Ok(()));
+        let reason = check("CREATE", json!({"name": "slv", "namespace": "slv"})).unwrap_err();
+        assert!(reason.contains("another name"), "{reason}");
+        let review = json!({"request": {"uid": "u", "operation": "CREATE", "object": {
+            "apiVersion": "slv.sh/v1", "kind": "SLV", "metadata": {"name": "slv", "namespace": "slv"}
+        }}});
+        let response = &admission_response(&review, &own_secrets)["response"];
+        assert_eq!(response["allowed"], false);
+        assert_eq!(response["uid"], "u");
+        assert_eq!(response["status"]["message"], reason);
     }
 
     async fn admission_request(
@@ -305,12 +273,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let cert_dir = dir.to_str().unwrap().to_string();
-        let ready = Arc::new(AtomicBool::new(false));
-        let ready_check = ready.clone();
-        let server =
-            tokio::spawn(
-                async move { serve_webhook(listener, &cert_dir, false, ready_check).await },
-            );
+        let server = tokio::spawn(async move { serve_webhook_on(listener, &cert_dir).await });
         let first_client = reqwest::Client::builder()
             .add_root_certificate(reqwest::Certificate::from_pem(first.ca_pem.as_bytes()).unwrap())
             .build()

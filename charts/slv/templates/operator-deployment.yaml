@@ -1,6 +1,5 @@
 {{- if eq .Values.mode "operator" }}
 {{- $webhook := .Values.operator.webhook }}
-{{- $certManagement := not $webhook.disableAutomaticCertManagement }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -12,7 +11,7 @@ metadata:
     {{- toYaml . | nindent 4 }}
     {{- end }}
 spec:
-  replicas: {{ .Values.operator.replicas | default 1 }}
+  replicas: {{ .Values.operator.replicas }}
   selector:
     matchLabels:
       app: slv-operator
@@ -29,6 +28,10 @@ spec:
       {{- end }}
     spec:
       serviceAccountName: {{ .Values.serviceAccount.name }}
+      {{- with .Values.podSecurityContext }}
+      securityContext:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -41,38 +44,33 @@ spec:
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- if or .Values.operator.volumes $certManagement }}
+      {{- with .Values.operator.volumes }}
       volumes:
-        {{- with .Values.operator.volumes }}
         {{- toYaml . | nindent 8 }}
-        {{- end }}
-        {{- if $certManagement }}
-        - name: cert
-          secret:
-            secretName: {{ $webhook.certSecretName | default "slv-webhook-server-cert" }}
-        {{- end }}
       {{- end }}
       containers:
         - name: slv
           image: {{ include "slv.image" . }}
+          {{- with .Values.securityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           startupProbe:
-            tcpSocket:
-              port: 9443
-            initialDelaySeconds: 0
+            httpGet:
+              path: /healthz
+              port: 8081
             periodSeconds: 2
             failureThreshold: 100
           livenessProbe:
             httpGet:
               path: /healthz
               port: 8081
-            initialDelaySeconds: 15
             periodSeconds: 20
           readinessProbe:
             httpGet:
               path: /readyz
               port: 8081
-            initialDelaySeconds: 5
-            periodSeconds: 10
+            periodSeconds: 5
           resources:
             {{- if $webhook.disableAutomaticCertManagement }}
             limits:
@@ -91,16 +89,9 @@ spec:
             {{- end }}
           env:
             {{- include "slv.env" . | nindent 12 }}
-          {{- if or .Values.operator.volumeMounts $certManagement }}
+          {{- with .Values.operator.volumeMounts }}
           volumeMounts:
-            {{- with .Values.operator.volumeMounts }}
             {{- toYaml . | nindent 12 }}
-            {{- end }}
-            {{- if $certManagement }}
-            - name: cert
-              mountPath: /tmp/k8s-webhook-server/serving-certs
-              readOnly: true
-            {{- end }}
           {{- end }}
           {{- if gt (int .Values.operator.replicas) 1 }}
           args:

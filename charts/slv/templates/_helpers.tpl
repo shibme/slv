@@ -24,15 +24,20 @@
 {{- if eq .Values.mode "operator" }}
 - name: SLV_MODE
   value: "k8s_operator"
+{{- $webhook := .Values.operator.webhook }}
+{{- if not $webhook.enabled }}
+- name: SLV_DISABLE_WEBHOOKS
+  value: "true"
+{{- else if $webhook.disableAutomaticCertManagement }}
 - name: SLV_DISABLE_CERT_ROTATION
-  value: {{ .Values.operator.webhook.disableAutomaticCertManagement | quote }}
-{{- if not .Values.operator.webhook.disableAutomaticCertManagement }}
+  value: "true"
+{{- else }}
 - name: SLV_WEBHOOK_SERVICE_NAME
-  value: {{ .Values.operator.webhook.serviceName | quote }}
+  value: {{ $webhook.serviceName | quote }}
 - name: SLV_WEBHOOK_VWH_NAME
-  value: {{ .Values.operator.webhook.validatingWebhookConfigName | quote }}
+  value: {{ $webhook.validatingWebhookConfigName | quote }}
 - name: SLV_WEBHOOK_SECRET_NAME
-  value: {{ .Values.operator.webhook.certSecretName | quote }}
+  value: {{ $webhook.certSecretName | quote }}
 {{- end }}
 {{- else }}
 - name: SLV_MODE
@@ -43,25 +48,15 @@
 {{- define "slv.notes" -}}
 SLV Install Successful (mode: {{ .Values.mode }}).
 
-{{- if and (empty .Values.k8sSecret) (empty .Values.secretBinding) }}
-WARNING: You have not set the value for ".Values.secretBinding" or ".Values.k8sSecret".
-SLV will now look for a secret named "slv" in the "{{ .Release.Namespace }}" namespace.
-If a secret is not found, SLV will not run as expected and return an error.
+{{ if .Values.secretBinding -}}
+SLV opens vaults with the environment in the value "secretBinding".
+{{- else -}}
+{{- $secret := .Values.k8sSecret | default "slv" -}}
+SLV opens vaults with the environment in the secret "{{ $secret }}" of the namespace "{{ .Release.Namespace }}".
+If this secret doesn't exist yet, create it now:
 
-Ensure that you have set at least one of the following
-- secret key for the environment (under key "SecretKey")
-- secret binding for the environment (under key "SecretBinding"),
-under the secret name "slv"
-in namespace "{{ .Release.Namespace }}"
-{{- end -}}
+  kubectl create secret generic {{ $secret }} -n {{ .Release.Namespace }} --from-literal=SecretKey=SLV_ESK_...
 
-{{- if ne .Values.k8sSecret "" }}
-SLV will get the environment secret key/binding from a preloaded kubernetes secret.
-
-Ensure that you have set at least one of the following
-- secret binding for the environment (under key "SecretBinding"),
-- secret key for the environment (under key "SecretKey")
-under the secret name "{{ .Values.k8sSecret }}"
-in namespace "{{ .Release.Namespace }}"
+A binding belongs under the key "SecretBinding" instead of "SecretKey".
 {{- end }}
 {{- end -}}

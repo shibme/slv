@@ -13,7 +13,7 @@ spec:
   schedule: {{ .Values.cronjob.schedule | quote }}
   jobTemplate:
     spec:
-      ttlSecondsAfterFinished: {{ .Values.cronjob.ttlSecondsAfterFinished | default 3600 }}
+      ttlSecondsAfterFinished: {{ .Values.cronjob.ttlSecondsAfterFinished }}
       template:
         metadata:
           name: {{ .Values.cronjob.name | default "slv-cronjob" }}
@@ -28,6 +28,10 @@ spec:
           {{- end }}
         spec:
           serviceAccountName: {{ .Values.serviceAccount.name }}
+          {{- with .Values.podSecurityContext }}
+          securityContext:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
           {{- with .Values.nodeSelector }}
           nodeSelector:
             {{- toYaml . | nindent 12 }}
@@ -43,10 +47,14 @@ spec:
           containers:
             - name: slv
               image: {{ include "slv.image" . }}
+              {{- with .Values.securityContext }}
+              securityContext:
+                {{- toYaml . | nindent 16 }}
+              {{- end }}
               resources:
                 {{- toYaml .Values.cronjob.resource | nindent 16 }}
               env:
                 {{- include "slv.env" . | nindent 16 }}
           restartPolicy: Never
-      backoffLimit: {{ .Values.cronjob.backoffLimit | default 4 }}
+      backoffLimit: {{ .Values.cronjob.backoffLimit }}
 {{- end }}

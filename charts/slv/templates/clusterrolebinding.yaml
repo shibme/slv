@@ -12,7 +12,8 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
 {{- if eq .Values.mode "operator" }}
 {{- $webhook := .Values.operator.webhook }}
-{{- if or (not $webhook.disableAutomaticCertManagement) (gt (int .Values.operator.replicas) 1) }}
+{{- $certManagement := and $webhook.enabled (not $webhook.disableAutomaticCertManagement) }}
+{{- if or $certManagement (gt (int .Values.operator.replicas) 1) }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

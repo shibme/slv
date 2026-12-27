@@ -123,7 +123,8 @@ impl Session {
 
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
-fn slv_k8s_secret() -> String {
+/// The secret in the cluster that holds the key or the binding of its environment.
+pub fn get_k8s_secret_name() -> String {
     match std::env::var("SLV_K8S_ENV_SECRET") {
         Ok(value) if !value.is_empty() => value,
         _ => config::APP_NAME_LOWERCASE.to_string(),
@@ -159,7 +160,7 @@ fn initialize_session_with(
     }
     if session.secret_key.is_none()
         && in_cluster
-        && let Ok(key) = get_secret_key_for_in_cluster()
+        && let Ok(key) = get_secret_key_from_k8s()
     {
         session.secret_key = Some(key);
     }
@@ -270,7 +271,8 @@ fn extract_secret_key_from_secret(
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(value_str)
             .unwrap_or_else(|_| value_str.as_bytes().to_vec());
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        // A key from a file often ends with a new line.
+        let text = String::from_utf8_lossy(&bytes).trim().to_string();
         if lower == "secretkey" || lower == "secret_key" {
             let key = SecretKey::from_string(&text)?;
             return Ok(Some(key));
@@ -331,12 +333,13 @@ async fn get_config_map_json(
     }
 }
 
-async fn get_secret_key_for_in_cluster_async() -> Result<SecretKey, SessionError> {
+async fn get_secret_key_from_k8s_async() -> Result<SecretKey, SessionError> {
     let client = kube_client().await?;
     let namespace = get_k8s_namespace();
-    let secret_name = slv_k8s_secret();
-    if let Some(secret) = get_secret_json(&client, &namespace, &secret_name).await?
-        && let Some(key) = extract_secret_key_from_secret(&secret)?
+    let secret_name = get_k8s_secret_name();
+    let secret = get_secret_json(&client, &namespace, &secret_name).await?;
+    if let Some(secret) = &secret
+        && let Some(key) = extract_secret_key_from_secret(secret)?
     {
         return Ok(key);
     }
@@ -345,11 +348,16 @@ async fn get_secret_key_for_in_cluster_async() -> Result<SecretKey, SessionError
     {
         return Ok(key);
     }
-    Err(SessionError::Message("secret key not found".to_string()))
+    Err(SessionError::Message(match secret {
+        Some(_) => format!(
+            "the secret {secret_name} in the namespace {namespace} has neither SecretKey nor SecretBinding"
+        ),
+        None => format!("there is no secret {secret_name} in the namespace {namespace}"),
+    }))
 }
 
-fn get_secret_key_for_in_cluster() -> Result<SecretKey, SessionError> {
-    block_on(get_secret_key_for_in_cluster_async())
+pub fn get_secret_key_from_k8s() -> Result<SecretKey, SessionError> {
+    block_on(get_secret_key_from_k8s_async())
 }
 
 async fn put_public_key_to_config_map_for(

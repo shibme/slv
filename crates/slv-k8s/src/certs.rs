@@ -1,12 +1,17 @@
 //! Automatic TLS certificate generation/rotation for the admission webhook.
 
+use crate::reconcile::explain;
+use crate::{env_duration, env_or_default};
 use base64::Engine;
 use chrono::{DateTime, Utc};
+use futures::StreamExt;
 use k8s_openapi::ByteString;
 use k8s_openapi::api::core::v1::Secret;
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::Client;
 use kube::api::{Api, ApiResource, DynamicObject, Patch, PatchParams, PostParams};
+use kube::runtime::WatchStreamExt;
+use kube::runtime::watcher::{self, Event, watcher};
 use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, PKCS_RSA_SHA256, RsaKeySize,
@@ -14,20 +19,27 @@ use rcgen::{
 use rsa::PrivateKey;
 use rsa::pkcs1::EncodeRsaPrivateKey;
 use rsa::pkcs8::{DecodePrivateKey, LineEnding};
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::pem::PemObject;
-use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
+use tokio::sync::{Notify, watch};
+use tokio::time::Instant;
 
 pub const CA_CERT_KEY: &str = "ca.crt";
 pub const CA_KEY_KEY: &str = "ca.key";
 pub const TLS_CERT_KEY: &str = "tls.crt";
 pub const TLS_KEY_KEY: &str = "tls.key";
-const CERT_EXPIRY_ANNOTATION: &str = "slv.sh/cert-expiry";
+/// How long Kubernetes accepts the previous authority after a change. All replicas have the new
+/// certificate within moments, unless one of them has just lost its connection.
+const KEEP_PREVIOUS: Duration = Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 pub struct CertMaterial {
@@ -35,7 +47,6 @@ pub struct CertMaterial {
     pub ca_key_pem: String,
     pub cert_pem: String,
     pub key_pem: String,
-    pub expiry: DateTime<Utc>,
 }
 
 fn rcgen_time(dt: DateTime<Utc>) -> OffsetDateTime {
@@ -62,7 +73,7 @@ fn generate_server_material(
     server_key: &KeyPair,
     issuer: &Issuer<'_, &KeyPair>,
     server_validity: Duration,
-) -> Result<(String, DateTime<Utc>), String> {
+) -> Result<String, String> {
     let now = Utc::now();
     let mut server_params =
         CertificateParams::new(vec![dns_name.to_string()]).map_err(|e| e.to_string())?;
@@ -80,7 +91,7 @@ fn generate_server_material(
     let server_cert = server_params
         .signed_by(server_key, issuer)
         .map_err(|e| e.to_string())?;
-    Ok((server_cert.pem(), server_expiry))
+    Ok(server_cert.pem())
 }
 
 pub fn generate(
@@ -115,14 +126,12 @@ pub fn generate(
 
     let server_key = generate_rsa_key()?;
     let server_key_pem = rsa_key_to_pkcs1_pem(&server_key)?;
-    let (cert_pem, server_expiry) =
-        generate_server_material(dns_name, &server_key, &issuer, server_validity)?;
+    let cert_pem = generate_server_material(dns_name, &server_key, &issuer, server_validity)?;
     Ok(CertMaterial {
         ca_pem: ca_cert.pem(),
         ca_key_pem,
         cert_pem,
         key_pem: server_key_pem,
-        expiry: server_expiry,
     })
 }
 
@@ -135,51 +144,13 @@ fn rotate_server_material(
     let issuer = Issuer::from_ca_cert_pem(&existing.ca_pem, &ca_key).map_err(|e| e.to_string())?;
     let server_key = generate_rsa_key()?;
     let server_key_pem = rsa_key_to_pkcs1_pem(&server_key)?;
-    let (cert_pem, expiry) =
-        generate_server_material(dns_name, &server_key, &issuer, server_validity)?;
+    let cert_pem = generate_server_material(dns_name, &server_key, &issuer, server_validity)?;
     Ok(CertMaterial {
         ca_pem: existing.ca_pem.clone(),
         ca_key_pem: existing.ca_key_pem.clone(),
         cert_pem,
         key_pem: server_key_pem,
-        expiry,
     })
-}
-
-fn write_if_changed(path: &str, content: &str) -> std::io::Result<()> {
-    if fs::read(path).ok().as_deref() == Some(content.as_bytes()) {
-        return Ok(());
-    }
-    let tmp = format!("{path}.tmp-{}", std::process::id());
-    fs::write(&tmp, content)?;
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
-}
-
-/// Best-effort sync of certificate files into `cert_dir`. In Kubernetes the
-/// chart mounts the cert Secret read-only, so writes fail with EROFS and the
-/// kubelet projects the updated Secret instead. Local/test directories are
-/// writable and receive the files immediately.
-fn write_cert_files(cert_dir: &str, material: &CertMaterial) -> Result<(), String> {
-    fs::create_dir_all(cert_dir).map_err(|e| e.to_string())?;
-    write_if_changed(&format!("{cert_dir}/{CA_CERT_KEY}"), &material.ca_pem)
-        .map_err(|e| e.to_string())?;
-    write_if_changed(&format!("{cert_dir}/{CA_KEY_KEY}"), &material.ca_key_pem)
-        .map_err(|e| e.to_string())?;
-    write_if_changed(&format!("{cert_dir}/{TLS_CERT_KEY}"), &material.cert_pem)
-        .map_err(|e| e.to_string())?;
-    write_if_changed(&format!("{cert_dir}/{TLS_KEY_KEY}"), &material.key_pem)
-        .map_err(|e| e.to_string())?;
-    Ok(())
-}
-
-fn sync_cert_files_best_effort(cert_dir: &str, material: &CertMaterial) {
-    if let Err(error) = write_cert_files(cert_dir, material) {
-        eprintln!(
-            "unable to write certificate files in {cert_dir} (relying on Secret mount): {error}"
-        );
-    }
 }
 
 /// Build a rustls server configuration from PEM cert/key bytes.
@@ -222,37 +193,57 @@ fn webhook_config_api(client: &Client) -> Api<DynamicObject> {
     Api::all_with(client.clone(), &resource)
 }
 
-pub async fn patch_webhook_ca_bundle(
+/// The authorities that Kubernetes accepts. After a change, the previous ones can stay for a while,
+/// because not all replicas have received the new certificate yet.
+fn ca_bundle(current: &str, ca_pem: &str, keep_previous: bool) -> String {
+    const END: &str = "-----END CERTIFICATE-----";
+    let now = Utc::now();
+    let previous = current
+        .split_inclusive(END)
+        .map(str::trim)
+        .filter(|pem| pem.ends_with(END) && *pem != ca_pem.trim())
+        .filter(|pem| certificate_not_after(pem).is_some_and(|expiry| expiry > now))
+        .take(if keep_previous { 3 } else { 0 });
+    std::iter::once(ca_pem.trim())
+        .chain(previous)
+        .map(|pem| format!("{pem}\n"))
+        .collect()
+}
+
+async fn patch_webhook_ca_bundle(
     client: &Client,
     vwh_name: &str,
     ca_pem: &str,
+    keep_previous: bool,
 ) -> Result<(), String> {
     let api = webhook_config_api(client);
-    let Some(mut config) = api.get_opt(vwh_name).await.map_err(|e| e.to_string())? else {
+    let Some(mut config) = api.get_opt(vwh_name).await.map_err(|e| explain(&e))? else {
         return Ok(());
     };
-    let ca_b64 = base64::engine::general_purpose::STANDARD.encode(ca_pem.as_bytes());
-    if let Some(webhooks) = config
-        .data
-        .get_mut("webhooks")
-        .and_then(Value::as_array_mut)
-    {
-        for webhook in webhooks {
-            if let Some(client_config) = webhook.get_mut("clientConfig") {
-                client_config["caBundle"] = Value::String(ca_b64.clone());
-            }
+    let Some(webhooks) = config.data["webhooks"].as_array_mut() else {
+        return Ok(());
+    };
+    let base64 = base64::engine::general_purpose::STANDARD;
+    let mut changed = false;
+    for webhook in webhooks {
+        let client_config = &mut webhook["clientConfig"];
+        let current = client_config["caBundle"].as_str().unwrap_or_default();
+        let current = String::from_utf8(base64.decode(current).unwrap_or_default());
+        let current = current.unwrap_or_default();
+        let bundle = ca_bundle(&current, ca_pem, keep_previous);
+        if bundle != current {
+            client_config["caBundle"] = Value::String(base64.encode(bundle));
+            changed = true;
         }
-    } else {
+    }
+    if !changed {
         return Ok(());
     }
-    api.patch(
-        vwh_name,
-        &PatchParams::default(),
-        &Patch::Merge(json!({"webhooks": config.data["webhooks"]})),
-    )
-    .await
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    let patch = Patch::Merge(json!({"webhooks": config.data["webhooks"]}));
+    api.patch(vwh_name, &PatchParams::default(), &patch)
+        .await
+        .map(|_| ())
+        .map_err(|e| explain(&e))
 }
 
 fn expires_before_lookahead(pem: &str, now: DateTime<Utc>, lookahead: Duration) -> bool {
@@ -260,6 +251,26 @@ fn expires_before_lookahead(pem: &str, now: DateTime<Utc>, lookahead: Duration) 
         return true;
     };
     expiry - now <= chrono::Duration::from_std(lookahead).unwrap_or_default()
+}
+
+/// Checks a certificate like Kubernetes does: its key, its authority, its time and its name.
+fn is_accepted(material: &CertMaterial, dns_name: &str) -> bool {
+    let check = || {
+        tls_server_config(&material.cert_pem, &material.key_pem, false).ok()?;
+        let mut roots = rustls::RootCertStore::empty();
+        let authority = CertificateDer::from_pem_slice(material.ca_pem.as_bytes()).ok()?;
+        roots.add(authority).ok()?;
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let verifier = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider)
+            .build()
+            .ok()?;
+        let certificate = CertificateDer::from_pem_slice(material.cert_pem.as_bytes()).ok()?;
+        let name = ServerName::try_from(dns_name).ok()?;
+        verifier
+            .verify_server_cert(&certificate, &[], &name, &[], UnixTime::now())
+            .ok()
+    };
+    check().is_some()
 }
 
 fn material_data(material: &CertMaterial) -> BTreeMap<String, ByteString> {
@@ -283,94 +294,218 @@ fn material_data(material: &CertMaterial) -> BTreeMap<String, ByteString> {
     ])
 }
 
-#[allow(clippy::too_many_arguments)]
-pub async fn ensure_cert_secret(
-    client: &Client,
-    namespace: &str,
-    secret_name: &str,
-    vwh_name: &str,
-    dns_name: &str,
-    ca_name: &str,
-    ca_org: &str,
+/// The certificate that the server uses now. There is none in the beginning.
+pub(crate) type Certificate = watch::Receiver<Option<Arc<rustls::ServerConfig>>>;
+
+/// Reads a certificate that somebody else takes care of. Kubernetes changes the files when it is renewed.
+pub(crate) fn from_files(cert_dir: &str, enable_http2: bool) -> Certificate {
+    let (sender, certificate) = watch::channel(None);
+    let cert_dir = cert_dir.to_string();
+    tokio::spawn(async move {
+        let (mut current, mut problem) = (None, String::new());
+        while !sender.is_closed() {
+            let read = |name: &str| fs::read_to_string(format!("{cert_dir}/{name}"));
+            let files = read(TLS_CERT_KEY).and_then(|cert| Ok((cert, read(TLS_KEY_KEY)?)));
+            let config = match files {
+                Ok(files) if current.as_ref() == Some(&files) => Ok(None),
+                Ok(files) => tls_server_config(&files.0, &files.1, enable_http2).map(|config| {
+                    current = Some(files);
+                    Some(config)
+                }),
+                Err(error) => Err(error.to_string()),
+            };
+            match config {
+                Ok(config) => {
+                    problem.clear();
+                    if let Some(config) = config {
+                        let _ = sender.send(Some(Arc::new(config)));
+                    }
+                }
+                Err(error) if error != problem => {
+                    eprintln!("webhook certificate in {cert_dir}: {error}");
+                    problem = error;
+                }
+                Err(_) => {}
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    });
+    certificate
+}
+
+/// The certificate for the check of vaults, and all about its renewal.
+pub(crate) struct Rotation {
+    client: Client,
+    namespace: String,
+    pub(crate) secret_name: String,
+    pub(crate) cert_dir: String,
+    webhook_config_name: String,
+    dns_name: String,
+    ca_name: String,
+    ca_org: String,
     ca_validity: Duration,
     server_validity: Duration,
     lookahead: Duration,
-    cert_dir: &str,
-) -> Result<CertMaterial, String> {
-    let secrets: Api<Secret> = Api::namespaced(client.clone(), namespace);
-    let mut existing_secret = secrets
-        .get_opt(secret_name)
-        .await
-        .map_err(|e| e.to_string())?;
-    let existing_material = existing_secret.as_ref().and_then(material_from_secret);
-    let now = Utc::now();
+    check_frequency: Duration,
+    /// Somebody has deleted the certificate.
+    missing: Arc<Notify>,
+}
 
-    let (material, reused) = if let Some(existing) = existing_material {
-        let ca_valid = !expires_before_lookahead(&existing.ca_pem, now, lookahead);
-        let server_valid =
-            existing.expiry - now > chrono::Duration::from_std(lookahead).unwrap_or_default();
-        let key_pair_valid =
-            tls_server_config(&existing.cert_pem, &existing.key_pem, false).is_ok();
-        if ca_valid && server_valid && key_pair_valid {
-            (existing, true)
-        } else if ca_valid && key_pair_valid {
-            match rotate_server_material(dns_name, &existing, server_validity) {
-                Ok(rotated) => (rotated, false),
-                Err(error) => {
-                    eprintln!(
-                        "existing CA cannot sign a rotated webhook certificate; rotating CA as well: {error}"
-                    );
-                    (
-                        generate(dns_name, ca_name, ca_org, ca_validity, server_validity)?,
-                        false,
-                    )
-                }
-            }
-        } else {
-            (
-                generate(dns_name, ca_name, ca_org, ca_validity, server_validity)?,
-                false,
-            )
+impl Rotation {
+    pub(crate) fn from_env(client: &Client, namespace: &str) -> Self {
+        let text = |name: &str, default: &str| env_or_default(name, default);
+        let hours =
+            |name: &str, default: u64| env_duration(name, Duration::from_secs(default * 60 * 60));
+        let service = text("SLV_WEBHOOK_SERVICE_NAME", "slv-webhook-service");
+        Self {
+            client: client.clone(),
+            namespace: namespace.to_string(),
+            secret_name: text("SLV_WEBHOOK_SECRET_NAME", "slv-webhook-server-cert"),
+            cert_dir: text(
+                "SLV_WEBHOOK_CERT_DIR",
+                "/tmp/k8s-webhook-server/serving-certs",
+            ),
+            webhook_config_name: text("SLV_WEBHOOK_VWH_NAME", "slv-operator-validating-webhook"),
+            dns_name: format!("{service}.{namespace}.svc"),
+            ca_name: text("SLV_WEBHOOK_CA_NAME", "slv-webhook-ca"),
+            ca_org: text("SLV_WEBHOOK_CA_ORG", "slv"),
+            ca_validity: hours("SLV_CA_CERT_DURATION", 3 * 365 * 24),
+            server_validity: hours("SLV_SERVER_CERT_DURATION", 365 * 24),
+            lookahead: hours("SLV_LOOKAHEAD_INTERVAL", 7 * 24),
+            check_frequency: hours("SLV_ROTATION_CHECK_FREQUENCY", 24),
+            missing: Arc::default(),
         }
-    } else {
-        (
-            generate(dns_name, ca_name, ca_org, ca_validity, server_validity)?,
-            false,
-        )
-    };
+    }
 
-    if !reused {
-        if let Some(secret) = existing_secret.as_mut() {
-            let data = secret.data.get_or_insert_with(BTreeMap::new);
-            for (key, value) in material_data(&material) {
-                data.insert(key, value);
+    /// The certificate in the cluster, and each new one at once. If its secret was mounted as a file,
+    /// Kubernetes could take more than a minute to update that, and refuse all vaults until then.
+    pub(crate) fn follow(&self, enable_http2: bool) -> Certificate {
+        let (sender, certificate) = watch::channel(None);
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let only_this_one = format!("metadata.name={}", self.secret_name);
+        let only_this_one = watcher::Config::default().fields(&only_this_one);
+        let missing = self.missing.clone();
+        tokio::spawn(async move {
+            let mut events = pin!(watcher(secrets, only_this_one).default_backoff());
+            while let Some(event) = events.next().await {
+                let material = match event {
+                    Ok(Event::Apply(secret) | Event::InitApply(secret)) => {
+                        Ok(material_from_secret(&secret))
+                    }
+                    Ok(Event::Delete(_)) => Ok(None),
+                    Ok(Event::Init | Event::InitDone) => continue,
+                    Err(error) => Err(error.to_string()),
+                };
+                let config = match material {
+                    Ok(Some(new)) => tls_server_config(&new.cert_pem, &new.key_pem, enable_http2),
+                    // The leader makes a new one. Until then, the last one is good enough.
+                    Ok(None) => {
+                        missing.notify_one();
+                        continue;
+                    }
+                    Err(error) => Err(error),
+                };
+                match config {
+                    Ok(config) => sender.send_replace(Some(Arc::new(config))),
+                    Err(error) => {
+                        eprintln!("webhook certificate: {error}");
+                        continue;
+                    }
+                };
             }
+        });
+        certificate
+    }
+
+    /// Makes sure that there is a valid certificate, again and again.
+    pub(crate) async fn keep_fresh(&self) {
+        let mut renewed: Option<Instant> = None;
+        loop {
+            let is_recent = renewed.is_some_and(|at| at.elapsed() < KEEP_PREVIOUS);
+            let pause = match self.ensure(is_recent).await {
+                Ok(true) => {
+                    println!("renewed the webhook certificate");
+                    renewed = Some(Instant::now());
+                    self.check_frequency
+                }
+                Ok(false) => self.check_frequency,
+                Err(error) => {
+                    eprintln!("certificate rotation failed: {error}");
+                    Duration::from_secs(5)
+                }
+            };
+            tokio::select! {
+                () = tokio::time::sleep(pause) => {}
+                () = self.missing.notified() => {}
+            }
+        }
+    }
+
+    fn generate(&self) -> Result<CertMaterial, String> {
+        generate(
+            &self.dns_name,
+            &self.ca_name,
+            &self.ca_org,
+            self.ca_validity,
+            self.server_validity,
+        )
+    }
+
+    /// The material that should be in use now. `None` if it is the existing one.
+    fn renew(&self, existing: Option<&CertMaterial>) -> Result<Option<CertMaterial>, String> {
+        let is_fresh = |pem: &str| !expires_before_lookahead(pem, Utc::now(), self.lookahead);
+        let Some(existing) = existing.filter(|existing| is_fresh(&existing.ca_pem)) else {
+            return self.generate().map(Some);
+        };
+        if is_fresh(&existing.cert_pem) && is_accepted(existing, &self.dns_name) {
+            return Ok(None);
+        }
+        match rotate_server_material(&self.dns_name, existing, self.server_validity) {
+            Ok(rotated) if is_accepted(&rotated, &self.dns_name) => Ok(Some(rotated)),
+            _ => self.generate().map(Some),
+        }
+    }
+
+    /// Returns whether the certificate was renewed. With `keep_previous`, Kubernetes still accepts the
+    /// authority before the current one.
+    async fn ensure(&self, keep_previous: bool) -> Result<bool, String> {
+        let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
+        let secret = secrets.get_opt(&self.secret_name).await;
+        let mut secret = secret.map_err(|e| explain(&e))?;
+        let existing = secret.as_ref().and_then(material_from_secret);
+        let Some(material) = self.renew(existing.as_ref())? else {
+            let existing = existing.ok_or("no webhook certificate")?;
+            self.announce(&existing, keep_previous).await?;
+            return Ok(false);
+        };
+        // Kubernetes has to know the new authority before anybody uses a certificate of it.
+        self.announce(&material, true).await?;
+        let params = PostParams::default();
+        let result = if let Some(secret) = secret.as_mut() {
             // Preserve existing metadata, resourceVersion, and Secret type so
             // upgrades match Go cert-controller's in-place update semantics.
-            secrets
-                .replace(secret_name, &PostParams::default(), secret)
-                .await
-                .map_err(|e| e.to_string())?;
+            let data = secret.data.get_or_insert_with(BTreeMap::new);
+            data.extend(material_data(&material));
+            secrets.replace(&self.secret_name, &params, secret).await
         } else {
             let secret = Secret {
                 metadata: ObjectMeta {
-                    name: Some(secret_name.to_string()),
-                    namespace: Some(namespace.to_string()),
+                    name: Some(self.secret_name.clone()),
+                    namespace: Some(self.namespace.clone()),
                     ..Default::default()
                 },
                 data: Some(material_data(&material)),
                 ..Default::default()
             };
-            secrets
-                .create(&PostParams::default(), &secret)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+            secrets.create(&params, &secret).await
+        };
+        result.map(|_| true).map_err(|e| explain(&e))
     }
 
-    sync_cert_files_best_effort(cert_dir, &material);
-    patch_webhook_ca_bundle(client, vwh_name, &material.ca_pem).await?;
-    Ok(material)
+    async fn announce(&self, material: &CertMaterial, keep_previous: bool) -> Result<(), String> {
+        let config = &self.webhook_config_name;
+        patch_webhook_ca_bundle(&self.client, config, &material.ca_pem, keep_previous).await
+    }
 }
 
 fn read_der_tlv(data: &[u8], offset: usize) -> Option<(u8, &[u8], usize)> {
@@ -448,32 +583,181 @@ pub fn certificate_not_after(pem: &str) -> Option<DateTime<Utc>> {
 
 fn material_from_secret(secret: &Secret) -> Option<CertMaterial> {
     let data = secret.data.as_ref()?;
-    let ca_pem = String::from_utf8(data.get(CA_CERT_KEY)?.0.clone()).ok()?;
-    let ca_key_pem = String::from_utf8(data.get(CA_KEY_KEY)?.0.clone()).ok()?;
-    let cert_pem = String::from_utf8(data.get(TLS_CERT_KEY)?.0.clone()).ok()?;
-    let key_pem = String::from_utf8(data.get(TLS_KEY_KEY)?.0.clone()).ok()?;
-    let annotation_expiry = secret
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(CERT_EXPIRY_ANNOTATION))
-        .and_then(|v| DateTime::parse_from_rfc3339(v).ok())
-        .map(|dt| dt.with_timezone(&Utc));
-    let expiry = certificate_not_after(&cert_pem)
-        .or(annotation_expiry)
-        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+    let text = |key: &str| String::from_utf8(data.get(key)?.0.clone()).ok();
     Some(CertMaterial {
-        ca_pem,
-        ca_key_pem,
-        cert_pem,
-        key_pem,
-        expiry,
+        ca_pem: text(CA_CERT_KEY)?,
+        ca_key_pem: text(CA_KEY_KEY)?,
+        cert_pem: text(TLS_CERT_KEY)?,
+        key_pem: text(TLS_KEY_KEY)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{MockKubernetes, Request, mock_kubernetes, sent_body};
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn material(server_validity: Duration) -> CertMaterial {
+        let dns_name = "slv-webhook-service.slv.svc";
+        generate(
+            dns_name,
+            "slv-webhook-ca",
+            "slv",
+            1000 * HOUR,
+            server_validity,
+        )
+        .unwrap()
+    }
+
+    /// A cluster with a certificate secret like that of the Go operator
+    async fn cluster(material: &CertMaterial) -> (MockKubernetes, Rotation) {
+        let secret = Secret {
+            metadata: ObjectMeta {
+                name: Some("slv-webhook-server-cert".to_string()),
+                resource_version: Some("4".to_string()),
+                labels: Some(BTreeMap::from([("keep".to_string(), "me".to_string())])),
+                ..Default::default()
+            },
+            type_: Some("Opaque".to_string()),
+            data: Some(material_data(material)),
+            ..Default::default()
+        };
+        let secret = json!(secret).to_string();
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let config = json!({
+            "apiVersion": "admissionregistration.k8s.io/v1",
+            "kind": "ValidatingWebhookConfiguration",
+            "metadata": {"name": "slv-operator-validating-webhook"},
+            "webhooks": [{"name": "validate.slv.sh", "clientConfig": {
+                "service": {"name": "slv-webhook-service", "namespace": "slv"},
+                "caBundle": base64.encode(&material.ca_pem)
+            }}]
+        })
+        .to_string();
+        let kubernetes = mock_kubernetes(move |request| {
+            let answer = match request.method.as_str() {
+                "PUT" => &request.body,
+                _ if request.path.contains("/validatingwebhookconfigurations/") => &config,
+                _ => &secret,
+            };
+            (200, answer.clone())
+        })
+        .await;
+        let mut rotation = Rotation::from_env(&kubernetes.client, "slv");
+        rotation.lookahead = 10 * HOUR;
+        (kubernetes, rotation)
+    }
+
+    fn sent<'a>(requests: &'a [Request], method: &str) -> Option<&'a Request> {
+        requests.iter().find(|request| request.method == method)
+    }
+
+    fn announced(request: &Request) -> String {
+        let bundle = &sent_body(request)["webhooks"][0]["clientConfig"]["caBundle"];
+        let base64 = base64::engine::general_purpose::STANDARD;
+        String::from_utf8(base64.decode(bundle.as_str().unwrap()).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_valid_certificate_stays() {
+        let existing = material(100 * HOUR);
+        let (kubernetes, rotation) = cluster(&existing).await;
+        assert_eq!(rotation.ensure(false).await, Ok(false));
+        let requests = kubernetes.requests();
+        assert!(requests.iter().all(|r| r.method == "GET"), "{requests:?}");
+    }
+
+    #[tokio::test]
+    async fn an_old_certificate_is_renewed_in_place() {
+        let existing = material(HOUR);
+        let (kubernetes, rotation) = cluster(&existing).await;
+        assert_eq!(rotation.ensure(false).await, Ok(true));
+        let requests = kubernetes.requests();
+        assert!(
+            sent(&requests, "PATCH").is_none(),
+            "nothing new to announce"
+        );
+        let secret = sent_body(sent(&requests, "PUT").unwrap());
+        assert_eq!(secret["type"], "Opaque");
+        assert_eq!(secret["metadata"]["labels"]["keep"], "me");
+        assert_eq!(secret["metadata"]["resourceVersion"], "4");
+        let renewed = material_from_secret(&serde_json::from_value(secret).unwrap()).unwrap();
+        assert_eq!(renewed.ca_pem, existing.ca_pem);
+        assert_eq!(renewed.ca_key_pem, existing.ca_key_pem);
+        assert_ne!(renewed.cert_pem, existing.cert_pem);
+        assert!(tls_server_config(&renewed.cert_pem, &renewed.key_pem, false).is_ok());
+    }
+
+    #[tokio::test]
+    async fn a_new_authority_is_announced_before_it_is_used() {
+        let existing = material(HOUR);
+        let (kubernetes, mut rotation) = cluster(&existing).await;
+        rotation.lookahead = 2000 * HOUR;
+        assert_eq!(rotation.ensure(false).await, Ok(true));
+        let requests = kubernetes.requests();
+        let position = |method: &str| requests.iter().position(|r| r.method == method).unwrap();
+        assert!(position("PATCH") < position("PUT"));
+        let secret = sent_body(sent(&requests, "PUT").unwrap());
+        let renewed = material_from_secret(&serde_json::from_value(secret).unwrap()).unwrap();
+        assert_ne!(renewed.ca_pem, existing.ca_pem);
+        let bundle = announced(sent(&requests, "PATCH").unwrap());
+        assert!(bundle.contains(renewed.ca_pem.trim()));
+        assert!(bundle.contains(existing.ca_pem.trim()));
+    }
+
+    #[test]
+    fn a_certificate_has_to_fit() {
+        let good = material(100 * HOUR);
+        let name = "slv-webhook-service.slv.svc";
+        assert!(is_accepted(&good, name));
+        assert!(!is_accepted(&good, "another-service.slv.svc"));
+        let other = material(100 * HOUR);
+        let other_key = CertMaterial {
+            key_pem: other.key_pem.clone(),
+            ..good.clone()
+        };
+        assert!(!is_accepted(&other_key, name));
+        let other_authority = CertMaterial {
+            ca_pem: other.ca_pem.clone(),
+            ..good.clone()
+        };
+        assert!(!is_accepted(&other_authority, name));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_that_does_not_fit_is_replaced() {
+        let existing = material(100 * HOUR);
+        let (_, mut rotation) = cluster(&existing).await;
+        assert!(rotation.renew(Some(&existing)).unwrap().is_none());
+
+        rotation.dns_name = "another-service.slv.svc".to_string();
+        let renewed = rotation.renew(Some(&existing)).unwrap().unwrap();
+        assert!(is_accepted(&renewed, "another-service.slv.svc"));
+        assert_eq!(renewed.ca_pem, existing.ca_pem, "the authority still fits");
+
+        let mut broken = existing.clone();
+        broken.ca_key_pem = material(HOUR).ca_key_pem;
+        let renewed = rotation.renew(Some(&broken)).unwrap().unwrap();
+        assert!(is_accepted(&renewed, "another-service.slv.svc"));
+        assert_ne!(renewed.ca_pem, existing.ca_pem);
+    }
+
+    #[test]
+    fn the_previous_authority_only_stays_while_it_is_needed() {
+        let (old, new) = (material(HOUR).ca_pem, material(HOUR).ca_pem);
+        let expired = generate("x", "slv-webhook-ca", "slv", Duration::ZERO, HOUR)
+            .unwrap()
+            .ca_pem;
+        let current = format!("{expired}{old}");
+        let both = ca_bundle(&current, &new, true);
+        assert_eq!(both, format!("{}\n{}\n", new.trim(), old.trim()));
+        assert_eq!(ca_bundle(&both, &new, true), both);
+        let only_new = format!("{}\n", new.trim());
+        assert_eq!(ca_bundle(&both, &new, false), only_new);
+        assert_eq!(ca_bundle("", &new, true), only_new);
+    }
 
     #[test]
     fn generates_pem_ca_and_server_cert() {
@@ -489,7 +773,6 @@ mod tests {
         assert!(material.ca_key_pem.contains("BEGIN RSA PRIVATE KEY"));
         assert!(material.cert_pem.contains("BEGIN CERTIFICATE"));
         assert!(material.key_pem.contains("BEGIN RSA PRIVATE KEY"));
-        assert!(material.expiry.timestamp() > Utc::now().timestamp());
         let config = tls_server_config(&material.cert_pem, &material.key_pem, false).unwrap();
         assert_eq!(config.alpn_protocols, vec![b"http/1.1".to_vec()]);
         let h2_config = tls_server_config(&material.cert_pem, &material.key_pem, true).unwrap();
@@ -500,53 +783,11 @@ mod tests {
     }
 
     #[test]
-    fn parses_expiry_from_cert_and_existing_go_style_secret() {
-        let material = generate(
-            "slv-webhook-service.slv.svc",
-            "slv-webhook-ca",
-            "slv",
-            Duration::from_secs(3 * 365 * 24 * 3600),
-            Duration::from_secs(365 * 24 * 3600),
-        )
-        .unwrap();
-        let parsed = certificate_not_after(&material.cert_pem).unwrap();
-        assert_eq!(parsed.timestamp(), material.expiry.timestamp());
-
-        // Go cert-controller secrets have tls.crt/tls.key/ca.crt/ca.key and no
-        // Rust expiry annotation or TLS Secret type; ensure they are reused.
-        let mut data = BTreeMap::new();
-        data.insert(
-            CA_CERT_KEY.to_string(),
-            ByteString(material.ca_pem.as_bytes().to_vec()),
-        );
-        data.insert(
-            CA_KEY_KEY.to_string(),
-            ByteString(material.ca_key_pem.as_bytes().to_vec()),
-        );
-        data.insert(
-            TLS_CERT_KEY.to_string(),
-            ByteString(material.cert_pem.as_bytes().to_vec()),
-        );
-        data.insert(
-            TLS_KEY_KEY.to_string(),
-            ByteString(material.key_pem.as_bytes().to_vec()),
-        );
-        let secret = Secret {
-            metadata: ObjectMeta {
-                name: Some("slv-webhook-server-cert".to_string()),
-                namespace: Some("slv".to_string()),
-                annotations: None,
-                ..Default::default()
-            },
-            data: Some(data),
-            ..Default::default()
-        };
-        let loaded = material_from_secret(&secret).unwrap();
-        assert_eq!(loaded.expiry.timestamp(), material.expiry.timestamp());
-        assert_eq!(loaded.ca_pem, material.ca_pem);
-        assert_eq!(loaded.ca_key_pem, material.ca_key_pem);
-        assert_eq!(loaded.cert_pem, material.cert_pem);
-        assert_eq!(loaded.key_pem, material.key_pem);
+    fn reads_the_end_of_a_certificate() {
+        let expiry = certificate_not_after(&material(100 * HOUR).cert_pem).unwrap();
+        let hours = (expiry - Utc::now()).as_seconds_f32() / 3600.0;
+        assert!((99.9..100.1).contains(&hours), "{hours}");
+        assert!(certificate_not_after("something else").is_none());
     }
 
     #[test]
@@ -569,26 +810,5 @@ mod tests {
         assert_eq!(rotated.ca_key_pem, material.ca_key_pem);
         assert_ne!(rotated.cert_pem, material.cert_pem);
         assert!(tls_server_config(&rotated.cert_pem, &rotated.key_pem, false).is_ok());
-    }
-
-    #[test]
-    fn write_cert_files_is_noop_for_unchanged_files() {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-tmp")
-            .join(format!("cert-write-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        let material = generate(
-            "localhost",
-            "slv-webhook-ca",
-            "slv",
-            Duration::from_secs(3600),
-            Duration::from_secs(3600),
-        )
-        .unwrap();
-        write_cert_files(dir.to_str().unwrap(), &material).unwrap();
-        write_cert_files(dir.to_str().unwrap(), &material).unwrap();
-        assert!(dir.join("tls.crt").exists());
-        assert!(dir.join("ca.key").exists());
-        let _ = fs::remove_dir_all(&dir);
     }
 }

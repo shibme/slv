@@ -840,12 +840,14 @@ A vault is a Kubernetes resource. You apply it like a deployment, and SLV turns 
 | If | then the operator |
 |---|---|
 | you apply or change a vault | creates or updates the secret |
+| you change the type of a vault | makes the secret anew, because Kubernetes can't change its type |
 | somebody changes or deletes the secret | restores it |
 | you delete the vault | lets Kubernetes delete the secret |
-| a secret with this name already exists | takes it over and replaces its data, unless it belongs to another controller |
+| a secret with this name already exists | takes it over and replaces its data |
+| that secret belongs to another controller | leaves it alone, and continues as soon as it is gone |
 | it can't open the vault | refuses the vault as soon as you apply it |
 
-Annotations of the vault are copied to the secret. Labels are not.
+Annotations of the vault are copied to the secret, except for the one that `kubectl apply` makes for itself. Labels are not copied.
 
 ### Install the operator
 
@@ -862,7 +864,7 @@ kubectl create secret generic slv -n slv --from-literal=SecretKey="$SECRET_KEY"
 
 ```bash
 helm repo add slv https://slv.sh/charts
-helm upgrade --install slv slv/slv --namespace slv
+helm upgrade --install slv slv/slv --namespace slv --wait
 ```
 
 Use the namespace `slv`, because `--env-k8s` looks for the cluster there.
@@ -880,7 +882,7 @@ serviceAccount:
 ```
 
 ```bash
-helm upgrade --install slv slv/slv --namespace slv --create-namespace -f values.yaml
+helm upgrade --install slv slv/slv --namespace slv --create-namespace -f values.yaml --wait
 ```
 
 ### Deploy a vault
@@ -901,6 +903,8 @@ If something goes wrong, the reason is in the status of the resource:
 ```bash
 kubectl get slv shop -n web -o jsonpath='{.status.error}'
 ```
+
+The operator tries again by itself, after half a second at first, and at least every five minutes.
 
 ### Turn a secret into a vault
 
@@ -923,7 +927,7 @@ helm upgrade --install slv slv/slv --namespace slv --set mode=job --set job.name
 helm upgrade --install slv slv/slv --namespace slv --set mode=cronjob --set cronjob.schedule="*/15 * * * *"
 ```
 
-To run a job again, give it another name. A job creates and updates secrets, but it never deletes one, and it doesn't check vaults when you apply them.
+To run a job again, give it another name. If a job can't open a vault, it goes on with the others and fails at the end, with the reason in its log. It doesn't check vaults when you apply them, and it leaves the secret behind when you delete a vault.
 
 ### Chart values
 
@@ -937,12 +941,14 @@ To run a job again, give it another name. A job creates and updates secrets, but
 | `env` | A list of more environment variables, each with `name` and `value` | |
 | `labels`, `podLabels`, `podAnnotations` | Added to the workload and its pods | |
 | `nodeSelector`, `affinity`, `tolerations` | Where the pods run | |
+| `podSecurityContext`, `securityContext` | Security settings of the pods and their container | no privileges, a read-only file system |
 | `serviceAccount.create` | Create the service account | `true` |
 | `serviceAccount.name` | Its name | `slv-serviceaccount` |
 | `serviceAccount.labels`, `serviceAccount.annotations` | Added to it, for example for the role of a cloud | |
 | `operator.replicas` | With more than one, the replicas elect a leader | `1` |
 | `operator.resource` | Limits and requests | 250m CPU, 256Mi |
 | `operator.volumes`, `operator.volumeMounts` | More volumes | |
+| `operator.webhook.enabled` | Check vaults when you apply them | `true` |
 | `operator.webhook.disableAutomaticCertManagement` | Bring your own certificate for the check | `false` |
 | `operator.webhook.serviceName` | Service of the check | `slv-webhook-service` |
 | `operator.webhook.certSecretName` | Secret with its certificate | `slv-webhook-server-cert` |
@@ -955,13 +961,15 @@ To run a job again, give it another name. A job creates and updates secrets, but
 | `job.ttlSecondsAfterFinished`, `cronjob.ttlSecondsAfterFinished` | How long a finished job stays | `3600` |
 
 > [!NOTE]
-> Coming from the older `slv-operator` chart? Its values `replicas`, `resource`, `volumes`, `volumeMounts` and `webhook` are now below `operator`.
+> Coming from the older `slv-operator` chart? Upgrade the release that you have, and don't uninstall it, because that would delete all vaults. The values `replicas`, `resource`, `volumes`, `volumeMounts` and `webhook` are now below `operator`.
 
 ### Run it in production
 
-- **Check on apply.** The operator tests every vault that is created or changed, and refuses it if it can't open it. While the operator is down, Kubernetes refuses such changes. Existing secrets are not affected.
+- **Check on apply.** The operator tests every vault that is created or changed, and refuses it if it can't open it. While the operator is down, Kubernetes refuses such changes. Existing secrets are not affected. If you set `operator.webhook.enabled` to `false`, Kubernetes accepts every vault, and its status says why it can't be opened.
 - **Certificates.** SLV creates the certificate for this check itself and renews it a week before it expires. If you bring your own, mount `tls.crt` and `tls.key` at `/tmp/k8s-webhook-server/serving-certs`.
-- **More than one replica.** Set `operator.replicas` to 2 or more. One works, the others wait.
+- **More than one replica.** Set `operator.replicas` to 2 or more. One writes the secrets, and all check vaults. If the first one stops, another takes over within two seconds, or within 20 if it crashes.
+- **Another key.** SLV reads its key when it starts. If you have changed the secret `slv`, run `kubectl rollout restart deployment slv-operator -n slv`.
+- **Strict namespaces.** SLV runs under the `restricted` Pod Security Standard.
 - **Health.** `/healthz` and `/readyz` on port 8081.
 - **Metrics.** `/metrics` on port 8080: `slv_operator_up`, `slv_reconciles_total`, `slv_reconcile_errors_total` and `slv_reconcile_retries_total`.
 - **Permissions.** In all namespaces, SLV reads `SLV` resources and creates, reads, changes and deletes secrets. It also writes the config map `slv`. Whoever controls the operator can read every secret in the cluster, so protect the namespace `slv`.
@@ -1495,10 +1503,10 @@ These are for the container in Kubernetes. The chart sets what you need:
 | `SLV_MODE` | `k8s_operator` or `k8s_job`. Without it, the image is the normal command | |
 | `SLV_K8S_ENV_SECRET` | Secret with the key or the binding | `slv` |
 | `SLV_K8S_NAMESPACE` | Namespace of that secret. `NAMESPACE` works too | that of the pod |
-| `SLV_DISABLE_WEBHOOKS` | `true` turns off the check on apply | `false` |
+| `SLV_DISABLE_WEBHOOKS` | `true` turns off the check on apply. With the chart, set `operator.webhook.enabled` to `false`, so that Kubernetes doesn't ask for it either | `false` |
 | `SLV_DISABLE_CERT_ROTATION` | `true` if you bring your own certificate | `false` |
 | `SLV_WEBHOOK_SERVICE_NAME`, `SLV_WEBHOOK_VWH_NAME`, `SLV_WEBHOOK_SECRET_NAME` | Names of the service, the configuration and the certificate | as in the chart |
-| `SLV_WEBHOOK_CERT_DIR` | Folder with the certificate | `/tmp/k8s-webhook-server/serving-certs` |
+| `SLV_WEBHOOK_CERT_DIR` | Folder with a certificate of your own | `/tmp/k8s-webhook-server/serving-certs` |
 | `SLV_WEBHOOK_CA_NAME`, `SLV_WEBHOOK_CA_ORG` | Names in the certificate authority | `slv-webhook-ca`, `slv` |
 | `SLV_CA_CERT_DURATION`, `SLV_SERVER_CERT_DURATION` | How long certificates are valid | 3 years, 1 year |
 | `SLV_LOOKAHEAD_INTERVAL` | How long before the end they are renewed | 7 days |
@@ -1581,6 +1589,10 @@ Post-quantum keys are too long for a normal YAML name. SLV then writes `? SLV_EP
 |---|---|
 | `environment access not configured` | SLV has no key. Set `SLV_ENV_SECRET_KEY`, or create an environment with `slv env new self`. |
 | `vault is not accessible by the environment` | Your key works, but it is not a reader of this vault. Ask for access, and check [which key](#which-key-slv-uses) SLV uses. |
+| `failed calling webhook …` | Kubernetes can't reach the operator. If it has just been installed, wait a moment. Otherwise, look with `kubectl get pods -n slv`. |
+| `the secret … is already controlled by …` | Something else in the cluster made this secret. Give the vault another name, or delete the secret. |
+| `SLV needs the secret … in this namespace itself …` | The key of the operator is in this secret. Give the vault another name, or put it into another namespace. |
+| `there is no secret … in the namespace …` | The cluster has no key yet, see [Install the operator](#install-the-operator). |
 | `password not set: …` | The binding is locked with a password and nobody can type it. Set `SLV_ENV_SECRET_PASSWORD`, or use a plain or cloud key on machines. |
 | `invalid password` | The password is wrong. If an old one is saved in the keychain, delete the entry of the service `slv` there. |
 | `invalid secret key format` | `SLV_ENV_SECRET_KEY` has something else in it. A text with `SLV_ESB_` belongs into `SLV_ENV_SECRET_BINDING`. |

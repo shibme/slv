@@ -1,4 +1,4 @@
-{{- if eq .Values.mode "operator" }}
+{{- if and (eq .Values.mode "operator") .Values.operator.webhook.enabled }}
 apiVersion: v1
 kind: Service
 metadata:

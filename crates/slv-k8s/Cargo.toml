@@ -25,7 +25,7 @@ hyper-util = { version = "0.1", features = ["tokio", "server-auto", "http1", "ht
 http-body-util = "0.1"
 slv-core = { version = "0.0.0-dev", path = "../slv-core" }
 time = "0.3"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "signal", "sync", "io-util"] }
 tokio-rustls = "0.26"
 
 [dev-dependencies]
