@@ -10,7 +10,6 @@ unsafe_code = "forbid"
 
 [dependencies]
 clap.workspace = true
-clap_complete = "4.6"
 base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 slv-core = { version = "0.0.0-dev", path = "../slv-core" }

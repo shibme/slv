@@ -173,13 +173,13 @@ source <(slv completion zsh)
 **bash**
 
 ```bash
-source <(slv completion bash)
+eval "$(slv completion bash)"
 ```
 
 **fish**
 
 ```bash
-slv completion fish > ~/.config/fish/completions/slv.fish
+slv completion fish | source
 ```
 
 **PowerShell**
@@ -188,7 +188,15 @@ slv completion fish > ~/.config/fish/completions/slv.fish
 slv completion powershell | Out-String | Invoke-Expression
 ```
 
+**Elvish**
+
+```bash
+eval (slv completion elvish | slurp)
+```
+
 <!-- /tabs -->
+
+`Tab` then completes commands and options, and also names: vaults in this folder and below, the secrets in a vault, environments and profiles. It doesn't need your key for that.
 
 ### Your first vault
 
@@ -1545,7 +1553,7 @@ Connect to a profile on a web server.
 |---|---|
 | `slv tui` | Open the [terminal interface](#terminal-interface). Also: `ui`, `interactive`, `menu`, `dashboard` |
 | `slv version` | Show the version. Also: `slv --version`, `slv -v` |
-| `slv completion <shell>` | Print the completion script for `bash`, `zsh`, `fish`, `powershell` or `elvish` |
+| `slv completion <shell>` | Print the completion script for `bash`, `zsh`, `fish`, `powershell` or `elvish`. With `--no-descriptions`, it suggests names without explanations |
 | `slv system reset` | Delete everything that SLV keeps on this computer: your environment and all profiles. Vaults stay. `--yes` skips the question, unless an environment is registered. Also: `purge`, `prune`, `clean`, `clear`, and `systems` for `system` |
 
 ### Exit codes
@@ -1785,6 +1793,7 @@ To try the commands and the terminal interface as a person would:
 ```bash
 python3 tests/terminal/cli.py target/debug/slv
 python3 tests/terminal/tui.py target/debug/slv
+python3 tests/terminal/completion.py target/debug/slv
 ```
 
 Use `SLV_APP_DATA_DIR` when you try things out, so that your own environment and profiles stay as they are. This website is in the folder `website`. `npm install` and `npm start` show it on your computer.

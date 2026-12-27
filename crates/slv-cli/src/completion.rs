@@ -1,0 +1,530 @@
+//! What Tab suggests.
+//!
+//! The scripts in the folder `completion` ask `slv __complete`, followed by the words up to the
+//! cursor. The last one is still being typed, and may be empty. Every line of the answer is a
+//! suggestion, maybe with a tab and a description. The last line is a colon and a number, which
+//! tells the shell whether it may suggest files if nothing else fits.
+//!
+//! People keep such scripts in files, some of them for years. So the question and the answer stay
+//! as they are, and `__completeNoDesc` is the same without descriptions.
+
+use crate::Cli;
+use crate::output::one_line;
+use clap::{Arg, ArgAction, Command, CommandFactory, ValueEnum, ValueHint};
+use slv_core::helpers;
+use slv_core::profiles;
+use slv_core::vaults::Vault;
+use std::ffi::OsString;
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
+
+/// Nobody waits longer for a suggestion.
+const PATIENCE: Duration = Duration::from_millis(500);
+/// Unless it comes from a web server.
+const PATIENCE_WITH_SERVERS: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum Shell {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
+    Elvish,
+}
+
+pub fn script(shell: Shell, with_descriptions: bool) -> String {
+    let script = match shell {
+        Shell::Bash => include_str!("completion/slv.bash"),
+        Shell::Zsh => include_str!("completion/slv.zsh"),
+        Shell::Fish => include_str!("completion/slv.fish"),
+        Shell::Powershell => include_str!("completion/slv.ps1"),
+        Shell::Elvish => include_str!("completion/slv.elv"),
+    };
+    match with_descriptions {
+        true => script.to_string(),
+        false => script.replace(" __complete ", " __completeNoDesc "),
+    }
+}
+
+/// Whether the shell may suggest files. The numbers are those in the answer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Files {
+    Maybe = 0,
+    Never = 4,
+}
+
+#[derive(Debug)]
+struct Suggestion {
+    text: String,
+    description: String,
+}
+
+impl Suggestion {
+    fn new(text: impl Into<String>, description: impl ToString) -> Self {
+        Self {
+            text: text.into(),
+            description: description.to_string(),
+        }
+    }
+}
+
+/// The answer to a script, if that is what the arguments of SLV are for.
+pub fn answer(args: impl Iterator<Item = OsString>) -> Option<String> {
+    let mut args = args.map(|arg| arg.to_string_lossy().into_owned());
+    let with_descriptions = match args.next()?.as_str() {
+        "__complete" => true,
+        "__completeNoDesc" => false,
+        _ => return None,
+    };
+    let mut words: Vec<String> = args.collect();
+    let typed = words.pop().unwrap_or_default();
+    let mut root = Cli::command();
+    root.build();
+    let (suggestions, files) = suggest(&root, &words, &typed);
+    let mut answer = String::new();
+    for Suggestion { text, description } in suggestions {
+        // Names can come from anybody. Whoever hides something in one doesn't get it suggested.
+        if one_line(&text) != text {
+            continue;
+        }
+        answer.push_str(&text);
+        if with_descriptions && !description.is_empty() {
+            answer.push('\t');
+            answer.push_str(&one_line(&description));
+        }
+        answer.push('\n');
+    }
+    Some(format!("{answer}:{}\n", files as u8))
+}
+
+fn suggest(root: &Command, words: &[String], typed: &str) -> (Vec<Suggestion>, Files) {
+    let nothing = (Vec::new(), Files::Never);
+    let Some(line) = Line::read(root, words) else {
+        return nothing;
+    };
+    // The answer to `--vault=a` is a file, without `--vault=`.
+    let (mut found, typed, files) = if let Some(option) = line.waiting {
+        line.values(option, typed)
+    } else if line.has_only_words {
+        return (Vec::new(), Files::Maybe);
+    } else if !typed.starts_with('-') {
+        let (found, files) = line.next_words();
+        (found, typed, files)
+    } else if let Some((name, value)) = typed.split_once('=') {
+        match line.find_option(name) {
+            Some(option) => line.values(option, value),
+            None => return nothing,
+        }
+    } else {
+        (line.next_options(true), typed, Files::Never)
+    };
+    // Upper and lower case only matter if there is something that fits exactly.
+    let is_exact = found.iter().any(|s| s.text.starts_with(typed));
+    let in_lower_case = typed.to_lowercase();
+    found.retain(|s| match is_exact {
+        true => s.text.starts_with(typed),
+        false => s.text.to_lowercase().starts_with(&in_lower_case),
+    });
+    (found, files)
+}
+
+/// The words before the cursor, read in the same way as the commands do it.
+struct Line<'a> {
+    /// From `slv` itself down to the command at the end
+    commands: Vec<&'a Command>,
+    options: Vec<(&'a Arg, String)>,
+    /// An option whose value comes next
+    waiting: Option<&'a Arg>,
+    /// How many words are neither a command nor an option
+    others: usize,
+    /// Behind `--`, or behind a program and its options, nothing belongs to SLV any more.
+    has_only_words: bool,
+}
+
+impl<'a> Line<'a> {
+    /// Nothing if there is a command that doesn't exist.
+    fn read(root: &'a Command, words: &[String]) -> Option<Self> {
+        let mut line = Self {
+            commands: vec![root],
+            options: Vec::new(),
+            waiting: None,
+            others: 0,
+            has_only_words: false,
+        };
+        for word in words {
+            if let Some(option) = line.waiting.take() {
+                line.options.push((option, word.clone()));
+            } else if line.has_only_words {
+                line.others += 1;
+            } else if word == "--" {
+                line.has_only_words = true;
+            } else if word.starts_with('-') && word.len() > 1 {
+                line.read_option(word);
+            } else if let Some(command) = line.command().find_subcommand(word) {
+                line.commands.push(command);
+            } else {
+                let next = line.command().get_positionals().nth(line.others)?;
+                line.has_only_words = next.is_trailing_var_arg_set();
+                line.others += 1;
+            }
+        }
+        Some(line)
+    }
+
+    /// Reads `--name`, `--name=value`, `-n`, `-n=value` or `-nvalue`.
+    fn read_option(&mut self, word: &str) {
+        let (name, value) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (word, None),
+        };
+        if let Some(option) = self.find_option(name) {
+            // `-q` only has a value if there is a `=`.
+            let needs_value = option.get_action().takes_values()
+                && option.get_num_args().is_none_or(|n| n.min_values() > 0);
+            match value {
+                None if needs_value => self.waiting = Some(option),
+                value => {
+                    let value = value.unwrap_or_default().to_string();
+                    self.options.push((option, value));
+                }
+            }
+        } else if let Some((end, _)) = word.char_indices().nth(2)
+            && let Some(option) = self.find_option(&word[..end])
+        {
+            self.options.push((option, word[end..].to_string()));
+        }
+    }
+
+    fn command(&self) -> &'a Command {
+        self.commands.last().expect("at least slv itself")
+    }
+
+    fn path(&self) -> Vec<&'a str> {
+        let names = self.commands.iter().skip(1);
+        names.map(|command| command.get_name()).collect()
+    }
+
+    fn find_option(&self, name: &str) -> Option<&'a Arg> {
+        let mut options = self.command().get_arguments();
+        options.find(|option| match name.strip_prefix("--") {
+            Some(long) => option.get_long() == Some(long),
+            None => {
+                let short = option.get_short().map(|short| format!("-{short}"));
+                short.as_deref() == Some(name)
+            }
+        })
+    }
+
+    /// The options that can come next. As long as some are missing that the command can't do
+    /// without, only those. If nobody has typed a `-` yet, those with a single letter would only be
+    /// in the way, and so would `--help`.
+    fn next_options(&self, has_dash: bool) -> Vec<Suggestion> {
+        let mut options: Vec<&Arg> = self.command().get_arguments().collect();
+        options.retain(|option| {
+            let is_used = self
+                .options
+                .iter()
+                .any(|(o, _)| o.get_id() == option.get_id());
+            let is_repeatable = matches!(option.get_action(), ArgAction::Append);
+            let is_help = option.get_id() == "help";
+            !option.is_positional()
+                && !option.is_hide_set()
+                && (!is_used || is_repeatable)
+                && (has_dash || !is_help)
+        });
+        if options.iter().any(|option| self.is_missing(option)) {
+            options.retain(|option| self.is_missing(option));
+        }
+        let mut found = Vec::new();
+        for option in options {
+            let description = option.get_help().cloned().unwrap_or_default();
+            let long = option.get_long().map(|long| format!("--{long}"));
+            let short = option.get_short().map(|short| format!("-{short}"));
+            for name in long.into_iter().chain(short.filter(|_| has_dash)) {
+                found.push(Suggestion::new(name, &description));
+            }
+        }
+        found.sort_by(|a, b| a.text.cmp(&b.text));
+        found
+    }
+
+    fn is_missing(&self, option: &Arg) -> bool {
+        let id = option.get_id().as_str();
+        // Some commands only check this when they run.
+        let is_necessary = match (self.path().as_slice(), id) {
+            (["vault", "list"], _) => false,
+            (["vault", ..], "vault") => true,
+            (["env", "new", "service", ..], "name") => true,
+            (["env", "show"], "env_def") => true,
+            _ => option.is_required_set() && !option.is_positional(),
+        };
+        is_necessary && self.options.iter().all(|(option, _)| option.get_id() != id)
+    }
+
+    /// What can come next if it isn't clear yet that it will be an option.
+    fn next_words(&self) -> (Vec<Suggestion>, Files) {
+        let command = self.command();
+        let is_first = self.commands.len() == 1;
+        let commands = command.get_subcommands().filter(|command| {
+            // It is there for every command, but one of them is enough.
+            !command.is_hide_set() && (is_first || command.get_name() != "help")
+        });
+        let commands = commands.map(|command| {
+            let about = command.get_about().cloned().unwrap_or_default();
+            Suggestion::new(command.get_name(), about)
+        });
+        let mut found: Vec<_> = commands.collect();
+        found.sort_by(|a, b| a.text.cmp(&b.text));
+        let has_commands = !found.is_empty();
+        let word = command.get_positionals().nth(self.others);
+        if let Some(word) = word {
+            found.extend(possible_values(word));
+        }
+        let options = command.get_arguments();
+        let is_incomplete = options.into_iter().any(|option| self.is_missing(option));
+        if is_incomplete || (word.is_none() && !has_commands) {
+            found.extend(self.next_options(false));
+        }
+        let files = match word {
+            Some(word) if !is_incomplete => files_for(word),
+            _ => Files::Never,
+        };
+        (found, files)
+    }
+
+    /// The values for an option, and the part of what was typed that they have to fit to.
+    fn values<'t>(&self, option: &Arg, typed: &'t str) -> (Vec<Suggestion>, &'t str, Files) {
+        let mut found = match (self.path().as_slice(), option.get_id().as_str()) {
+            // This file must not exist yet.
+            (["vault", "new"], "vault") => Vec::new(),
+            (_, "vault") => vaults(),
+            (["vault", "get" | "put" | "rm"], "name" | "names") => self.secrets(),
+            (["vault", "get"], "format") => ["json", "yaml", "envar"]
+                .map(|format| Suggestion::new(format, ""))
+                .into(),
+            (["profile", "activate" | "rm"], "name") => {
+                let names = profiles::list().unwrap_or_default().into_iter();
+                names.map(|name| Suggestion::new(name, "")).collect()
+            }
+            (_, "env_search") => environments(),
+            _ => possible_values(option),
+        };
+        let delimiter = option.get_value_delimiter();
+        let given = self
+            .options
+            .iter()
+            .filter(|(o, _)| o.get_id() == option.get_id());
+        let mut given: Vec<&str> = given.map(|(_, value)| value.as_str()).collect();
+        // In `alice,bo`, only the last name is still open.
+        let begin = delimiter.and_then(|delimiter| typed.rfind(delimiter));
+        let begin = begin.map_or("", |end| &typed[..=end]);
+        given.push(begin);
+        let is_given = |text: &str| {
+            let mut values = given.iter().flat_map(|value| match delimiter {
+                Some(delimiter) => value.split(delimiter).collect(),
+                None => vec![*value],
+            });
+            values.any(|value| value == text)
+        };
+        found.retain(|suggestion| !is_given(&suggestion.text));
+        for suggestion in &mut found {
+            suggestion.text.insert_str(0, begin);
+        }
+        (found, typed, files_for(option))
+    }
+
+    fn secrets(&self) -> Vec<Suggestion> {
+        let mut options = self.options.iter().rev();
+        let Some((_, path)) = options.find(|(option, _)| option.get_id() == "vault") else {
+            return Vec::new();
+        };
+        // The shell has not replaced this yet.
+        let home = std::env::home_dir().unwrap_or_default();
+        let path = match path.strip_prefix("~/") {
+            Some(path) => home.join(path).to_string_lossy().into_owned(),
+            None => path.clone(),
+        };
+        // Without an answer, this ends together with the program.
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let names = Vault::open(&path).map(|vault| vault.get_item_names());
+            sender.send(names.unwrap_or_default())
+        });
+        let names = receiver.recv_timeout(PATIENCE_WITH_SERVERS);
+        let names = names.unwrap_or_default().into_iter();
+        names.map(|name| Suggestion::new(name, "")).collect()
+    }
+}
+
+fn files_for(argument: &Arg) -> Files {
+    match argument.get_value_hint() {
+        ValueHint::Unknown => Files::Never,
+        _ => Files::Maybe,
+    }
+}
+
+fn possible_values(argument: &Arg) -> Vec<Suggestion> {
+    let is_switch = !argument.get_action().takes_values();
+    let values = argument.get_possible_values().into_iter();
+    values
+        .filter(|value| !is_switch && !value.is_hide_set())
+        .map(|value| {
+            Suggestion::new(
+                value.get_name(),
+                value.get_help().cloned().unwrap_or_default(),
+            )
+        })
+        .collect()
+}
+
+fn vaults() -> Vec<Suggestion> {
+    let Ok(dir) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let files = helpers::nearby_vault_files(&dir, PATIENCE).into_iter();
+    files.map(|file| Suggestion::new(file, "")).collect()
+}
+
+fn environments() -> Vec<Suggestion> {
+    let profile = profiles::get_active_profile();
+    let envs = profile.and_then(|profile| profile.list_known_envs());
+    let envs = envs.unwrap_or_default().into_iter();
+    let mut found: Vec<_> = envs
+        .filter(|env| !env.name.is_empty())
+        .map(|env| match env.email.is_empty() {
+            true => Suggestion::new(env.name, env.env_type),
+            false => Suggestion::new(env.name, env.email),
+        })
+        .collect();
+    found.sort_by(|a, b| a.text.cmp(&b.text));
+    found.dedup_by(|a, b| a.text == b.text);
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What comes after `line`, without descriptions. The word at its end is still being typed.
+    fn after(line: &str) -> (Vec<String>, Files) {
+        let mut words: Vec<String> = line.split(' ').map(String::from).collect();
+        let typed = words.pop().unwrap();
+        let mut root = Cli::command();
+        root.build();
+        let (found, files) = suggest(&root, &words, &typed);
+        (found.into_iter().map(|s| s.text).collect(), files)
+    }
+
+    #[test]
+    fn commands_and_options_are_suggested() {
+        for (line, expected) in [
+            ("va", vec!["vault"]),
+            ("v", vec!["vault", "version"]),
+            ("vault g", vec!["get"]),
+            ("secrets acc", vec!["access"]),
+            ("env new ", vec!["self", "service"]),
+            ("vault put -v x --f", vec!["--file", "--force"]),
+            ("vault get -v x --base64 --b", vec![]),
+            // Repeating it adds one more.
+            (
+                "vault access grant -v x -k a --env-pub",
+                vec!["--env-pubkey"],
+            ),
+            ("completion z", vec!["zsh"]),
+            ("vault get -v x --format=", vec!["json", "yaml", "envar"]),
+            ("vault get -v x --format y", vec!["yaml"]),
+        ] {
+            assert_eq!(
+                after(line),
+                (expected_texts(&expected), Files::Never),
+                "{line}"
+            );
+        }
+    }
+
+    fn expected_texts(texts: &[&str]) -> Vec<String> {
+        texts.iter().map(|text| text.to_string()).collect()
+    }
+
+    #[test]
+    fn what_a_command_needs_comes_first() {
+        for (line, expected) in [
+            ("vault get ", vec!["--vault"]),
+            ("vault get -", vec!["--vault", "-v"]),
+            ("env add ", vec!["--env-def"]),
+            (
+                "env new service azure --name x ",
+                vec!["--key-name", "--vault-url"],
+            ),
+            ("profile new git -n x --", vec!["--repo"]),
+        ] {
+            assert_eq!(
+                after(line),
+                (expected_texts(&expected), Files::Never),
+                "{line}"
+            );
+        }
+        for line in ["vault list -v", "vault put -vx ", "vault put --vault=x "] {
+            assert_ne!(after(line).0, ["--vault"], "{line}");
+        }
+    }
+
+    #[test]
+    fn files_are_only_suggested_where_one_can_be() {
+        for line in [
+            "vault new -v ",
+            "vault ref -v x --file ",
+            "vault ref -v x --file=a",
+            "vault run -v x -- ",
+            "vault run -v x -- cat --",
+            "vault run -v x cat -",
+        ] {
+            assert_eq!(after(line), (vec![], Files::Maybe), "{line}");
+        }
+        for line in [
+            "profile new git --name ",
+            "vault put -v x --value ",
+            "nothing ",
+        ] {
+            assert_eq!(after(line), (vec![], Files::Never), "{line}");
+        }
+    }
+
+    #[test]
+    fn hidden_names_stay_hidden() {
+        for line in [
+            "__",
+            "vault put -v x --sec",
+            "vault put -v x --secret=",
+            "web",
+        ] {
+            assert_eq!(after(line).0, Vec::<String>::new(), "{line}");
+        }
+    }
+
+    #[test]
+    fn scripts_ask_with_or_without_descriptions() {
+        for shell in Shell::value_variants() {
+            let count = |with, text| script(*shell, with).matches(text).count();
+            assert_eq!(count(true, " __complete "), 1, "{shell:?}");
+            assert_eq!(count(true, "__completeNoDesc"), 0, "{shell:?}");
+            assert_eq!(count(false, " __complete "), 0, "{shell:?}");
+            assert_eq!(count(false, " __completeNoDesc "), 1, "{shell:?}");
+        }
+    }
+
+    #[test]
+    fn the_answer_is_what_scripts_expect() {
+        let ask = |words: &[&str]| answer(words.iter().map(OsString::from));
+        let text = ask(&["__complete", "version", "--v"]).unwrap();
+        assert_eq!(text, ":4\n");
+        let text = ask(&["__complete", "vers"]).unwrap();
+        assert_eq!(text, "version\tShow version information\n:4\n");
+        let text = ask(&["__completeNoDesc", "vers"]).unwrap();
+        assert_eq!(text, "version\n:4\n");
+        assert!(ask(&["__complete"]).unwrap().starts_with("completion\t"));
+        assert_eq!(ask(&["version"]), None);
+        assert_eq!(ask(&[]), None);
+    }
+}

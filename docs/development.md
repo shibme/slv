@@ -5,7 +5,7 @@ SLV is implemented as a single Rust workspace at the repository root.
 ## Layout
 
 - `crates/slv-core` — formats, crypto, vaults, environments, profiles, keystore, session, cloud KMS.
-- `crates/slv-cli` — the commands and their output.
+- `crates/slv-cli` — the commands, their output, and what Tab suggests.
 - `crates/slv-tui` — interactive TUI.
 - `crates/slv-k8s` — Kubernetes operator, job, webhook, and certificate rotation.
 - `crates/slv-sharedlib` — native C ABI `cdylib`.
@@ -17,7 +17,7 @@ SLV is implemented as a single Rust workspace at the repository root.
   `action/index.js`.
 - `pages/scripts` — the install scripts, which the website serves.
 - `tests/fixtures` — vaults, keys and profiles of older versions, which have to stay readable.
-- `tests/terminal` — uses `slv` like a person in a terminal: questions and the TUI.
+- `tests/terminal` — uses `slv` like a person in a terminal: questions, the TUI, and Tab in all shells.
 - `tests/c-library` — a C program that uses the shared library.
 - `tests/k8s` — the operator and the jobs in a real cluster.
 - `website/` — the website, with all documentation in `website/content/docs.md`.
@@ -45,6 +45,7 @@ In a terminal, and from C:
 ```bash
 python3 tests/terminal/cli.py target/debug/slv
 python3 tests/terminal/tui.py target/debug/slv
+python3 tests/terminal/completion.py target/debug/slv   # all shells that are installed
 tests/c-library/run.sh
 ```
 

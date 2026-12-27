@@ -144,6 +144,18 @@ fn cli_action_flow_works_with_emulated_environment() {
     let completion = slv(&dir, &["completion", "bash"], None);
     assert!(completion.status.success());
     assert!(String::from_utf8_lossy(&completion.stdout).contains("_slv"));
+    for (words, expected) in [
+        (&["vault", "get", "--vault", ""][..], "pets.slv.yml\n:0\n"),
+        (
+            &["vault", "get", "--vault=pets.slv.yml", "--name", ""],
+            "AWESOME_CAT\n:4\n",
+        ),
+        (&["vault", "get", "-v", "none.slv.yml", "-n", ""], ":4\n"),
+    ] {
+        let suggestions = slv(&dir, &[&["__complete"], words].concat(), None);
+        assert!(suggestions.status.success());
+        assert_eq!(String::from_utf8_lossy(&suggestions.stdout), expected);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -2,12 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+mod completion;
 mod output;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
-use clap_complete::generate;
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueHint};
+use completion::Shell;
 use output::{
     TableCell, TableColumn, one_line, print_error, print_file, print_value, render_light_table,
     say, write_out,
@@ -49,71 +50,62 @@ struct Cli {
 enum Commands {
     /// Show version information
     Version,
-    /// Manage SLV system-level settings
+    /// Manage what SLV keeps on this computer
     #[command(aliases = ["systems"])]
     System {
         #[command(subcommand)]
         command: SystemCommands,
     },
-    /// Manage SLV environments
+    /// Manage environments: the people and machines that can read vaults
     #[command(aliases = ["envs", "environment", "environments"])]
     Env {
         #[command(subcommand)]
         command: EnvCommands,
     },
-    /// Manage SLV profiles
+    /// Manage profiles, which share a list of environments with a team
     #[command(aliases = ["profiles"])]
     Profile {
         #[command(subcommand)]
         command: ProfileCommands,
     },
-    /// Manage SLV vaults
+    /// Manage vaults and the secrets in them
+    //
+    // In the help of its commands, `--vault` comes before their own options, because of the order
+    // that they begin with. In `slv env new`, it is the other way around.
     #[command(aliases = ["v", "vaults", "secret", "secrets"])]
     Vault {
-        /// Path to the vault file [Should end with .slv.yml or .slv.yaml]
-        #[arg(short = 'v', long = "vault", global = true)]
+        /// The vault: a file such as app.slv.yaml, or a web address if you only read
+        #[arg(
+            short = 'v',
+            long = "vault",
+            value_name = "FILE",
+            value_hint = ValueHint::FilePath,
+            global = true
+        )]
         vault: Option<String>,
         #[command(subcommand)]
         command: Option<VaultCommands>,
     },
-    /// Generate the autocompletion script for the specified shell
+    /// Print a script for your shell that completes commands with Tab
     #[command(name = "completion")]
     Completion {
         #[arg(value_enum)]
-        shell: CompletionShell,
+        shell: Shell,
+        /// Only suggest names, without explanations
+        #[arg(long = "no-descriptions")]
+        no_descriptions: bool,
     },
-    /// Start the SLV interactive TUI
+    /// Open the terminal interface
     #[command(visible_aliases = ["ui", "interactive", "menu", "dashboard"])]
     Tui,
-    /// Hidden dynamic completion helper (scripts in shells rely on it)
-    #[command(name = "__complete", hide = true)]
-    Complete {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Hidden dynamic completion helper without descriptions (scripts in shells rely on it)
-    #[command(name = "__completeNoDesc", hide = true)]
-    CompleteNoDesc {
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-}
-
-#[derive(Debug, Clone, Copy, ValueEnum)]
-enum CompletionShell {
-    Bash,
-    Zsh,
-    Fish,
-    Powershell,
-    Elvish,
 }
 
 #[derive(Debug, Subcommand)]
 enum SystemCommands {
-    /// Reset the local SLV installation
+    /// Delete everything that SLV keeps on this computer, but no vaults
     #[command(aliases = ["purge", "prune", "clean", "clear"])]
     Reset {
-        /// Confirm without prompting
+        /// Don't ask, unless an environment is registered
         #[arg(short = 'y', long = "yes")]
         yes: bool,
     },
@@ -123,51 +115,82 @@ enum SystemCommands {
 enum EnvCommands {
     /// Create a new environment
     New(EnvNew),
-    /// Add or update an environment in the active profile
+    /// Add an environment to the active profile, or change it
     #[command(aliases = ["put"])]
     Add {
-        /// Environment definition that begins with SLV_EDS_
-        #[arg(short = 'e', long = "env-def", required = true)]
+        /// Definition of the environment, which starts with SLV_EDS_, required
+        #[arg(
+            short = 'e',
+            long = "env-def",
+            value_name = "DEFINITION",
+            required = true
+        )]
         env_def: String,
-        /// Set the environment as the root environment of the active profile
+        /// Make it the root environment, which gets access to every new vault
         #[arg(long = "root")]
         root: bool,
     },
-    /// List or search environments in the active profile
+    /// List the environments of the active profile
     #[command(name = "ls", aliases = ["list", "search", "find", "get"])]
     List {
-        /// Search query to filter environments by name, email, or tag
-        #[arg(short = 's', long = "env-search", value_delimiter = ',')]
+        /// Only those with this word in their name, email or tags
+        #[arg(
+            short = 's',
+            long = "env-search",
+            value_name = "WORD",
+            value_delimiter = ','
+        )]
         env_search: Vec<String>,
-        /// Include the Environment Definition String (EDS) in the output
+        /// Show the definitions as well
         #[arg(long = "show-env-def")]
         show_env_def: bool,
     },
-    /// Remove an environment from the active profile
+    /// Remove environments from the active profile
     #[command(name = "rm", aliases = ["remove", "delete", "del"])]
     LsRemove {
-        #[arg(short = 's', long = "env-search", value_delimiter = ',')]
+        /// Those with this word in their name, email or tags. Can be used more than once
+        #[arg(
+            short = 's',
+            long = "env-search",
+            value_name = "WORD",
+            value_delimiter = ','
+        )]
         env_search: Vec<String>,
-        #[arg(short = 'k', long = "env-pubkey", value_delimiter = ',')]
+        /// The one with this public key. Can be used more than once
+        #[arg(
+            short = 'k',
+            long = "env-pubkey",
+            value_name = "KEY",
+            value_delimiter = ','
+        )]
         env_pubkey: Vec<String>,
+        /// Your own environment on this computer
         #[arg(long = "env-self")]
         env_self: bool,
+        /// The environment of the current Kubernetes cluster
         #[arg(long = "env-k8s")]
         env_k8s: bool,
     },
-    /// Register an existing user environment on this machine as self
+    /// Use an existing environment on this computer
     #[command(
         aliases = ["self-set", "register-self", "self-register", "register"],
         name = "set-self"
     )]
     SetSelf {
-        #[arg(short = 'e', long = "env-def", required = true)]
+        /// Its definition, which starts with SLV_EDS_, required. SLV asks for the secret binding
+        #[arg(
+            short = 'e',
+            long = "env-def",
+            value_name = "DEFINITION",
+            required = true
+        )]
         env_def: String,
     },
-    /// Show details of an environment from its EDS
+    /// Show one environment
     #[command(aliases = ["describe", "view", "display"])]
     Show {
-        #[arg(short = 'e', long = "env-def")]
+        /// Show what is in this definition, which starts with SLV_EDS_
+        #[arg(short = 'e', long = "env-def", value_name = "DEFINITION")]
         env_def: Option<String>,
         #[command(subcommand)]
         sub: Option<EnvShowSub>,
@@ -176,25 +199,30 @@ enum EnvCommands {
 
 #[derive(Debug, Subcommand)]
 enum EnvShowSub {
-    /// Show the root environment of the active profile
+    /// The root environment of the active profile
     Root,
-    /// Show the user environment registered on this machine (self)
+    /// Your own environment on this computer
     #[command(name = "self", aliases = ["me"])]
     SelfEnv,
-    /// Show the environment registered with the current Kubernetes cluster
+    /// The environment of the current Kubernetes cluster
     #[command(aliases = ["k8s-cluster"], name = "k8s")]
     K8s {
+        /// Prefer its quantum-safe key. This is the default, and -q=false turns it off
         #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", value_parser = parse_bool)]
         quantum_safe: Option<bool>,
+        /// Prefer its classic key
         #[arg(long = "ecc")]
         ecc: bool,
     },
 }
 
 #[derive(Debug, Args)]
+#[command(next_display_order = 20)]
 struct EnvNew {
+    /// Use a quantum-safe key. This is the default, and -q=false turns it off
     #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", value_parser = parse_bool, global = true)]
     quantum_safe: Option<bool>,
+    /// Use a classic key instead of a quantum-safe one
     #[arg(long = "ecc", global = true)]
     ecc: bool,
     #[command(subcommand)]
@@ -203,21 +231,44 @@ struct EnvNew {
 
 #[derive(Debug, Subcommand)]
 enum EnvNewSub {
-    /// Create a new service environment
+    /// Create an environment for a machine, such as a pipeline or a cluster
     Service(EnvNewService),
-    /// Create and register a new user environment on this machine
+    /// Create your own environment on this computer, protected by a password
     #[command(aliases = ["user", "usr", "u"], name = "self")]
     User(EnvNewUser),
 }
 
 #[derive(Debug, Args)]
+#[command(next_display_order = 10)]
 struct EnvNewService {
-    #[arg(short = 'n', long = "name", default_value = "", global = true)]
+    /// Name of the environment, required
+    #[arg(
+        short = 'n',
+        long = "name",
+        default_value = "",
+        hide_default_value = true,
+        global = true
+    )]
     name: String,
-    #[arg(short = 'e', long = "email", default_value = "", global = true)]
+    /// Email, for example of the team
+    #[arg(
+        short = 'e',
+        long = "email",
+        default_value = "",
+        hide_default_value = true,
+        global = true
+    )]
     email: String,
-    #[arg(short = 't', long = "tags", value_delimiter = ',', global = true)]
+    /// A tag, to find the environment. Can be used more than once
+    #[arg(
+        short = 't',
+        long = "tags",
+        value_name = "TAG",
+        value_delimiter = ',',
+        global = true
+    )]
     tags: Vec<String>,
+    /// Also add it to the active profile
     #[arg(long = "add", global = true)]
     add: bool,
     #[command(subcommand)]
@@ -226,71 +277,105 @@ struct EnvNewService {
 
 #[derive(Debug, Subcommand)]
 enum EnvNewServiceSub {
-    /// Create a self-managed service environment and return its secret key as plaintext
+    /// Show the secret key, and leave it to you to keep it safe
     #[command(aliases = ["self-managed", "unmanaged"])]
     Direct,
-    /// Creates a new service environment using AWS KMS
+    /// Lock the secret key with AWS KMS
     Aws {
+        /// ARN of the key in AWS KMS, required
         #[arg(long = "arn", required = true)]
         arn: String,
-        #[arg(long = "rsa-pubkey", allow_hyphen_values = true)]
+        /// Its public key, as a file or text, to work without access to AWS
+        #[arg(
+            long = "rsa-pubkey",
+            value_name = "KEY",
+            value_hint = ValueHint::FilePath,
+            allow_hyphen_values = true
+        )]
         rsa_pubkey: Option<String>,
     },
-    /// Creates a new service environment using GCP KMS
+    /// Lock the secret key with Google Cloud KMS
     Gcp {
-        #[arg(long = "resource-name", required = true)]
+        /// Resource name of the key in Google Cloud KMS, required
+        #[arg(long = "resource-name", value_name = "NAME", required = true)]
         resource_name: String,
-        #[arg(long = "rsa-pubkey", allow_hyphen_values = true)]
+        /// Its public key, as a file or text, to work without access to Google Cloud
+        #[arg(
+            long = "rsa-pubkey",
+            value_name = "KEY",
+            value_hint = ValueHint::FilePath,
+            allow_hyphen_values = true
+        )]
         rsa_pubkey: Option<String>,
     },
-    /// Creates a new service environment using Azure Key Vault
+    /// Lock the secret key with Azure Key Vault
     Azure {
-        #[arg(long = "vault-url", required = true)]
+        /// Address of the key vault, such as https://team.vault.azure.net/, required
+        #[arg(long = "vault-url", value_name = "URL", required = true)]
         vault_url: String,
-        #[arg(long = "key-name", required = true)]
+        /// Name of the key, required
+        #[arg(long = "key-name", value_name = "NAME", required = true)]
         key_name: String,
-        #[arg(long = "key-version")]
+        /// Version of the key. Without it, the latest
+        #[arg(long = "key-version", value_name = "VERSION")]
         key_version: Option<String>,
-        #[arg(long = "rsa-pubkey", allow_hyphen_values = true)]
+        /// Its public key, as a file or text, to work without access to Azure
+        #[arg(
+            long = "rsa-pubkey",
+            value_name = "KEY",
+            value_hint = ValueHint::FilePath,
+            allow_hyphen_values = true
+        )]
         rsa_pubkey: Option<String>,
     },
 }
 
 #[derive(Debug, Args)]
 struct EnvNewUser {
+    /// Name of the environment, usually your own, required
     #[arg(short = 'n', long = "name", required = true)]
     name: String,
-    #[arg(short = 'e', long = "email", default_value = "")]
+    /// Your email
+    #[arg(
+        short = 'e',
+        long = "email",
+        default_value = "",
+        hide_default_value = true
+    )]
     email: String,
-    #[arg(short = 't', long = "tags", value_delimiter = ',')]
+    /// A tag, to find the environment. Can be used more than once
+    #[arg(short = 't', long = "tags", value_name = "TAG", value_delimiter = ',')]
     tags: Vec<String>,
+    /// Also add it to the active profile, with its binding
     #[arg(long = "add")]
     add: bool,
 }
 
 #[derive(Debug, Subcommand)]
 enum ProfileCommands {
-    /// Set up a new profile from a remote source
+    /// Connect to a profile
     #[command(aliases = ["setup"])]
     New {
         #[command(subcommand)]
         sub: ProfileNewSub,
     },
-    /// Set a profile as the active profile
+    /// Use a profile from now on
     #[command(aliases = ["active", "set-active", "current", "default", "set"], name = "activate")]
     Activate {
+        /// Name of the profile, required
         #[arg(short = 'n', long = "name", required = true)]
         name: String,
     },
-    /// List all local profiles (the active profile is highlighted)
+    /// List the profiles on this computer
     #[command(aliases = ["ls"])]
     List,
-    /// Sync the active profile with its remote source
+    /// Update the copy of the active profile now
     #[command(aliases = ["pull"])]
     Sync,
-    /// Remove a local profile
+    /// Remove the copy of a profile from this computer
     #[command(name = "rm", aliases = ["remove", "del", "delete"])]
     Delete {
+        /// Name of a profile that is not active, required
         #[arg(short = 'n', long = "name", required = true)]
         name: String,
     },
@@ -298,43 +383,67 @@ enum ProfileCommands {
 
 #[derive(Debug, Subcommand)]
 enum ProfileNewSub {
-    /// Set up a new profile backed by a git remote
+    /// Connect to a profile in a Git repository
     Git {
+        /// Name of the profile on this computer, required
         #[arg(short = 'n', long = "name", required = true)]
         name: String,
+        /// Never push changes
         #[arg(long = "read-only")]
         read_only: bool,
-        #[arg(long = "sync-interval", default_value = "1h0m0s")]
+        /// How old the copy may get, such as 30m or 24h
+        #[arg(long = "sync-interval", value_name = "TIME", default_value = "1h0m0s")]
         sync_interval: String,
-        #[arg(long = "repo", required = true)]
+        /// Address of the repository, which ends with .git, required
+        #[arg(long = "repo", value_name = "ADDRESS", required = true)]
         repo: String,
-        #[arg(long = "branch")]
+        /// Branch. Without it, that of the repository
+        #[arg(long = "branch", value_name = "NAME")]
         branch: Option<String>,
-        #[arg(long = "committer-email")]
+        /// Email for changes. Without it, that of your Git settings
+        #[arg(long = "committer-email", value_name = "EMAIL")]
         committer_email: Option<String>,
-        #[arg(long = "committer-name")]
+        /// Name for changes. Without it, that of your Git settings
+        #[arg(long = "committer-name", value_name = "NAME")]
         committer_name: Option<String>,
-        #[arg(long = "username")]
+        /// Username for HTTPS, always together with --token
+        #[arg(long = "username", value_name = "NAME")]
         username: Option<String>,
+        /// Token or password for HTTPS
         #[arg(long = "token", allow_hyphen_values = true)]
         token: Option<String>,
-        #[arg(long = "ssh-key", allow_hyphen_values = true)]
+        /// Private key for SSH, without a passphrase. Without it, your SSH agent
+        #[arg(
+            long = "ssh-key",
+            value_name = "FILE",
+            value_hint = ValueHint::FilePath,
+            allow_hyphen_values = true
+        )]
         ssh_key: Option<String>,
         /// Send the username and the token even if the connection has no encryption
         #[arg(long = "allow-http")]
         allow_http: bool,
     },
-    /// Set up a new profile backed by a http remote
+    /// Connect to a profile on a web server
     Http {
+        /// Name of the profile on this computer, required
         #[arg(short = 'n', long = "name", required = true)]
         name: String,
+        /// Such a profile is always read-only
         #[arg(long = "read-only")]
         read_only: bool,
-        #[arg(long = "sync-interval", default_value = "1h0m0s")]
+        /// How old the copy may get, such as 30m or 24h
+        #[arg(long = "sync-interval", value_name = "TIME", default_value = "1h0m0s")]
         sync_interval: String,
+        /// Address of the folder with environments.yaml, required
         #[arg(long = "url", required = true)]
         url: String,
-        #[arg(long = "auth-header", allow_hyphen_values = true)]
+        /// Header for signing in, such as 'Authorization: Bearer <token>'
+        #[arg(
+            long = "auth-header",
+            value_name = "HEADER",
+            allow_hyphen_values = true
+        )]
         auth_header: Option<String>,
         /// Send the header even if the connection has no encryption
         #[arg(long = "allow-http")]
@@ -343,170 +452,203 @@ enum ProfileNewSub {
 }
 
 #[derive(Debug, Args)]
+#[command(next_display_order = 1)]
 struct VaultListArgs {
-    /// Directory to search for vaults (default: current directory)
-    #[arg(short = 'd', long = "dir")]
+    /// Where to look. Without it, the current folder
+    #[arg(short = 'd', long = "dir", value_name = "FOLDER", value_hint = ValueHint::DirPath)]
     dir: Option<String>,
-    /// Search for vaults recursively in subdirectories
+    /// Also look in all folders below
     #[arg(short = 'r', long = "recursive")]
     recursive: bool,
-    /// Show detailed information about each vault
+    /// Show names, and how many secrets and readers there are
     #[arg(short = 'l', long = "details")]
     details: bool,
 }
 
 #[derive(Debug, Subcommand)]
 enum VaultCommands {
-    /// List all vaults in a directory
+    /// Find vaults
     #[command(aliases = ["ls", "find", "search"])]
     List(VaultListArgs),
-    /// Creates a new vault
-    #[command(aliases = ["create"])]
+    /// Create a vault
+    #[command(aliases = ["create"], next_display_order = 1)]
     New {
-        /// Public key(s) of environments to grant access to
-        #[arg(short = 'k', long = "env-pubkey", value_delimiter = ',')]
+        /// The environment with this public key can read it. Can be used more than once
+        #[arg(
+            short = 'k',
+            long = "env-pubkey",
+            value_name = "KEY",
+            value_delimiter = ','
+        )]
         env_pubkey: Vec<String>,
-        /// Search query to filter environments by name, email, or tag
-        #[arg(short = 's', long = "env-search", value_delimiter = ',')]
+        /// Environments with this word in their name, email or tags can read it
+        #[arg(
+            short = 's',
+            long = "env-search",
+            value_name = "WORD",
+            value_delimiter = ','
+        )]
         env_search: Vec<String>,
-        /// Use the self environment (the one registered on this machine)
+        /// You can read it, with your own environment on this computer
         #[arg(long = "env-self")]
         env_self: bool,
-        /// Use the environment registered with the current Kubernetes cluster
+        /// The current Kubernetes cluster can read it
         #[arg(long = "env-k8s")]
         env_k8s: bool,
-        /// Name for the SLV vault
+        /// Name of the vault. Without it, that of the file
         #[arg(long = "name")]
         name: Option<String>,
-        /// Namespace for the K8s SLV resource
-        #[arg(long = "k8s-namespace")]
+        /// Namespace for Kubernetes
+        #[arg(long = "k8s-namespace", value_name = "NAMESPACE")]
         k8s_namespace: Option<String>,
-        /// Store a partial hash of each secret to enable rotation detection (not recommended — leaks information about secrets)
+        /// Store a fingerprint of each value, which shows when it changes. Not recommended, because
+        /// it also helps to guess the value
         #[arg(long = "hash")]
         hash: bool,
-        /// Use post-quantum hybrid cryptography (X25519 + ML-KEM-1024); on by default
+        /// Use a quantum-safe key. This is the default, and -q=false turns it off
         #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", value_parser = parse_bool)]
         quantum_safe: Option<bool>,
-        /// Use classic ECC instead of post-quantum (X25519 + ML-KEM-1024)
+        /// Use a classic key instead of a quantum-safe one
         #[arg(long = "ecc")]
         ecc: bool,
     },
-    /// Update attributes of a vault
+    /// Change the name, or prepare a vault for Kubernetes
+    #[command(next_display_order = 1)]
     Update {
-        /// Name for the SLV vault
+        /// New name of the vault
         #[arg(long = "name")]
         name: Option<String>,
-        /// Namespace for the K8s SLV resource
-        #[arg(long = "k8s-namespace")]
+        /// Namespace for Kubernetes
+        #[arg(long = "k8s-namespace", value_name = "NAMESPACE")]
         k8s_namespace: Option<String>,
-        /// A K8s Secret that needs to be transformed to an SLV vault (Use '-' to read from stdin)
-        #[arg(long = "k8s-secret")]
+        /// Take over a Kubernetes secret from a .yaml, .yml or .json file, or - for the input
+        #[arg(long = "k8s-secret", value_name = "FILE", value_hint = ValueHint::FilePath)]
         k8s_secret: Option<String>,
-        /// Type of the K8s Secret (e.g. Opaque, kubernetes.io/tls, etc.)
-        #[arg(long = "k8s-secret-type")]
+        /// Type of the Kubernetes secret, such as kubernetes.io/tls
+        #[arg(long = "k8s-secret-type", value_name = "TYPE")]
         k8s_secret_type: Option<String>,
     },
-    /// Add, update, or import secrets into a vault
-    #[command(aliases = ["add", "set", "load", "import"])]
+    /// Add, change or import secrets
+    #[command(aliases = ["add", "set", "load", "import"], next_display_order = 1)]
     Put {
-        /// Name of the item
+        /// Name of the secret
         #[arg(short = 'n', long = "name")]
         name: Option<String>,
-        /// Value of the item to be used (Use - to read from stdin)
+        /// Its value, or - to read it from the input. Without it, SLV asks
         #[arg(long = "value", allow_hyphen_values = true)]
         value: Option<String>,
-        /// Secret to be added to the vault
+        /// The former name of --value
         #[arg(long = "secret", hide = true, allow_hyphen_values = true)]
         secret: Option<String>,
-        /// Path to the YAML/JSON/ENV file to be imported
-        #[arg(long = "file")]
+        /// Import a YAML, JSON or .env file
+        #[arg(long = "file", value_hint = ValueHint::FilePath)]
         file: Option<String>,
-        /// Store the value as plaintext (use only for non-sensitive config values)
+        /// Store the value without encryption. Doesn't apply to --file
         #[arg(long = "plaintext")]
         plaintext: bool,
-        /// Overwrite the secret if it already exists
+        /// Replace existing values without asking
         #[arg(long = "force")]
         force: bool,
     },
-    /// Get one or more secrets from a vault, or export the vault in a chosen format
-    #[command(aliases = ["show", "view", "read", "export", "dump"])]
+    /// Read one secret or all of them
+    #[command(aliases = ["show", "view", "read", "export", "dump"], next_display_order = 1)]
     Get {
-        /// Name of the item
+        /// Only the secret with this name
         #[arg(short = 'n', long = "name")]
         name: Option<String>,
-        /// Encode the returned value as base64
+        /// Encode the values as Base64
         #[arg(long = "base64")]
         base64: bool,
-        /// Returns the vault values with metadata
+        /// Add the time of encryption, and what is plain text. Only for json and yaml
         #[arg(long = "with-metadata")]
         with_metadata: bool,
-        /// Output format: json, yaml, or envar
+        /// json, yaml or envar
         #[arg(long = "format")]
         format: Option<String>,
     },
-    /// Run a command or shell with vault secrets loaded as environment variables
-    #[command(aliases = ["shell", "session", "venv", "virtualenv"])]
+    /// Run a program with the secrets as environment variables
+    #[command(aliases = ["shell", "session", "venv", "virtualenv"], next_display_order = 1)]
     Run {
-        /// Prefix to prepend to each secret name when exporting as an environment variable
-        #[arg(long = "prefix")]
+        /// Put this in front of every name
+        #[arg(long = "prefix", value_name = "TEXT")]
         prefix: Option<String>,
-        /// Command to run in the shell
-        #[arg(short = 'c', long = "command")]
+        /// The program and its options as one text, which is split at spaces
+        #[arg(short = 'c', long = "command", value_hint = ValueHint::CommandString)]
         command: Option<String>,
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        /// The program and its options, best after --. Without it, your shell
+        #[arg(
+            trailing_var_arg = true,
+            allow_hyphen_values = true,
+            value_name = "PROGRAM",
+            value_hint = ValueHint::CommandWithArguments
+        )]
         args: Vec<String>,
     },
-    /// Remove one or more secrets from a vault
-    #[command(name = "rm", aliases = ["del", "remove", "delete", "destroy", "erase"])]
+    /// Remove secrets
+    #[command(name = "rm", aliases = ["del", "remove", "delete", "destroy", "erase"], next_display_order = 1)]
     Delete {
-        /// Name of the item
-        #[arg(short = 'n', long = "name", required = true)]
+        /// Name of a secret, required. Can be used more than once
+        #[arg(short = 'n', long = "name", value_name = "NAME", required = true)]
         names: Vec<String>,
     },
-    /// Move secrets from a YAML/JSON/text file into a vault and replace them with references
-    #[command(aliases = ["reference"])]
+    /// Move values from a file into the vault, and leave references
+    #[command(aliases = ["reference"], next_display_order = 1)]
     Ref {
-        /// Path to the YAML/JSON/blob file to be referenced
-        #[arg(long = "file", required = true)]
+        /// The file to change, required
+        #[arg(long = "file", value_hint = ValueHint::FilePath, required = true)]
         file: String,
-        /// Name of the item
+        /// First part of the names, or the name for a file that moves into the vault as a whole
         #[arg(short = 'n', long = "name")]
         name: Option<String>,
-        /// Show the substitution result without writing to the file
+        /// Only show the result
         #[arg(long = "preview")]
         preview: bool,
-        /// Overwrite the secret if it already exists
+        /// Replace secrets with the same name. Without it, the new ones get a number
         #[arg(long = "force")]
         force: bool,
     },
-    /// Replace SLV references in a file with the actual values from the vault
+    /// Replace the references in a file with the values
+    #[command(next_display_order = 1)]
     Deref {
-        /// Path to the YAML/JSON/blob file to be referenced
-        #[arg(long = "file", required = true)]
+        /// The file to change, required
+        #[arg(long = "file", value_hint = ValueHint::FilePath, required = true)]
         file: String,
-        /// Show the substitution result without writing to the file
+        /// Only show the result
         #[arg(long = "preview")]
         preview: bool,
     },
-    /// Manage access to a vault
-    #[command(aliases = ["rights", "privilege", "permission", "permissions"])]
+    /// Change who can read a vault
+    #[command(aliases = ["rights", "privilege", "permission", "permissions"], next_display_order = 1)]
     Access {
-        /// Public key(s) of environments to grant access to
-        #[arg(short = 'k', long = "env-pubkey", value_delimiter = ',', global = true)]
+        /// The environment with this public key. Can be used more than once
+        #[arg(
+            short = 'k',
+            long = "env-pubkey",
+            value_name = "KEY",
+            value_delimiter = ',',
+            global = true
+        )]
         env_pubkey: Vec<String>,
-        /// Search query to filter environments by name, email, or tag
-        #[arg(short = 's', long = "env-search", value_delimiter = ',', global = true)]
+        /// Environments with this word in their name, email or tags. Can be used more than once
+        #[arg(
+            short = 's',
+            long = "env-search",
+            value_name = "WORD",
+            value_delimiter = ',',
+            global = true
+        )]
         env_search: Vec<String>,
-        /// Use the self environment (the one registered on this machine)
+        /// Your own environment on this computer
         #[arg(long = "env-self", global = true)]
         env_self: bool,
-        /// Use the environment registered with the current Kubernetes cluster
+        /// The environment of the current Kubernetes cluster
         #[arg(long = "env-k8s", global = true)]
         env_k8s: bool,
-        /// Use post-quantum hybrid cryptography (X25519 + ML-KEM-1024); on by default (used with k8s environment)
+        /// Use a quantum-safe key: with rm for the vault, with --env-k8s that of the cluster. This
+        /// is the default, and -q=false turns it off
         #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", value_parser = parse_bool, global = true)]
         quantum_safe: Option<bool>,
-        /// Use classic ECC instead of post-quantum (X25519 + ML-KEM-1024)
+        /// Use a classic key there instead
         #[arg(long = "ecc", global = true)]
         ecc: bool,
         #[command(subcommand)]
@@ -516,10 +658,10 @@ enum VaultCommands {
 
 #[derive(Debug, Subcommand)]
 enum VaultAccessSub {
-    /// Grants read access to a vault for the given environments/public keys
+    /// Give access to environments
     #[command(aliases = ["allow", "add", "share"])]
     Grant,
-    /// Remove access to a vault for the given environments/public keys
+    /// Take the access away from environments
     #[command(name = "rm", aliases = ["remove", "deny", "revoke", "restrict", "delete", "del"])]
     Remove,
 }
@@ -829,290 +971,6 @@ where
     })
 }
 
-fn find_subcommand<'a>(cmd: &'a clap::Command, name: &str) -> Option<&'a clap::Command> {
-    cmd.get_subcommands()
-        .find(|sub| sub.get_name() == name || sub.get_all_aliases().any(|alias| alias == name))
-}
-
-fn completion_directive(value: u8) -> (&'static str, &'static str) {
-    match value {
-        0 => ("0", "ShellCompDirectiveDefault"),
-        4 => ("4", "ShellCompDirectiveNoFileComp"),
-        _ => ("1", "ShellCompDirectiveError"),
-    }
-}
-
-fn emit_completions(lines: &[(String, Option<String>)], directive: u8, include_desc: bool) {
-    for (name, desc) in lines {
-        if include_desc && let Some(desc) = desc {
-            say!("{name}\t{desc}");
-        } else {
-            say!("{name}");
-        }
-    }
-    let (code, label) = completion_directive(directive);
-    say!(":{code}");
-    print_error(&format!("Completion ended with directive: {label}"));
-}
-
-fn vault_flag_value(words: &[String]) -> Option<String> {
-    let mut value = None;
-    let mut idx = 0;
-    while idx < words.len() {
-        let word = &words[idx];
-        if word == "-v" || word == "--vault" {
-            if let Some(next) = words.get(idx + 1) {
-                value = Some(next.clone());
-            }
-            idx += 2;
-            continue;
-        }
-        if let Some(v) = word.strip_prefix("--vault=") {
-            value = Some(v.to_string());
-        }
-        idx += 1;
-    }
-    value
-}
-
-fn handle_dynamic_complete(args: Vec<String>, include_desc: bool) -> Result<(), String> {
-    let root = Cli::command();
-    let prefix = args.last().cloned().unwrap_or_default();
-    let words: &[String] = if args.is_empty() {
-        &[]
-    } else {
-        &args[..args.len() - 1]
-    };
-    let mut ancestors: Vec<&clap::Command> = vec![&root];
-    let mut current: &clap::Command = &root;
-    for word in words {
-        if word.starts_with('-') {
-            continue;
-        }
-        if let Some(sub) = find_subcommand(current, word) {
-            current = sub;
-            ancestors.push(sub);
-        }
-    }
-    let command_path: Vec<&str> = ancestors.iter().map(|cmd| cmd.get_name()).collect();
-
-    if let Some(prev) = words.last() {
-        match prev.as_str() {
-            "-v" | "--vault" => {
-                match helpers::list_vault_files("", true) {
-                    Ok(mut files) => {
-                        files.sort();
-                        let lines: Vec<(String, Option<String>)> = files
-                            .into_iter()
-                            .filter(|f| f.starts_with(&prefix))
-                            .map(|f| (f, None))
-                            .collect();
-                        emit_completions(&lines, 0, include_desc);
-                    }
-                    Err(_) => emit_completions(&[], 1, include_desc),
-                }
-                return Ok(());
-            }
-            "-n" | "--name" => {
-                let is_profile_cmd = command_path.get(1).is_some_and(|name| *name == "profile");
-                if is_profile_cmd {
-                    let mut profiles = profiles::list().unwrap_or_default();
-                    profiles.sort();
-                    let lines = profiles
-                        .into_iter()
-                        .filter(|name| name.starts_with(&prefix))
-                        .map(|name| (name, None))
-                        .collect::<Vec<_>>();
-                    emit_completions(&lines, 4, false);
-                    return Ok(());
-                }
-                if command_path.get(1).is_some_and(|name| *name == "vault") {
-                    let Some(vault_path) = vault_flag_value(words) else {
-                        emit_completions(&[], 1, include_desc);
-                        return Ok(());
-                    };
-                    match Vault::open(&vault_path) {
-                        Ok(vault) => {
-                            let mut names = vault.get_item_names();
-                            names.sort();
-                            let lines = names
-                                .into_iter()
-                                .filter(|name| name.starts_with(&prefix))
-                                .map(|name| (name, None))
-                                .collect::<Vec<_>>();
-                            emit_completions(&lines, 4, false);
-                        }
-                        Err(_) => emit_completions(&[], 1, include_desc),
-                    }
-                    return Ok(());
-                }
-            }
-            _ => {}
-        }
-        if prev.starts_with('-') {
-            // Flag value without a registered completion function: default file completion.
-            emit_completions(&[], 0, include_desc);
-            return Ok(());
-        }
-    }
-
-    let required_flag_names = |path: &[&str]| -> Vec<&'static str> {
-        let mut names = Vec::new();
-        match path {
-            ["slv", "vault", ..] => {
-                names.push("vault");
-                if path.len() == 3 {
-                    match path[2] {
-                        "rm" => names.push("name"),
-                        "ref" | "deref" => names.push("file"),
-                        _ => {}
-                    }
-                }
-            }
-            ["slv", "env", "show", ..] => names.push("env-def"),
-            ["slv", "env", "add"] => names.push("env-def"),
-            ["slv", "env", "set-self"] => names.push("env-def"),
-            ["slv", "env", "new", "self"] => names.push("name"),
-            ["slv", "env", "new", "service", rest @ ..] => {
-                names.push("name");
-                match rest.first().copied() {
-                    Some("aws") => names.push("arn"),
-                    Some("gcp") => names.push("resource-name"),
-                    Some("azure") => {
-                        names.push("vault-url");
-                        names.push("key-name");
-                    }
-                    _ => {}
-                }
-            }
-            ["slv", "profile", "activate" | "rm" | "new", rest @ ..] => {
-                names.push("name");
-                match rest.first().copied() {
-                    Some("http") => names.push("url"),
-                    Some("git") => names.push("repo"),
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        names
-    };
-    let flag_was_changed = |long: &str, short: Option<char>| -> bool {
-        let long_form = format!("--{long}");
-        words.iter().any(|word| {
-            word == &long_form
-                || word.starts_with(&format!("{long_form}="))
-                || short.is_some_and(|ch| word == &format!("-{ch}"))
-        })
-    };
-    let find_flag = |name: &str| -> Option<&clap::Arg> {
-        for cmd in ancestors.iter().rev() {
-            if let Some(arg) = cmd.get_arguments().find(|arg| arg.get_long() == Some(name)) {
-                return Some(arg);
-            }
-        }
-        None
-    };
-    let required_names = required_flag_names(&command_path);
-    let mut required_lines: Vec<(String, Option<String>)> = Vec::new();
-    for name in required_names {
-        let Some(arg) = find_flag(name) else {
-            continue;
-        };
-        if flag_was_changed(name, arg.get_short()) {
-            continue;
-        }
-        let help = arg.get_help().map(|s| s.to_string());
-        let long_label = format!("--{name}");
-        if long_label.starts_with(&prefix) {
-            required_lines.push((long_label, help.clone()));
-        }
-        if let Some(short) = arg.get_short() {
-            let short_label = format!("-{short}");
-            if short_label.starts_with(&prefix) {
-                required_lines.push((short_label, help));
-            }
-        }
-    }
-    required_lines.sort_by(|a, b| a.0.cmp(&b.0));
-    let prefix_is_flag = prefix.starts_with('-');
-    if prefix_is_flag && !required_lines.is_empty() {
-        emit_completions(&required_lines, 4, include_desc);
-        return Ok(());
-    }
-    let mut candidates: Vec<(String, Option<String>)> = Vec::new();
-    let mut has_subcommands = false;
-    if prefix_is_flag {
-        let mut flag_lines: Vec<(String, Option<String>)> = Vec::new();
-        let mut seen_flags = std::collections::BTreeSet::new();
-        for (cmd_idx, cmd) in ancestors.iter().enumerate() {
-            let is_current = cmd_idx + 1 == ancestors.len();
-            for arg in cmd.get_arguments() {
-                if arg.is_hide_set() {
-                    continue;
-                }
-                if !is_current && !arg.is_global_set() {
-                    continue;
-                }
-                if let Some(long) = arg.get_long() {
-                    if matches!(long, "help" | "version") {
-                        continue;
-                    }
-                    let label = format!("--{long}");
-                    if label.starts_with(&prefix) && seen_flags.insert(label.clone()) {
-                        let help = arg.get_help().map(|s| s.to_string());
-                        flag_lines.push((label, help));
-                    }
-                }
-                if let Some(short) = arg.get_short() {
-                    if short == 'h' {
-                        continue;
-                    }
-                    let label = format!("-{short}");
-                    if label.starts_with(&prefix) && seen_flags.insert(label.clone()) {
-                        let help = arg.get_help().map(|s| s.to_string());
-                        flag_lines.push((label, help));
-                    }
-                }
-            }
-        }
-        flag_lines.sort_by(|a, b| a.0.cmp(&b.0));
-        candidates = flag_lines;
-    } else {
-        for sub in current.get_subcommands() {
-            if sub.is_hide_set() {
-                continue;
-            }
-            let name = sub.get_name().to_string();
-            if !name.starts_with(&prefix) {
-                continue;
-            }
-            has_subcommands = true;
-            let about = sub.get_about().map(|s| s.to_string());
-            candidates.push((name, about));
-        }
-        if current.get_name() == "slv"
-            && "help".starts_with(&prefix)
-            && !candidates.iter().any(|(n, _)| n == "help")
-        {
-            has_subcommands = true;
-            candidates.push((
-                "help".to_string(),
-                Some("Help about any command".to_string()),
-            ));
-        }
-        candidates.sort_by(|a, b| a.0.cmp(&b.0));
-        candidates.extend(required_lines);
-    }
-    let directive = if prefix_is_flag || has_subcommands {
-        4
-    } else {
-        0
-    };
-    emit_completions(&candidates, directive, include_desc);
-    Ok(())
-}
-
 fn run_inner(cli: Cli) -> Result<(), String> {
     if cli.version {
         say!("{}", version_info());
@@ -1128,22 +986,13 @@ fn run_inner(cli: Cli) -> Result<(), String> {
             say!("{}", version_info());
             Ok(())
         }
-        Commands::Completion { shell } => {
-            let cmd = &mut Cli::command();
-            let mut buffer = Vec::new();
-            let target = match shell {
-                CompletionShell::Bash => clap_complete::Shell::Bash,
-                CompletionShell::Zsh => clap_complete::Shell::Zsh,
-                CompletionShell::Fish => clap_complete::Shell::Fish,
-                CompletionShell::Powershell => clap_complete::Shell::PowerShell,
-                CompletionShell::Elvish => clap_complete::Shell::Elvish,
-            };
-            generate(target, cmd, "slv", &mut buffer);
-            write_out(&buffer);
+        Commands::Completion {
+            shell,
+            no_descriptions,
+        } => {
+            write_out(completion::script(shell, !no_descriptions).as_bytes());
             Ok(())
         }
-        Commands::Complete { args } => handle_dynamic_complete(args, true),
-        Commands::CompleteNoDesc { args } => handle_dynamic_complete(args, false),
         Commands::Tui => slv_tui::run().map_err(|e| e.to_string()),
         Commands::System { command } => match command {
             SystemCommands::Reset { yes } => {
@@ -2135,6 +1984,10 @@ fn read_entries(vault: &mut Vault, name: Option<&str>) -> Result<Vec<Entry>, Str
 }
 
 pub fn run() -> i32 {
+    if let Some(answer) = completion::answer(std::env::args_os().skip(1)) {
+        write_out(answer.as_bytes());
+        return 0;
+    }
     let cli = match parse_args(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {

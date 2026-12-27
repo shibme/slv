@@ -74,6 +74,11 @@ jobs:
         run: |
           python3 tests/terminal/cli.py target/debug/slv
           python3 tests/terminal/tui.py target/debug/slv
+      - name: Test completion in all shells
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq --no-install-recommends zsh fish elvish
+          python3 tests/terminal/completion.py target/debug/slv bash zsh fish elvish pwsh
       - name: Test the C library
         run: tests/c-library/run.sh
 

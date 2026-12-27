@@ -860,6 +860,10 @@ impl Profile {
 
     fn get_env_manifest(&self) -> Result<EnvManifest, ProfileError> {
         self.pull_on_due()?;
+        self.read_env_manifest()
+    }
+
+    fn read_env_manifest(&self) -> Result<EnvManifest, ProfileError> {
         if !commons::dir_exists(&self.data_dir) {
             return Err(ProfileError::Message(
                 "profile data directory not found".to_string(),
@@ -882,6 +886,13 @@ impl Profile {
 
     pub fn list_envs(&self) -> Result<Vec<Environment>, ProfileError> {
         let manifest = self.get_env_manifest()?;
+        Ok(manifest.list_envs().into_iter().cloned().collect())
+    }
+
+    /// The environments of the copy, however old it is. This is for suggestions while somebody
+    /// types, which can't wait for a server, and must not ask for access to the keychain.
+    pub fn list_known_envs(&self) -> Result<Vec<Environment>, ProfileError> {
+        let manifest = self.read_env_manifest()?;
         Ok(manifest.list_envs().into_iter().cloned().collect())
     }
 
@@ -1293,6 +1304,7 @@ mod tests {
             symlink(target, &link).unwrap();
             let error = profile.list_envs().unwrap_err().to_string();
             assert!(error.contains("leads out of the repository"), "{error}");
+            assert!(profile.list_known_envs().is_err());
             fs::remove_file(&link).unwrap();
         }
         symlink("shared/all.yaml", &link).unwrap();
@@ -1306,5 +1318,6 @@ mod tests {
         manifest.put_env(env).unwrap();
         assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
         assert_eq!(profile.list_envs().unwrap().len(), 1);
+        assert_eq!(profile.list_known_envs().unwrap().len(), 1);
     }
 }

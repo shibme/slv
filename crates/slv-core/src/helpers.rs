@@ -1,9 +1,14 @@
 //! Finds the vaults in a folder.
 
 use crate::vaults::is_vault_file_name;
+use std::collections::VecDeque;
 use std::fs::{self, DirEntry};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+/// Folders that have many files, but no vaults.
+const WITHOUT_VAULTS: [&str; 2] = [".git", "node_modules"];
 
 fn read_sorted(dir: &Path) -> io::Result<Vec<DirEntry>> {
     let mut entries = fs::read_dir(dir)?.collect::<io::Result<Vec<_>>>()?;
@@ -47,6 +52,32 @@ fn collect(entries: Vec<DirEntry>, below: &Path, recursive: bool, found: &mut Ve
     }
 }
 
+/// Finds vaults to suggest while somebody types: those in a folder and in all below it, the
+/// nearest first. What takes longer than `patience` is left out.
+pub fn nearby_vault_files(base: &Path, patience: Duration) -> Vec<String> {
+    let begin = Instant::now();
+    let mut found = Vec::new();
+    let mut folders = VecDeque::from([PathBuf::new()]);
+    // Nobody has a project in there, but the whole computer.
+    let only_here = base.parent().is_none() || Some(base) == std::env::home_dir().as_deref();
+    while let Some(folder) = folders.pop_front()
+        && begin.elapsed() < patience
+    {
+        for entry in read_sorted(&base.join(&folder)).unwrap_or_default() {
+            let name = entry.file_name();
+            let path = folder.join(&name);
+            if is_folder(&entry) {
+                if !only_here && !WITHOUT_VAULTS.iter().any(|other| name == *other) {
+                    folders.push_back(path);
+                }
+            } else if is_vault(&entry) {
+                found.push(path.to_string_lossy().into_owned());
+            }
+        }
+    }
+    found
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -88,6 +119,23 @@ mod tests {
         assert!(list_vault_files("/does/not/exist", true).is_err());
     }
 
+    #[test]
+    fn the_nearest_vaults_come_first_and_only_as_long_as_there_is_time() {
+        let temp = folder_with(&[
+            "a/deep/x.slv.yaml",
+            "node_modules/n.slv.yaml",
+            ".git/g.slv.yaml",
+            ".config/c.slv.yaml",
+            "z.slv.yaml",
+        ]);
+        let find = |patience| with_slashes(nearby_vault_files(temp.path(), patience));
+        assert_eq!(
+            find(Duration::from_secs(60)),
+            ["z.slv.yaml", ".config/c.slv.yaml", "a/deep/x.slv.yaml"]
+        );
+        assert!(find(Duration::ZERO).is_empty());
+    }
+
     #[cfg(unix)]
     #[test]
     fn links_and_locked_folders_are_no_problem() {
@@ -111,7 +159,10 @@ mod tests {
             expected.insert(2, "locked/l.slv.yaml");
         }
         let listed = list_vault_files(base.to_str().unwrap(), true).unwrap();
+        let mut nearby = nearby_vault_files(base, Duration::from_secs(60));
         set_mode(0o700);
+        nearby.sort();
         assert_eq!(listed, expected);
+        assert_eq!(nearby, expected);
     }
 }
