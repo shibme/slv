@@ -93,29 +93,23 @@ static APP_DATA_DIR: OnceLock<String> = OnceLock::new();
 
 /// Go `config.GetAppDataDir`: `SLV_APP_DATA_DIR` override or user config dir / slv.
 /// Like Go, resolve and create the directory once per process.
+///
+/// Many containers have a read-only file system, and most commands can do without the directory.
+/// So it may be missing, and only those who write into it have to report that.
 pub fn get_app_data_dir() -> String {
     APP_DATA_DIR
         .get_or_init(|| {
-            if let Ok(root) = std::env::var(ENVAR_SLV_APP_DATA_DIR)
-                && !root.is_empty()
-            {
-                if let Err(err) = std::fs::create_dir_all(&root) {
-                    eprintln!("Error in creating the app data directory: {err}");
-                    std::process::exit(1);
-                }
-                return root;
-            }
-            let root = match user_config_dir() {
-                Ok(root) => format!("{root}/{APP_NAME_LOWERCASE}"),
-                Err(err) => {
-                    eprintln!("Error while getting slv app data path: {err}");
-                    std::process::exit(1);
-                }
+            let root = match std::env::var(ENVAR_SLV_APP_DATA_DIR) {
+                Ok(root) if !root.is_empty() => root,
+                _ => match user_config_dir() {
+                    Ok(root) => format!("{root}/{APP_NAME_LOWERCASE}"),
+                    Err(err) => {
+                        eprintln!("Error while getting slv app data path: {err}");
+                        std::process::exit(1);
+                    }
+                },
             };
-            if let Err(err) = std::fs::create_dir_all(&root) {
-                eprintln!("Error in creating the app data directory: {err}");
-                std::process::exit(1);
-            }
+            let _ = std::fs::create_dir_all(&root);
             root
         })
         .clone()

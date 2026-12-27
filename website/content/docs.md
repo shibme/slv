@@ -800,7 +800,7 @@ Protect the variable, so that only protected branches get it. SLV doesn't hide v
 
 ### Containers
 
-Copy the program from the SLV image into your own. It has no dependencies, so it runs in every Linux image:
+Copy the program from the SLV image into your own. It has no dependencies, so it runs in every Linux image, also with a read-only file system:
 
 ```dockerfile
 FROM node:26-slim

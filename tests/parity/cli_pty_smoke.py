@@ -83,6 +83,20 @@ def check_unanswered_questions(work: pathlib.Path, env: dict[str, str], secret_k
     assert run_isolated(["vault", "get", *vault], work, reader).stdout.strip() == "new value"
 
 
+def check_without_data_directory(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
+    """Containers often have a read-only file system. Only what stores something there may fail."""
+    a_file = work / "a-file"
+    a_file.write_text("")
+    env = {**env, "SLV_APP_DATA_DIR": str(a_file / "slv"), "SLV_ENV_SECRET_KEY": secret_key}
+    got = run_isolated(["vault", "get", "-v", "pty.slv.yaml", "-n", "interactive_secret"], work, env)
+    assert got.stdout.strip() == "new value", got.stdout
+    proc = subprocess.run(
+        [str(BIN), "profile", "new", "http", "--name", "x", "--url", "http://127.0.0.1:1"],
+        cwd=work, env=env, capture_output=True, text=True, timeout=30,
+    )
+    assert proc.returncode == 1 and proc.stderr.strip(), f"{proc.returncode}: {proc.stdout}{proc.stderr}"
+
+
 def check_root_environment(base: pathlib.Path, env: dict[str, str]) -> None:
     """The root environment gets access to every vault, and keeps it when others lose theirs."""
     work, site = base / "work", base / "site"
@@ -228,6 +242,7 @@ def main() -> int:
             print(f"value changed after declining overwrite: {got!r}", file=sys.stderr)
             return 1
         check_unanswered_questions(work, env, sk)
+        check_without_data_directory(work, env, sk)
         check_root_environment(base, env)
     print("CLI PTY smoke: ok")
     return 0

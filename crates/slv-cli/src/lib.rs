@@ -1932,7 +1932,7 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             println!(
                 "Vault {} transformed to K8s resource {}",
                 vault_file,
-                name.unwrap_or_default()
+                vault.name()
             );
             Ok(())
         }

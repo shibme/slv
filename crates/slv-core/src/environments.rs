@@ -152,7 +152,12 @@ impl Environment {
         if self.env_type != USER {
             return Err(EnvironmentError::MarkingSelfNonUserEnv);
         }
-        let path = PathBuf::from(config::get_app_data_dir()).join(SELF_ENV_FILE_NAME);
+        let dir = PathBuf::from(config::get_app_data_dir());
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            let dir = dir.display();
+            EnvironmentError::Message(format!("SLV can't store anything in {dir}: {error}"))
+        })?;
+        let path = dir.join(SELF_ENV_FILE_NAME);
         let value =
             serde_json::to_value(self).map_err(|e| EnvironmentError::Message(e.to_string()))?;
         commons::write_to_yaml(&path, &value).map_err(EnvironmentError::Message)

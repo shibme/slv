@@ -457,6 +457,15 @@ impl SealedSecret {
         }
     }
 
+    /// True if a text was made to be a sealed secret, even if it can't be read.
+    pub fn is_marked(value: &str) -> bool {
+        let mut parts = value.split('_');
+        parts.next() == Some(SLV_PREFIX)
+            && parts.next().is_some_and(|kind| {
+                kind.len() == 3 && kind.is_ascii() && kind.ends_with(SEALED_SECRET_ABBREV)
+            })
+    }
+
     pub fn from_string(value: &str) -> Result<Self, CryptoError> {
         let sliced: Vec<&str> = value.split('_').collect();
         if sliced.len() != 3 && sliced.len() != 4 {

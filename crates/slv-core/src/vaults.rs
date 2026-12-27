@@ -526,7 +526,8 @@ impl Vault {
             .get(name)
             .cloned()
             .ok_or(VaultError::ItemNotFound)?;
-        let mut plaintext = true;
+        // A damaged value, or one from a newer version of SLV, must never pass for the secret itself.
+        let mut plaintext = !SealedSecret::is_marked(&raw_value);
         let mut encrypted_at = None;
         let mut hash = String::new();
         if let Ok(sealed_secret) = SealedSecret::from_string(&raw_value) {
@@ -1243,6 +1244,40 @@ mod tests {
                 String::from_utf8_lossy(&original),
                 "rewrite mismatch for {name}"
             );
+        }
+    }
+
+    #[test]
+    fn a_damaged_secret_is_an_error_and_no_plaintext() {
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        let mut vault = Vault::open(fixtures.join("ecc.slv.yaml").to_str().unwrap()).unwrap();
+        let mut read = |value: &str| {
+            let data = &mut vault.spec.data;
+            data.insert("x".to_string(), value.to_string());
+            let item = vault.get("x").unwrap();
+            let sealed = !item.is_plaintext();
+            *item.secret_key.lock().unwrap() = Some(SecretKey::new(KeyType::Vault).unwrap());
+            (sealed, item.value_string().ok())
+        };
+        for damaged in [
+            "SLV_VSS_",
+            "SLV_VSS_AFLGWL75",
+            "SLV_VSS_AFLG_AFLGWL75",
+            "SLV_VSS",
+        ] {
+            assert_eq!(read(damaged), (true, None), "{damaged}");
+        }
+        for plain in [
+            "",
+            "x",
+            "SLV_VSSX",
+            "SLV_VPK_ABC",
+            "slv_vss_abc",
+            "SLV",
+            "SLV_\u{1f511}SS_",
+        ] {
+            assert_eq!(read(plain), (false, Some(plain.to_string())), "{plain}");
         }
     }
 }
