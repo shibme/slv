@@ -2,23 +2,32 @@
 
 #![forbid(unsafe_code)]
 
-use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+mod output;
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use clap_complete::generate;
-use serde::Serialize;
+use output::{
+    TableCell, TableColumn, one_line, print_error, print_file, print_value, render_light_table,
+    say, write_out,
+};
 use slv_core::config;
 use slv_core::crypto::PublicKey;
 use slv_core::environments::{self, Environment};
 use slv_core::envproviders;
+use slv_core::export::{self, Entry, Format};
 use slv_core::helpers;
 use slv_core::input;
-use slv_core::profiles;
+use slv_core::notices;
+use slv_core::profiles::{self, Profile, ProfileError};
 use slv_core::session;
-use slv_core::vaults::Vault;
+use slv_core::vaults::{Vault, VaultError};
 use std::collections::BTreeMap;
-use std::io::{IsTerminal, Write};
+use std::ffi::OsString;
+use std::io::IsTerminal;
 use std::path::Path;
 use std::time::Duration;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// SLV — Secure Local Vault: encrypt and share secrets alongside your code
 #[derive(Debug, Parser)]
@@ -135,7 +144,7 @@ enum EnvCommands {
     #[command(name = "ls", aliases = ["list", "search", "find", "get"])]
     List {
         /// Search query to filter environments by name, email, or tag
-        #[arg(short = 's', long = "env-search")]
+        #[arg(short = 's', long = "env-search", value_delimiter = ',')]
         env_search: Vec<String>,
         /// Include the Environment Definition String (EDS) in the output
         #[arg(long = "show-env-def")]
@@ -144,9 +153,9 @@ enum EnvCommands {
     /// Remove an environment from the active profile
     #[command(name = "rm", aliases = ["remove", "delete", "del"])]
     LsRemove {
-        #[arg(short = 's', long = "env-search")]
+        #[arg(short = 's', long = "env-search", value_delimiter = ',')]
         env_search: Vec<String>,
-        #[arg(short = 'k', long = "env-pubkey")]
+        #[arg(short = 'k', long = "env-pubkey", value_delimiter = ',')]
         env_pubkey: Vec<String>,
         #[arg(long = "env-self")]
         env_self: bool,
@@ -182,7 +191,7 @@ enum EnvShowSub {
     /// Show the environment registered with the current Kubernetes cluster
     #[command(aliases = ["k8s-cluster"], name = "k8s")]
     K8s {
-        #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, default_missing_value = "true")]
+        #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", value_parser = parse_bool)]
         quantum_safe: Option<bool>,
         #[arg(long = "ecc")]
         ecc: bool,
@@ -191,7 +200,7 @@ enum EnvShowSub {
 
 #[derive(Debug, Args)]
 struct EnvNew {
-    #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, default_missing_value = "true", global = true)]
+    #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", value_parser = parse_bool, global = true)]
     quantum_safe: Option<bool>,
     #[arg(long = "ecc", global = true)]
     ecc: bool,
@@ -214,7 +223,7 @@ struct EnvNewService {
     name: String,
     #[arg(short = 'e', long = "email", default_value = "", global = true)]
     email: String,
-    #[arg(short = 't', long = "tags", global = true)]
+    #[arg(short = 't', long = "tags", value_delimiter = ',', global = true)]
     tags: Vec<String>,
     #[arg(long = "add", global = true)]
     add: bool,
@@ -231,14 +240,14 @@ enum EnvNewServiceSub {
     Aws {
         #[arg(long = "arn", required = true)]
         arn: String,
-        #[arg(long = "rsa-pubkey")]
+        #[arg(long = "rsa-pubkey", allow_hyphen_values = true)]
         rsa_pubkey: Option<String>,
     },
     /// Creates a new service environment using GCP KMS
     Gcp {
         #[arg(long = "resource-name", required = true)]
         resource_name: String,
-        #[arg(long = "rsa-pubkey")]
+        #[arg(long = "rsa-pubkey", allow_hyphen_values = true)]
         rsa_pubkey: Option<String>,
     },
     /// Creates a new service environment using Azure Key Vault
@@ -249,7 +258,7 @@ enum EnvNewServiceSub {
         key_name: String,
         #[arg(long = "key-version")]
         key_version: Option<String>,
-        #[arg(long = "rsa-pubkey")]
+        #[arg(long = "rsa-pubkey", allow_hyphen_values = true)]
         rsa_pubkey: Option<String>,
     },
 }
@@ -260,7 +269,7 @@ struct EnvNewUser {
     name: String,
     #[arg(short = 'e', long = "email", default_value = "")]
     email: String,
-    #[arg(short = 't', long = "tags")]
+    #[arg(short = 't', long = "tags", value_delimiter = ',')]
     tags: Vec<String>,
     #[arg(long = "add")]
     add: bool,
@@ -314,10 +323,13 @@ enum ProfileNewSub {
         committer_name: Option<String>,
         #[arg(long = "username")]
         username: Option<String>,
-        #[arg(long = "token")]
+        #[arg(long = "token", allow_hyphen_values = true)]
         token: Option<String>,
-        #[arg(long = "ssh-key")]
+        #[arg(long = "ssh-key", allow_hyphen_values = true)]
         ssh_key: Option<String>,
+        /// Send the username and the token even if the connection has no encryption
+        #[arg(long = "allow-http")]
+        allow_http: bool,
     },
     /// Set up a new profile backed by a http remote
     Http {
@@ -329,8 +341,11 @@ enum ProfileNewSub {
         sync_interval: String,
         #[arg(long = "url", required = true)]
         url: String,
-        #[arg(long = "auth-header")]
+        #[arg(long = "auth-header", allow_hyphen_values = true)]
         auth_header: Option<String>,
+        /// Send the header even if the connection has no encryption
+        #[arg(long = "allow-http")]
+        allow_http: bool,
     },
 }
 
@@ -356,10 +371,10 @@ enum VaultCommands {
     #[command(aliases = ["create"])]
     New {
         /// Public key(s) of environments to grant access to
-        #[arg(short = 'k', long = "env-pubkey")]
+        #[arg(short = 'k', long = "env-pubkey", value_delimiter = ',')]
         env_pubkey: Vec<String>,
         /// Search query to filter environments by name, email, or tag
-        #[arg(short = 's', long = "env-search")]
+        #[arg(short = 's', long = "env-search", value_delimiter = ',')]
         env_search: Vec<String>,
         /// Use the self environment (the one registered on this machine)
         #[arg(long = "env-self")]
@@ -377,7 +392,7 @@ enum VaultCommands {
         #[arg(long = "hash")]
         hash: bool,
         /// Use post-quantum hybrid cryptography (X25519 + ML-KEM-1024); on by default
-        #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, default_missing_value = "true")]
+        #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", value_parser = parse_bool)]
         quantum_safe: Option<bool>,
         /// Use classic ECC instead of post-quantum (X25519 + ML-KEM-1024)
         #[arg(long = "ecc")]
@@ -405,10 +420,10 @@ enum VaultCommands {
         #[arg(short = 'n', long = "name")]
         name: Option<String>,
         /// Value of the item to be used (Use - to read from stdin)
-        #[arg(long = "value")]
+        #[arg(long = "value", allow_hyphen_values = true)]
         value: Option<String>,
         /// Secret to be added to the vault
-        #[arg(long = "secret", hide = true)]
+        #[arg(long = "secret", hide = true, allow_hyphen_values = true)]
         secret: Option<String>,
         /// Path to the YAML/JSON/ENV file to be imported
         #[arg(long = "file")]
@@ -484,10 +499,10 @@ enum VaultCommands {
     #[command(aliases = ["rights", "privilege", "permission", "permissions"])]
     Access {
         /// Public key(s) of environments to grant access to
-        #[arg(short = 'k', long = "env-pubkey", global = true)]
+        #[arg(short = 'k', long = "env-pubkey", value_delimiter = ',', global = true)]
         env_pubkey: Vec<String>,
         /// Search query to filter environments by name, email, or tag
-        #[arg(short = 's', long = "env-search", global = true)]
+        #[arg(short = 's', long = "env-search", value_delimiter = ',', global = true)]
         env_search: Vec<String>,
         /// Use the self environment (the one registered on this machine)
         #[arg(long = "env-self", global = true)]
@@ -496,7 +511,7 @@ enum VaultCommands {
         #[arg(long = "env-k8s", global = true)]
         env_k8s: bool,
         /// Use post-quantum hybrid cryptography (X25519 + ML-KEM-1024); on by default (used with k8s environment)
-        #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, default_missing_value = "true", global = true)]
+        #[arg(short = 'q', long = "quantum-safe", num_args = 0..=1, require_equals = true, default_missing_value = "true", value_name = "BOOL", value_parser = parse_bool, global = true)]
         quantum_safe: Option<bool>,
         /// Use classic ECC instead of post-quantum (X25519 + ML-KEM-1024)
         #[arg(long = "ecc", global = true)]
@@ -533,203 +548,6 @@ const VERSION_ART: &str = r#" ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓�
  ░░░░░░▒▒▒▒▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
 ░░░░░▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒
  ░░░▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒   "#;
-
-fn colors_enabled() -> bool {
-    if let Ok(force) = std::env::var("FORCE_COLOR")
-        && !force.is_empty()
-        && force != "0"
-        && !force.eq_ignore_ascii_case("false")
-    {
-        return true;
-    }
-    if let Ok(no_color) = std::env::var("NO_COLOR")
-        && !no_color.is_empty()
-        && no_color != "0"
-    {
-        return false;
-    }
-    std::env::var("TERM")
-        .map(|term| term != "dumb")
-        .unwrap_or(true)
-}
-
-struct TableColumn {
-    min_width: usize,
-    max_width: Option<usize>,
-    align_right: bool,
-}
-
-struct TableCell {
-    text: String,
-    red: bool,
-}
-
-impl TableCell {
-    fn plain(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            red: false,
-        }
-    }
-
-    fn red(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            red: true,
-        }
-    }
-}
-
-fn wrap_cell(text: &str, max_width: usize) -> Vec<String> {
-    if max_width == 0 || text.width() <= max_width {
-        return vec![text.to_string()];
-    }
-    let mut lines = Vec::new();
-    let mut current = String::new();
-    let mut current_len = 0usize;
-    for word in text.split_whitespace() {
-        let word_len = word.width();
-        if current_len > 0 && current_len + 1 + word_len <= max_width {
-            current.push(' ');
-            current.push_str(word);
-            current_len += 1 + word_len;
-        } else {
-            if !current.is_empty() {
-                lines.push(std::mem::take(&mut current));
-                current_len = 0;
-            }
-            if word_len <= max_width {
-                current.push_str(word);
-                current_len = word_len;
-            } else {
-                let mut chunk = String::new();
-                let mut chunk_len = 0usize;
-                for ch in word.chars() {
-                    let w = ch.width().unwrap_or(0);
-                    if chunk_len > 0 && chunk_len + w > max_width {
-                        lines.push(std::mem::take(&mut chunk));
-                        chunk_len = 0;
-                    }
-                    chunk.push(ch);
-                    chunk_len += w;
-                }
-                if !chunk.is_empty() {
-                    current = chunk;
-                    current_len = chunk_len;
-                }
-            }
-        }
-    }
-    if !current.is_empty() || lines.is_empty() {
-        lines.push(current);
-    }
-    lines
-}
-
-fn render_light_table(
-    headers: &[&str],
-    rows: &[Vec<TableCell>],
-    columns: Option<&[TableColumn]>,
-) -> String {
-    let colors = colors_enabled();
-    let header_texts: Vec<String> = headers.iter().map(|h| h.to_uppercase()).collect();
-    let column_count = headers.len();
-    let mut wrapped_rows: Vec<Vec<Vec<String>>> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let mut wrapped_row = Vec::with_capacity(column_count);
-        for idx in 0..column_count {
-            let text = row.get(idx).map(|c| c.text.as_str()).unwrap_or("");
-            let max_width = columns
-                .and_then(|cols| cols.get(idx))
-                .and_then(|col| col.max_width)
-                .unwrap_or(0);
-            wrapped_row.push(if max_width > 0 {
-                wrap_cell(text, max_width)
-            } else {
-                vec![text.to_string()]
-            });
-        }
-        wrapped_rows.push(wrapped_row);
-    }
-    let mut widths = Vec::with_capacity(column_count);
-    for idx in 0..column_count {
-        let mut width = header_texts[idx].width();
-        for row in &wrapped_rows {
-            for line in &row[idx] {
-                width = width.max(line.width());
-            }
-        }
-        if let Some(col) = columns.and_then(|cols| cols.get(idx)) {
-            width = width.max(col.min_width);
-            if let Some(max) = col.max_width {
-                width = width.min(max);
-            }
-        }
-        widths.push(width);
-    }
-    let border = |left: char, mid: char, right: char| -> String {
-        let segments: Vec<String> = widths.iter().map(|w| "─".repeat(w + 2)).collect();
-        format!(
-            "{left}{}{right}
-",
-            segments.join(&mid.to_string())
-        )
-    };
-    let mut out = String::new();
-    out.push_str(&border('┌', '┬', '┐'));
-    // Header line
-    out.push('│');
-    for (idx, header) in header_texts.iter().enumerate() {
-        let width = widths[idx];
-        let pad = width.saturating_sub(header.width());
-        let rendered = if colors {
-            format!("[1m{header}[0m")
-        } else {
-            header.clone()
-        };
-        out.push(' ');
-        out.push_str(&rendered);
-        out.push_str(&" ".repeat(pad));
-        out.push(' ');
-        out.push('│');
-    }
-    out.push('\n');
-    out.push_str(&border('├', '┼', '┤'));
-    for (row_idx, row) in wrapped_rows.iter().enumerate() {
-        let line_count = row.iter().map(Vec::len).max().unwrap_or(1);
-        for line_idx in 0..line_count {
-            out.push('│');
-            for idx in 0..column_count {
-                let width = widths[idx];
-                let text = row[idx].get(line_idx).map(String::as_str).unwrap_or("");
-                let plain_len = text.width();
-                let pad = width.saturating_sub(plain_len);
-                let align_right = columns
-                    .and_then(|cols| cols.get(idx))
-                    .is_some_and(|col| col.align_right);
-                let red = rows[row_idx].get(idx).is_some_and(|c| c.red);
-                let rendered = if red && colors {
-                    format!("[31m{text}[0m")
-                } else {
-                    text.to_string()
-                };
-                out.push(' ');
-                if align_right {
-                    out.push_str(&" ".repeat(pad));
-                    out.push_str(&rendered);
-                } else {
-                    out.push_str(&rendered);
-                    out.push_str(&" ".repeat(pad));
-                }
-                out.push(' ');
-                out.push('│');
-            }
-            out.push('\n');
-        }
-    }
-    out.push_str(&border('└', '┴', '┘'));
-    out
-}
 
 fn show_vault(vault: &Vault) -> Result<(), String> {
     let items = vault.get_all_items().map_err(|e| e.to_string())?;
@@ -770,9 +588,9 @@ fn show_vault(vault: &Vault) -> Result<(), String> {
         }
         data_rows.push(row);
     }
-    println!("Vault Name: {}", vault.name());
-    println!("Vault Data:");
-    print!("{}", render_light_table(&headers, &data_rows, None));
+    say!("Vault Name: {}", vault.name());
+    say!("Vault Data:");
+    write_out(render_light_table(&headers, &data_rows, None).as_bytes());
 
     let accessors = vault.list_accessors().map_err(|e| e.to_string())?;
     let profile = profiles::get_active_profile().ok();
@@ -808,11 +626,9 @@ fn show_vault(vault: &Vault) -> Result<(), String> {
             TableCell::plain(name),
         ]);
     }
-    println!("Accessible by:");
-    print!(
-        "{}",
-        render_light_table(&["Public Key", "Type", "Name"], &access_rows, None)
-    );
+    say!("Accessible by:");
+    let table = render_light_table(&["Public Key", "Type", "Name"], &access_rows, None);
+    write_out(table.as_bytes());
     Ok(())
 }
 
@@ -869,13 +685,13 @@ fn show_env_with_def(
     }
     let width = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 2;
     for (label, value) in rows {
-        println!("{label:<width$}{value}");
+        say!("{label:<width$}{}", one_line(&value));
     }
     let generated_def = env.to_def_str(omit_binding_from_eds).ok();
     let def = original_def.or(generated_def.as_deref());
     if include_eds && let Some(def) = def {
-        println!("------------------------------------------------------------");
-        println!("{:<17}{}", "Env Definition:", def);
+        say!("------------------------------------------------------------");
+        say!("{:<17}{}", "Env Definition:", def);
     }
 }
 
@@ -898,12 +714,19 @@ fn unlock_vault(vault: &mut Vault) -> Result<(), String> {
     Ok(())
 }
 
+/// Notices go where they don't mix with the output that a script reads.
+fn show_notices() {
+    for notice in notices::take() {
+        print_error(&format!("Warning: {notice}"));
+    }
+}
+
 /// Asks before something is replaced or deleted. A person may decline, which is no error.
 /// If nobody is at the terminal, a script has to learn that nothing has happened.
 fn confirm(question: &str, expected: &str, otherwise: &str) -> Result<bool, String> {
     let confirmed = input::get_confirmation(question, expected).unwrap_or(false);
     if !confirmed && !input::is_interactive() {
-        println!();
+        say!();
         return Err(otherwise.to_string());
     }
     Ok(confirmed)
@@ -937,8 +760,7 @@ fn resolve_public_keys(
         keys.push(PublicKey::from_string(&self_env.public_key).map_err(|e| e.to_string())?);
     }
     if k8s_flag {
-        let pk = session::get_public_key_from_k8s_preferred(config::APP_NAME_LOWERCASE, pq)
-            .map_err(|e| e.to_string())?;
+        let pk = session::get_cluster_public_key(pq).map_err(|e| e.to_string())?;
         keys.push(PublicKey::from_string(&pk).map_err(|e| e.to_string())?);
     }
     if keys.is_empty() {
@@ -951,6 +773,67 @@ fn resolve_public_keys(
         keys.push(PublicKey::from_string(&root_env.public_key).map_err(|e| e.to_string())?);
     }
     Ok(keys)
+}
+
+/// The words that older versions, which were written in Go, take for yes and no.
+fn parse_bool(text: &str) -> Result<bool, String> {
+    match text {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => Ok(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => Ok(false),
+        _ => Err("use true or false".to_string()),
+    }
+}
+
+/// Reads the options in every way that those versions do: `--force=true` is `--force`, and an
+/// option that comes twice has its last value.
+fn with_all_styles(command: clap::Command) -> clap::Command {
+    let read_flag = |arg: clap::Arg| match arg.get_action() {
+        ArgAction::SetTrue => arg
+            .action(ArgAction::Set)
+            .num_args(0..=1)
+            .require_equals(true)
+            .default_missing_value("true")
+            .default_value("false")
+            .value_parser(parse_bool),
+        _ => arg,
+    };
+    command
+        .args_override_self(true)
+        .mut_args(read_flag)
+        .mut_subcommands(with_all_styles)
+}
+
+fn parse_args<I, T>(args: I) -> Result<Cli, clap::Error>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let parse = |args: &[OsString]| {
+        let mut matches = with_all_styles(Cli::command()).try_get_matches_from(args)?;
+        Cli::from_arg_matches_mut(&mut matches)
+    };
+    let args: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    parse(&args).or_else(|error| {
+        if !error.use_stderr() {
+            // The help doesn't need to know more than one way.
+            return Err(Cli::try_parse_from(&args).err().unwrap_or(error));
+        }
+        // Up to v0.28.0, `-q false` was the same as `-q=false`.
+        let mut joined: Vec<OsString> = Vec::new();
+        for arg in &args {
+            match joined.last_mut() {
+                Some(option)
+                    if (*option == "-q" || *option == "--quantum-safe")
+                        && (*arg == "true" || *arg == "false") =>
+                {
+                    option.push("=");
+                    option.push(arg);
+                }
+                _ => joined.push(arg.clone()),
+            }
+        }
+        parse(&joined).map_err(|_| error)
+    })
 }
 
 fn find_subcommand<'a>(cmd: &'a clap::Command, name: &str) -> Option<&'a clap::Command> {
@@ -969,14 +852,14 @@ fn completion_directive(value: u8) -> (&'static str, &'static str) {
 fn emit_completions(lines: &[(String, Option<String>)], directive: u8, include_desc: bool) {
     for (name, desc) in lines {
         if include_desc && let Some(desc) = desc {
-            println!("{name}\t{desc}");
+            say!("{name}\t{desc}");
         } else {
-            println!("{name}");
+            say!("{name}");
         }
     }
     let (code, label) = completion_directive(directive);
-    println!(":{code}");
-    eprintln!("Completion ended with directive: {label}");
+    say!(":{code}");
+    print_error(&format!("Completion ended with directive: {label}"));
 }
 
 fn vault_flag_value(words: &[String]) -> Option<String> {
@@ -1239,17 +1122,17 @@ fn handle_dynamic_complete(args: Vec<String>, include_desc: bool) -> Result<(), 
 
 fn run_inner(cli: Cli) -> Result<(), String> {
     if cli.version {
-        println!("{}", version_info());
+        say!("{}", version_info());
         return Ok(());
     }
     let Some(command) = cli.command else {
         let _ = Cli::command().print_help();
-        println!();
+        say!();
         return Ok(());
     };
     match command {
         Commands::Version => {
-            println!("{}", version_info());
+            say!("{}", version_info());
             Ok(())
         }
         Commands::Completion { shell } => {
@@ -1263,7 +1146,7 @@ fn run_inner(cli: Cli) -> Result<(), String> {
                 CompletionShell::Elvish => clap_complete::Shell::Elvish,
             };
             generate(target, cmd, "slv", &mut buffer);
-            let _ = std::io::stdout().write_all(&buffer);
+            write_out(&buffer);
             Ok(())
         }
         Commands::Complete { args } => handle_dynamic_complete(args, true),
@@ -1276,7 +1159,7 @@ fn run_inner(cli: Cli) -> Result<(), String> {
                 let mut confirmed = yes;
                 if !confirmed || self_env.is_some() {
                     if let Some(env) = &self_env {
-                        println!(
+                        say!(
                             "You have a registered environment. Consider backing it up before continuing:"
                         );
                         show_env(env, true, true);
@@ -1289,9 +1172,9 @@ fn run_inner(cli: Cli) -> Result<(), String> {
                 }
                 if confirmed {
                     config::reset_app_data_dir().map_err(|e| e.to_string())?;
-                    println!("System reset successful");
+                    say!("System reset successful");
                 } else {
-                    println!("System reset aborted");
+                    say!("System reset aborted");
                 }
                 Ok(())
             }
@@ -1314,31 +1197,16 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
                     }
                     match service.sub {
                         EnvNewServiceSub::Direct => {
+                            let profile = profile_to_change(add_to_profile, "adding")?;
                             let (mut env, secret_key) =
                                 Environment::new(&service.name, environments::SERVICE, pq)
                                     .map_err(|e| e.to_string())?;
                             env.set_email(&service.email);
                             env.add_tags(&service.tags);
                             show_env(&env, true, false);
-                            if let Ok(profile) = profiles::get_active_profile() {
-                                if add_to_profile {
-                                    if !profile.is_push_supported() {
-                                        return Err(format!(
-                                            "profile ({}) does not support adding environments",
-                                            profile.name()
-                                        ));
-                                    }
-                                    let mut profile = profile;
-                                    profile.put_env(env).map_err(|e| e.to_string())?;
-                                    println!(
-                                        "Successfully added the environment to profile ({})",
-                                        profile.name()
-                                    );
-                                }
-                            } else if add_to_profile {
-                                return Err("active profile not set".to_string());
-                            }
-                            println!("\nSecret Key:\t {}", secret_key.to_slv_string());
+                            // The only copy of the key must not get lost if something fails now.
+                            say!("\nSecret Key:\t {}", secret_key.to_slv_string());
+                            add_to_profile_if_wanted(profile, env)?;
                         }
                         EnvNewServiceSub::Aws { arn, rsa_pubkey } => {
                             let mut inputs = BTreeMap::new();
@@ -1411,22 +1279,11 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
                             "yes",
                             "the existing environment was not replaced, because nobody has confirmed it",
                         )? {
-                            println!("Operation aborted");
+                            say!("Operation aborted");
                             return Ok(());
                         }
                     }
-                    let profile = if user.add {
-                        let p = profiles::get_active_profile().map_err(|e| e.to_string())?;
-                        if !p.is_push_supported() {
-                            return Err(format!(
-                                "profile ({}) does not support adding environments",
-                                p.name()
-                            ));
-                        }
-                        Some(p)
-                    } else {
-                        None
-                    };
+                    let profile = profile_to_change(user.add, "adding")?;
                     let policy = input::PasswordPolicy::default();
                     let password = input::new_password_from_user(Some(&policy))?;
                     let mut inputs = BTreeMap::new();
@@ -1445,45 +1302,30 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
                     env.set_email(&user.email);
                     env.add_tags(&user.tags);
                     env.set_as_self().map_err(|e| e.to_string())?;
-                    let binding = env.binding.clone();
                     show_env(&env, true, true);
-                    if let Some(mut profile) = profile {
-                        profile.put_env(env).map_err(|e| e.to_string())?;
-                        println!(
-                            "Successfully added the environment to profile ({})",
-                            profile.name()
-                        );
-                    }
-                    println!("Successfully registered as self environment");
-                    if !binding.is_empty() {
-                        println!(
-                            "Please save the Secret Binding somewhere safe — it is required to access this environment and cannot be recovered if lost."
-                        );
-                    }
+                    say!("Successfully registered as self environment");
+                    say!(
+                        "Please save the Secret Binding somewhere safe — it is required to access this environment and cannot be recovered if lost."
+                    );
+                    add_to_profile_if_wanted(profile, env)?;
                 }
             }
             Ok(())
         }
         EnvCommands::Add { env_def, root } => {
-            let mut profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
-            if !profile.is_push_supported() {
-                return Err(format!(
-                    "profile ({}) does not support adding environments",
-                    profile.name()
-                ));
-            }
+            let mut profile = writable_profile("adding")?;
             let env = Environment::from_def_str(&env_def).map_err(|e| e.to_string())?;
             if root {
                 let name = env.name.clone();
                 profile.set_root(env).map_err(|e| e.to_string())?;
-                println!(
+                say!(
                     "Successfully set {} as root environment for profile {}",
                     name,
                     profile.name()
                 );
             } else {
                 profile.put_env(env).map_err(|e| e.to_string())?;
-                println!(
+                say!(
                     "Successfully added environment to profile ({})",
                     profile.name()
                 );
@@ -1504,7 +1346,7 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
             for (i, env) in envs.iter().enumerate() {
                 show_env(env, show_env_def, false);
                 if i + 1 < envs.len() {
-                    println!();
+                    say!();
                 }
             }
             Ok(())
@@ -1515,13 +1357,7 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
             env_self,
             env_k8s,
         } => {
-            let mut profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
-            if !profile.is_push_supported() {
-                return Err(format!(
-                    "profile ({}) does not support deleting environments",
-                    profile.name()
-                ));
-            }
+            let mut profile = writable_profile("deleting")?;
             let mut envs: Vec<Environment> = Vec::new();
             for key in
                 resolve_public_keys(&env_pubkey, &env_search, env_self, env_k8s, false, true)?
@@ -1538,21 +1374,21 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
             }
             for env in &envs {
                 show_env(env, false, false);
-                println!();
+                say!();
             }
             if !confirm(
                 "Delete the above environment(s)? (yes/no): ",
                 "yes",
                 "no environment was deleted, because nobody has confirmed it",
             )? {
-                println!("Operation aborted");
+                say!("Operation aborted");
                 return Ok(());
             }
             for env in envs {
                 profile
                     .delete_env(&env.public_key)
                     .map_err(|e| e.to_string())?;
-                println!("Environment {} deleted successfully", env.name);
+                say!("Environment {} deleted successfully", env.name);
             }
             Ok(())
         }
@@ -1566,7 +1402,7 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
             }
             env.set_as_self().map_err(|e| e.to_string())?;
             show_env(&env, true, true);
-            println!("Successfully registered self environment");
+            say!("Successfully registered self environment");
             Ok(())
         }
         EnvCommands::Show { env_def, sub } => {
@@ -1576,22 +1412,18 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
                         let profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
                         match profile.get_root().map_err(|e| e.to_string())? {
                             Some(env) => show_env(&env, true, false),
-                            None => println!("No environment registered as root."),
+                            None => say!("No environment registered as root."),
                         }
                     }
                     EnvShowSub::SelfEnv => match Environment::get_self() {
                         Some(env) => show_env(&env, true, true),
-                        None => println!("No environment registered as self."),
+                        None => say!("No environment registered as self."),
                     },
                     EnvShowSub::K8s { quantum_safe, ecc } => {
                         let (name, address, user) =
                             session::get_k8s_cluster_info().map_err(|e| e.to_string())?;
                         let pq = bool_flag(quantum_safe) && !ecc;
-                        let pk = session::get_public_key_from_k8s_preferred(
-                            config::APP_NAME_LOWERCASE,
-                            pq,
-                        )
-                        .map_err(|e| e.to_string())?;
+                        let pk = session::get_cluster_public_key(pq).map_err(|e| e.to_string())?;
                         let mut shown = false;
                         if let Ok(profile) = profiles::get_active_profile()
                             && let Ok(Some(env)) = profile.get_env(&pk)
@@ -1600,12 +1432,12 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
                             shown = true;
                         }
                         if !shown {
-                            println!("Public Key: {pk}");
+                            say!("Public Key: {pk}");
                         }
-                        println!("\nK8s Cluster Info:");
-                        println!("Name   : {name}");
-                        println!("Address: {address}");
-                        println!("User   : {user}");
+                        say!("\nK8s Cluster Info:");
+                        say!("Name   : {name}");
+                        say!("Address: {address}");
+                        say!("User   : {user}");
                     }
                 }
             } else {
@@ -1628,25 +1460,45 @@ fn create_provider_env(
     pq: bool,
     add_to_profile: bool,
 ) -> Result<(), String> {
+    let profile = profile_to_change(add_to_profile, "adding")?;
     let mut env = envproviders::new_env(provider_id, name, environments::SERVICE, &inputs, pq)
         .map_err(|e| e.to_string())?;
     env.set_email(email);
     env.add_tags(tags);
     show_env(&env, true, false);
-    if add_to_profile {
-        let mut profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
-        if !profile.is_push_supported() {
-            return Err(format!(
-                "profile ({}) does not support adding environments",
-                profile.name()
-            ));
-        }
-        profile.put_env(env).map_err(|e| e.to_string())?;
-        println!(
-            "Successfully added the environment to profile ({})",
+    add_to_profile_if_wanted(profile, env)
+}
+
+/// The active profile, if it is possible to change it.
+fn writable_profile(change: &str) -> Result<Profile, String> {
+    let profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
+    match profile.is_push_supported() {
+        true => Ok(profile),
+        false => Err(format!(
+            "profile ({}) does not support {change} environments",
             profile.name()
-        );
+        )),
     }
+}
+
+fn profile_to_change(wanted: bool, change: &str) -> Result<Option<Profile>, String> {
+    wanted.then(|| writable_profile(change)).transpose()
+}
+
+fn add_to_profile_if_wanted(profile: Option<Profile>, env: Environment) -> Result<(), String> {
+    let Some(mut profile) = profile else {
+        return Ok(());
+    };
+    profile.put_env(env).map_err(|e| {
+        format!(
+            "the environment was not added to profile ({}): {e}",
+            profile.name()
+        )
+    })?;
+    say!(
+        "Successfully added the environment to profile ({})",
+        profile.name()
+    );
     Ok(())
 }
 
@@ -1663,6 +1515,7 @@ fn handle_profile(command: ProfileCommands) -> Result<(), String> {
                 sync_interval,
                 url,
                 auth_header,
+                allow_http,
             } => {
                 let mut config_map = BTreeMap::new();
                 config_map.insert("url".to_string(), url);
@@ -1675,9 +1528,15 @@ fn handle_profile(command: ProfileCommands) -> Result<(), String> {
                     read_only,
                     parse_interval(&sync_interval)?,
                     config_map,
+                    allow_http,
                 )
-                .map_err(|e| e.to_string())?;
-                println!("Created profile {name} from remote (http)");
+                .map_err(|error| match error {
+                    ProfileError::ExposedCredentials => {
+                        format!("{error}, or --allow-http if that is no problem")
+                    }
+                    error => error.to_string(),
+                })?;
+                say!("Created profile {name} from remote (http)");
                 Ok(())
             }
             ProfileNewSub::Git {
@@ -1691,6 +1550,7 @@ fn handle_profile(command: ProfileCommands) -> Result<(), String> {
                 username,
                 token,
                 ssh_key,
+                allow_http,
             } => {
                 let mut config_map = BTreeMap::new();
                 config_map.insert("repo".to_string(), repo);
@@ -1718,9 +1578,15 @@ fn handle_profile(command: ProfileCommands) -> Result<(), String> {
                     read_only,
                     parse_interval(&sync_interval)?,
                     config_map,
+                    allow_http,
                 )
-                .map_err(|e| e.to_string())?;
-                println!("Created profile {name} from remote (git)");
+                .map_err(|error| match error {
+                    ProfileError::ExposedCredentials => {
+                        format!("{error}, or --allow-http if that is no problem")
+                    }
+                    error => error.to_string(),
+                })?;
+                say!("Created profile {name} from remote (git)");
                 Ok(())
             }
         },
@@ -1730,22 +1596,25 @@ fn handle_profile(command: ProfileCommands) -> Result<(), String> {
                 return Err(format!("profile {name} not found"));
             }
             profiles::set_active_profile(&name).map_err(|e| e.to_string())?;
-            println!("Successfully set {name} as the active profile");
+            say!("Successfully set {name} as the active profile");
             Ok(())
         }
         ProfileCommands::List => {
             let profiles_list = profiles::list().map_err(|e| e.to_string())?;
             let active = profiles::get_active_profile_name().unwrap_or_default();
             for profile_name in profiles_list {
-                println!("{profile_name}");
-                let _ = &active;
+                match std::io::stdout().is_terminal() && profile_name == active {
+                    // A script only wants names.
+                    true => say!("{profile_name} (active)"),
+                    false => say!("{profile_name}"),
+                }
             }
             Ok(())
         }
         ProfileCommands::Sync => {
             let mut profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
             profile.pull().map_err(|e| e.to_string())?;
-            println!(
+            say!(
                 "Profile {} is updated from remote successfully",
                 profile.name()
             );
@@ -1753,7 +1622,7 @@ fn handle_profile(command: ProfileCommands) -> Result<(), String> {
         }
         ProfileCommands::Delete { name } => {
             profiles::delete(&name).map_err(|e| e.to_string())?;
-            println!("Deleted profile:  {name}");
+            say!("Deleted profile:  {name}");
             Ok(())
         }
     }
@@ -1779,10 +1648,10 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             };
             let vault_files = helpers::list_vault_files(&dir, args.recursive)?;
             if vault_files.is_empty() {
-                println!("No vaults found in the specified directory.");
+                say!("No vaults found in the specified directory.");
                 return Ok(());
             }
-            println!("Found {} vault(s):\n", vault_files.len());
+            say!("Found {} vault(s):\n", vault_files.len());
             if args.details {
                 let columns = [
                     TableColumn {
@@ -1844,20 +1713,14 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                         ]),
                     }
                 }
-                print!(
-                    "{}",
-                    render_light_table(
-                        &["Vault File", "Name", "Namespace", "Secrets", "Accessors"],
-                        &rows,
-                        Some(&columns),
-                    )
-                );
-                println!();
+                let headers = ["Vault File", "Name", "Namespace", "Secrets", "Accessors"];
+                write_out(render_light_table(&headers, &rows, Some(&columns)).as_bytes());
+                say!();
             } else {
                 for vault_file in vault_files {
-                    println!("  • {vault_file}");
+                    say!("  • {vault_file}");
                 }
-                println!("\nUse 'slv vault list --details' to see more information.");
+                say!("\nUse 'slv vault list --details' to see more information.");
             }
             Ok(())
         }
@@ -1877,8 +1740,7 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             let public_keys =
                 resolve_public_keys(&env_pubkey, &env_search, env_self, env_k8s, true, pq)?;
             let resolved_name = name.unwrap_or_default();
-            let original_vault_file = vault_file.clone();
-            let mut final_file = vault_file.clone();
+            let mut final_file = vault_file;
             if !final_file.ends_with(".slv")
                 && !final_file.ends_with(".slv.yaml")
                 && !final_file.ends_with(".slv.yml")
@@ -1895,7 +1757,7 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                 &public_keys,
             )
             .map_err(|e| e.to_string())?;
-            println!("Created vault: {original_vault_file}");
+            say!("Created vault: {final_file}");
             Ok(())
         }
         VaultCommands::Update {
@@ -1929,7 +1791,7 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                     k8s_data.as_deref(),
                 )
                 .map_err(|e| e.to_string())?;
-            println!(
+            say!(
                 "Vault {} transformed to K8s resource {}",
                 vault_file,
                 vault.name()
@@ -1946,7 +1808,7 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
         } => {
             let vault_file = require_vault(&vault_flag)?;
             if secret.is_some() {
-                eprintln!("Flag --secret has been deprecated, use --value instead");
+                print_error("Flag --secret has been deprecated, use --value instead");
             }
             let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
             let mut item_value = value
@@ -1967,7 +1829,7 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                         "y",
                         &exists,
                     )? {
-                        println!("Operation aborted");
+                        say!("Operation aborted");
                         return Ok(());
                     }
                 }
@@ -1984,23 +1846,28 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                 vault
                     .put(&item_name, &secret_bytes, !plaintext)
                     .map_err(|e| e.to_string())?;
-                println!(
-                    "Successfully added/updated secret {item_name} into the vault {vault_file}"
-                );
+                say!("Successfully added/updated secret {item_name} into the vault {vault_file}");
             }
-            if let Some(file) = file {
-                let import_data = std::fs::read(&file).map_err(|e| e.to_string())?;
-                vault
-                    .import(&import_data, force, true)
-                    .map_err(|e| e.to_string())?;
-                println!("Successfully imported secrets from {file} into the vault {vault_file}");
-            } else if item_name.is_none() {
-                let import_data =
-                    input::get_multi_line_hidden_input("Enter the YAML/JSON/ENV data to import: ")?;
-                vault
-                    .import(&import_data, force, true)
-                    .map_err(|e| e.to_string())?;
-                println!("Successfully imported secrets from  into the vault {vault_file}");
+            if file.is_none() && item_name.is_some() {
+                return Ok(());
+            }
+            let (import_data, source) = match &file {
+                Some(file) => {
+                    let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
+                    (data, format!(" from {file}"))
+                }
+                None => {
+                    let prompt = "Enter the YAML/JSON/ENV data to import: ";
+                    (input::get_multi_line_hidden_input(prompt)?, String::new())
+                }
+            };
+            let count = vault
+                .import(&import_data, force, true)
+                .map_err(|e| e.to_string())?;
+            if count == 0 {
+                say!("There is nothing to import{source}");
+            } else {
+                say!("Successfully imported secrets{source} into the vault {vault_file}");
             }
             Ok(())
         }
@@ -2012,49 +1879,39 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
         } => {
             let vault_file = require_vault(&vault_flag)?;
             let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
-            let item_map = get_vault_item_map(&mut vault, name.as_deref(), base64, with_metadata)?;
-            match format.as_deref() {
-                Some("json") => {
-                    let json = slv_core::commons::go_json_marshal_pretty(&item_map)?;
-                    println!("{json}");
-                }
-                Some("yaml") | Some("yml") => {
-                    println!(
-                        "{}",
-                        slv_core::commons::marshal_yaml_value(
-                            &serde_json::to_value(&item_map).map_err(|e| e.to_string())?
-                        )?
-                    );
-                }
-                Some("envars") | Some("envar") | Some("env") | Some(".env") => {
-                    for (key, value) in item_map {
-                        if let ExportEntry::Value(value_str) = value {
-                            let escaped = value_str.replace('\\', "\\\\").replace('"', "\\\"");
-                            println!("{key}=\"{escaped}\"");
-                        }
+            let format = match format.as_deref() {
+                None | Some("") => None,
+                Some(text) => {
+                    let format = Format::from_name(text);
+                    if format.is_none() {
+                        notices::add(format!(
+                            "there is no format {text:?}. Use json, yaml or envar"
+                        ));
                     }
+                    format
                 }
-                _ => match name {
-                    Some(item_name) => {
-                        if !vault.item_exists(&item_name) {
-                            return Err(format!("item {item_name} not found"));
-                        }
-                        let item = vault.get(&item_name).map_err(|e| e.to_string())?;
-                        if !item.is_plaintext() {
-                            unlock_vault(&mut vault)?;
-                        }
-                        let item = vault.get(&item_name).map_err(|e| e.to_string())?;
-                        let value = item.value().map_err(|e| e.to_string())?;
-                        println!("{}", String::from_utf8_lossy(&value));
-                        let _ = base64;
-                        let _ = with_metadata;
-                    }
-                    None => {
-                        unlock_vault(&mut vault)?;
-                        show_vault(&vault)?;
-                    }
-                },
+            };
+            if with_metadata && !matches!(format, Some(Format::Json | Format::Yaml)) {
+                notices::add("--with-metadata only has an effect along with --format json or yaml");
             }
+            if format.is_none() && name.is_none() {
+                unlock_vault(&mut vault)?;
+                return show_vault(&vault);
+            }
+            let mut entries = read_entries(&mut vault, name.as_deref())?;
+            if base64 {
+                for entry in &mut entries {
+                    entry.value = STANDARD.encode(&entry.value).into_bytes();
+                }
+            }
+            let mut output = match format {
+                Some(format) => export::export(format, &entries, with_metadata)?,
+                None => entries.swap_remove(0).value,
+            };
+            if format != Some(Format::Envar) {
+                output.push(b'\n');
+            }
+            print_value(&output);
             Ok(())
         }
         VaultCommands::Run {
@@ -2065,7 +1922,9 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             let vault_file = require_vault(&vault_flag)?;
             let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
             unlock_vault(&mut vault)?;
-            let secrets = vault.get_all_values().map_err(|e| e.to_string())?;
+            let prefix = prefix.unwrap_or_default();
+            let variables =
+                export::command_environment(&vault, &prefix).map_err(|e| e.to_string())?;
             let (shell, command_name, command_args) = if !args.is_empty() {
                 (false, args[0].clone(), args[1..].to_vec())
             } else {
@@ -2102,16 +1961,7 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             };
             let mut cmd = std::process::Command::new(&command_name);
             cmd.args(&command_args);
-            cmd.env_clear();
-            for (key, value) in std::env::vars() {
-                if !key.starts_with("SLV_ENV_SECRET_") {
-                    cmd.env(key, value);
-                }
-            }
-            for (name, value) in secrets {
-                let key = format!("{}{}", prefix.clone().unwrap_or_default(), name);
-                cmd.env(key, String::from_utf8_lossy(&value).as_ref());
-            }
+            cmd.env_clear().envs(variables);
             cmd.stdin(std::process::Stdio::inherit())
                 .stdout(std::process::Stdio::inherit())
                 .stderr(std::process::Stdio::inherit());
@@ -2121,45 +1971,48 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                 format!("{} {}", command_name, command_args.join(" "))
             };
             if shell {
-                println!(
+                say!(
                     "Initialized SLV session with secrets loaded as environment variables from the vault {vault_file}."
                 );
             } else {
-                println!(
+                say!(
                     "Running command [{full_command}] with secrets loaded as environment variables from the vault {vault_file}."
                 );
             }
-            if let Some(prefix) = prefix.as_deref()
-                && !prefix.is_empty()
-            {
-                println!("Please note that the secret names are prefixed with {prefix}");
+            if !prefix.is_empty() {
+                say!("Please note that the secret names are prefixed with {prefix}");
             }
-            let _ = std::io::Write::flush(&mut std::io::stdout());
-            let status = cmd.status().map_err(|e| e.to_string())?;
+            show_notices();
+            let status = cmd
+                .status()
+                .map_err(|error| format!("{command_name}: {error}"))?;
             if !status.success() {
-                let code = status.code().unwrap_or(1);
+                let code = exit_code(status);
                 if shell {
-                    println!(
-                        "SLV session for the vault {vault_file} terminated with exit code {code}"
-                    );
+                    say!("SLV session for the vault {vault_file} terminated with exit code {code}");
                 } else {
-                    println!("Command [{full_command}] terminated with exit code {code}");
+                    say!("Command [{full_command}] terminated with exit code {code}");
                 }
-                let _ = std::io::Write::flush(&mut std::io::stdout());
                 std::process::exit(code);
             }
             if shell {
-                println!("SLV session for the vault {vault_file} ended successfully");
+                say!("SLV session for the vault {vault_file} ended successfully");
             } else {
-                println!("Command [{full_command}] ended successfully");
+                say!("Command [{full_command}] ended successfully");
             }
             Ok(())
         }
         VaultCommands::Delete { names } => {
             let vault_file = require_vault(&vault_flag)?;
             let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
+            // Several names can be in one text, unless there is an old item that is called so.
+            let split = |name: &String| match vault.item_exists(name) {
+                true => vec![name.clone()],
+                false => name.split(',').map(str::to_string).collect(),
+            };
+            let names: Vec<String> = names.iter().flat_map(split).collect();
             vault.delete_items(&names).map_err(|e| e.to_string())?;
-            println!(
+            say!(
                 "Successfully deleted secrets [{}] from vault {vault_file}",
                 names.join(" ")
             );
@@ -2174,32 +2027,26 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             let vault_file = require_vault(&vault_flag)?;
             let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
             unlock_vault(&mut vault)?;
-            let ref_type = detect_ref_type(&file)?;
-            if name.as_deref().unwrap_or("").is_empty() && ref_type.is_empty() {
-                return Err(
-                    "please provide --name since the file is neither json nor yaml".to_string(),
-                );
-            }
-            let (result, conflicting, op_result) = vault.ref_file(
-                &ref_type,
-                &file,
-                name.as_deref().unwrap_or(""),
-                force,
-                true,
-                preview,
-            );
-            if conflicting {
-                return Err("conflict found. please use the --name flag to set a different name or --force flag to overwrite them.".to_string());
-            }
-            op_result.map_err(|e| e.to_string())?;
+            let name = name.unwrap_or_default();
+            let result = vault
+                .ref_file(&file, &name, force, true, preview)
+                .map_err(|error| match error {
+                    VaultError::ItemNameRequired => {
+                        "please provide --name since the file is neither json nor yaml".to_string()
+                    }
+                    VaultError::ItemExistsAlready => "conflict found. please use the --name flag to set a different name or --force flag to overwrite them.".to_string(),
+                    error => error.to_string(),
+                })?;
             if preview {
-                println!("{result}");
-            } else if ref_type.is_empty() {
-                println!("Auto referenced {file} with vault {vault_file}");
+                print_file(result.content.as_bytes());
+            } else if result.count == 0 {
+                say!("There is no text to move in {file}");
+            } else if result.format.is_empty() {
+                say!("Auto referenced {file} with vault {vault_file}");
             } else {
-                println!(
+                say!(
                     "Auto referenced {file} ({}) with vault {vault_file}",
-                    ref_type.to_uppercase()
+                    result.format
                 );
             }
             Ok(())
@@ -2210,12 +2057,9 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             unlock_vault(&mut vault)?;
             let result = vault.deref(&file, preview).map_err(|e| e.to_string())?;
             if preview {
-                print!("{result}");
-                if !result.ends_with('\n') {
-                    println!();
-                }
+                print_file(&result);
             } else {
-                println!("Dereferenced {file} with the vault {vault_file}");
+                say!("Dereferenced {file} with the vault {vault_file}");
             }
             Ok(())
         }
@@ -2234,7 +2078,7 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                     && let Some(access) = vault.find_subcommand_mut("access")
                 {
                     let help = access.render_long_help().to_string();
-                    print!("{help}");
+                    write_out(help.as_bytes());
                 }
                 return Ok(());
             };
@@ -2251,11 +2095,13 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                     for public_key in keys {
                         vault.share(&public_key).map_err(|e| e.to_string())?;
                     }
-                    println!("Added vault access: {vault_file}");
+                    say!("Added vault access: {vault_file}");
                 }
                 VaultAccessSub::Remove => {
-                    vault.revoke(&keys, pq).map_err(|e| e.to_string())?;
-                    println!("Revoked vault access: {vault_file}");
+                    match vault.revoke(&keys, pq).map_err(|e| e.to_string())? {
+                        0 => say!("Nobody of them had access to the vault {vault_file}"),
+                        _ => say!("Revoked vault access: {vault_file}"),
+                    }
                 }
             }
             Ok(())
@@ -2263,99 +2109,41 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
     }
 }
 
-#[derive(Debug, Serialize)]
-struct ExportItemInfo {
-    #[serde(skip_serializing_if = "String::is_empty")]
-    value: String,
-    #[serde(rename = "isPlaintext", skip_serializing_if = "std::ops::Not::not")]
-    is_plaintext: bool,
-    #[serde(rename = "encryptedAt", skip_serializing_if = "String::is_empty")]
-    encrypted_at: String,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    hash: String,
+/// The exit code of a command, or what a shell reports if a signal has ended it.
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
+        return 128 + signal;
+    }
+    status.code().unwrap_or(1)
 }
 
-#[derive(Debug, Serialize)]
-#[serde(untagged)]
-enum ExportEntry {
-    Value(String),
-    Metadata(ExportItemInfo),
-}
-
-fn get_vault_item_map(
-    vault: &mut Vault,
-    item_name: Option<&str>,
-    encode_to_base64: bool,
-    with_metadata: bool,
-) -> Result<BTreeMap<String, ExportEntry>, String> {
-    let mut result = BTreeMap::new();
-    let items: Vec<(String, slv_core::vaults::VaultItem)> = match item_name {
+/// Reads one item, which is an error if it doesn't exist, or all of them.
+fn read_entries(vault: &mut Vault, name: Option<&str>) -> Result<Vec<Entry>, String> {
+    let items = match name {
         None => {
             unlock_vault(vault)?;
-            vault
-                .get_all_items()
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .collect()
+            vault.get_all_items().map_err(|e| e.to_string())?
         }
         Some(name) => {
-            let item = vault
-                .get(name)
-                .map_err(|_| format!("item {name} not found"))?;
+            let item = vault.get(name).map_err(|error| match error {
+                VaultError::ItemNotFound => format!("item {name} not found"),
+                error => error.to_string(),
+            })?;
             if !item.is_plaintext() {
                 unlock_vault(vault)?;
             }
-            let item = vault.get(name).map_err(|e| e.to_string())?;
-            vec![(name.to_string(), item)]
+            BTreeMap::from([(name.to_string(), item)])
         }
     };
-    for (name, item) in items {
-        let value = item.value().map_err(|e| e.to_string())?;
-        let value_str = if encode_to_base64 {
-            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &value)
-        } else {
-            String::from_utf8_lossy(&value).into_owned()
-        };
-        let entry = if with_metadata {
-            ExportEntry::Metadata(ExportItemInfo {
-                value: value_str,
-                is_plaintext: item.is_plaintext(),
-                encrypted_at: item
-                    .encrypted_at()
-                    .map(|dt| {
-                        dt.with_timezone(&chrono::Local)
-                            .to_rfc3339_opts(chrono::SecondsFormat::Secs, false)
-                    })
-                    .unwrap_or_default(),
-                hash: item.hash(),
-            })
-        } else {
-            ExportEntry::Value(value_str)
-        };
-        result.insert(name, entry);
-    }
-    Ok(result)
-}
-
-fn detect_ref_type(file: &str) -> Result<String, String> {
-    let content = std::fs::read(file).map_err(|e| e.to_string())?;
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&content) {
-        if matches!(value, serde_json::Value::String(_)) {
-            return Ok(String::new());
-        }
-        return Ok("json".to_string());
-    }
-    if let Ok(value) = slv_core::commons::parse_yaml_value(&content) {
-        if matches!(value, serde_json::Value::String(_)) {
-            return Ok(String::new());
-        }
-        return Ok("yaml".to_string());
-    }
-    Ok(String::new())
+    let entries = items.iter().map(|(name, item)| {
+        Entry::new(name, item).map_err(|e| format!("error getting value for {name}: {e}"))
+    });
+    entries.collect()
 }
 
 pub fn run() -> i32 {
-    let cli = match Cli::try_parse() {
+    let cli = match parse_args(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {
             let exit_code = if err.use_stderr() { 1 } else { 0 };
@@ -2363,13 +2151,12 @@ pub fn run() -> i32 {
             return exit_code;
         }
     };
-    let interactive = std::io::stdout().is_terminal();
-    let _ = interactive;
-    let _ = std::io::stdout().flush();
-    match run_inner(cli) {
+    let result = run_inner(cli);
+    show_notices();
+    match result {
         Ok(()) => 0,
         Err(err) => {
-            eprintln!("{err}");
+            print_error(&err);
             1
         }
     }
@@ -2377,23 +2164,3 @@ pub fn run() -> i32 {
 
 #[cfg(test)]
 mod documentation;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_width_handles_wide_unicode() {
-        let table = render_light_table(
-            &["Name"],
-            &[
-                vec![TableCell::plain("秘密")],
-                vec![TableCell::plain("abc")],
-            ],
-            None,
-        );
-        let lines: Vec<&str> = table.lines().collect();
-        assert_eq!(lines[0].width(), lines[2].width());
-        assert!(table.contains("秘密"));
-    }
-}

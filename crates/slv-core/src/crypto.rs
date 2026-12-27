@@ -125,6 +125,27 @@ impl PublicKey {
         self.key_type
     }
 
+    /// The classic key. The quantum-safe one of the same environment starts with it.
+    fn classic_part(&self) -> Option<Vec<u8>> {
+        const CLASSIC: u8 = 0;
+        const QUANTUM_SAFE: u8 = 2;
+        let bytes = self.pub_key.bytes().ok()?;
+        match bytes.get(1..3)? {
+            [0, CLASSIC | QUANTUM_SAFE] => bytes.get(3..35).map(<[u8]>::to_vec),
+            _ => None,
+        }
+    }
+
+    /// True if both keys belong to the same environment, which has one of each kind.
+    pub fn has_same_owner(&self, other: &PublicKey) -> bool {
+        let is_same_part = || {
+            let own = self.classic_part();
+            own.is_some() && own == other.classic_part()
+        };
+        self.key_type == other.key_type
+            && (self.to_bytes().is_ok_and(|own| other.to_bytes() == Ok(own)) || is_same_part())
+    }
+
     pub fn to_slv_string(&self) -> Result<String, CryptoError> {
         let bytes = self.to_bytes()?;
         Ok(format!(
@@ -393,6 +414,13 @@ impl Ciphered {
         }
         let encrypted_by = rest[..key_len].to_vec();
         let ciphertext = rest[key_len..].to_vec();
+        if version > CRYPTO_VERSION {
+            return Err(CryptoError::UnsupportedCryptoVersion);
+        }
+        // It is also in the public key, so that a value can't pass for one of another kind.
+        if encrypted_by.get(2) != Some(&bytes[1]) {
+            return Err(CryptoError::InvalidCiphertextFormat);
+        }
         let encrypted_at = Utc
             .timestamp_opt(i64::from(timestamp), 0)
             .single()
@@ -556,5 +584,57 @@ impl WrappedKey {
 
     pub fn key_type(&self) -> KeyType {
         self.ciphered.key_type()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_keys_of_an_environment_are_known_to_belong_together() {
+        let keys = |key_type| {
+            let mut secret = SecretKey::new(key_type).unwrap();
+            [false, true].map(|quantum_safe| secret.public_key(quantum_safe).unwrap())
+        };
+        let own = keys(KeyType::Environment);
+        for a in &own {
+            assert!(own.iter().all(|b| a.has_same_owner(b)));
+            let read_again = PublicKey::from_string(&a.to_slv_string().unwrap()).unwrap();
+            assert!(own.iter().all(|b| read_again.has_same_owner(b)));
+            for other in keys(KeyType::Environment)
+                .iter()
+                .chain(&keys(KeyType::Vault))
+            {
+                assert!(!a.has_same_owner(other));
+            }
+        }
+    }
+
+    #[test]
+    fn a_value_of_a_newer_version_or_another_kind_is_refused() {
+        let mut key = SecretKey::new(KeyType::Vault).unwrap();
+        let sealed = key.public_key(false).unwrap().encrypt_secret(b"x", false);
+        let sealed = sealed.unwrap();
+        let read = |change: &dyn Fn(&mut Vec<u8>)| {
+            let mut bytes = sealed.ciphered.to_bytes();
+            change(&mut bytes);
+            let kind = char::from(bytes[1]);
+            SealedSecret::from_string(&format!("SLV_{kind}SS_{}", commons::encode(&bytes)))
+        };
+        let same = read(&|_| {}).unwrap();
+        assert_eq!(key.decrypt_secret(&same).unwrap(), b"x");
+        let newer = read(&|bytes| bytes[0] = CRYPTO_VERSION + 1).err();
+        assert_eq!(newer, Some(CryptoError::UnsupportedCryptoVersion));
+        for change in [
+            &(|bytes: &mut Vec<u8>| bytes[1] = b'E') as &dyn Fn(&mut Vec<u8>),
+            &|bytes| bytes[10] = b'E',
+            &|bytes| bytes[6..8].copy_from_slice(&[0, 2]),
+        ] {
+            assert_eq!(
+                read(change).err(),
+                Some(CryptoError::InvalidCiphertextFormat)
+            );
+        }
     }
 }

@@ -5,17 +5,13 @@ use crate::config;
 use sha2::{Digest, Sha256, Sha512};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 
 pub const KEYRING_SERVICE_NAME: &str = config::APP_NAME_LOWERCASE;
 pub const KEYSTORE_DIR_NAME: &str = "keystore";
 pub const ERR_NOT_FOUND: &str = "data not found in keystore";
 
-fn keystore_dir() -> PathBuf {
-    static KEYSTORE_DIR: OnceLock<PathBuf> = OnceLock::new();
-    KEYSTORE_DIR
-        .get_or_init(|| Path::new(&config::get_app_data_dir()).join(KEYSTORE_DIR_NAME))
-        .clone()
+fn keystore_dir() -> Result<PathBuf, String> {
+    Ok(config::get_app_data_dir()?.join(KEYSTORE_DIR_NAME))
 }
 
 fn store_id(id: &[u8]) -> String {
@@ -50,16 +46,21 @@ fn put_to_key_store_at(
     payload: &[u8],
 ) -> Result<(), String> {
     let ciphertext = local_encrypt(payload_id, payload)?;
-    if !dir.exists() {
-        fs::create_dir_all(dir).map_err(|e| format!("error creating keystore directory: {e}"))?;
-    }
-    fs::write(dir.join(store_id), ciphertext)
+    commons::create_private_dir(dir)
+        .map_err(|e| format!("error creating keystore directory: {e}"))?;
+    commons::write_private(dir.join(store_id), ciphertext)
         .map_err(|e| format!("error writing data to keystore: {e}"))
 }
 
 fn get_from_key_store_at(dir: &Path, store_id: &str, payload_id: &[u8]) -> Result<Vec<u8>, String> {
     let store_path = dir.join(store_id);
     if commons::file_exists(&store_path) {
+        // Whoever can read the file can decrypt it. Older versions have let everybody do that.
+        #[cfg(unix)]
+        let _ = {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&store_path, fs::Permissions::from_mode(0o600))
+        };
         let encrypted =
             fs::read(&store_path).map_err(|e| format!("error reading data from keystore: {e}"))?;
         if !encrypted.is_empty() {
@@ -309,10 +310,8 @@ fn decode_windows_credential_blob(blob: &[u8]) -> Vec<u8> {
     {
         return blob.to_vec();
     }
-    let units: Vec<u16> = blob
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
+    let (pairs, _) = blob.as_chunks::<2>();
+    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     let mut index = 0usize;
     while index < units.len() {
         let unit = units[index];
@@ -462,7 +461,7 @@ pub fn put(id: &[u8], payload: &[u8], use_local_store: bool) -> Result<(), Strin
     match os_keyring_set(&store_id, payload) {
         Ok(()) => Ok(()),
         Err(_err) if use_local_store => {
-            put_to_key_store_at(&keystore_dir(), &store_id, id, payload)
+            put_to_key_store_at(&keystore_dir()?, &store_id, id, payload)
         }
         Err(err) => Err(format!("error saving data to keystore: {err}")),
     }
@@ -474,7 +473,7 @@ pub fn get(id: &[u8], use_local_store: bool) -> Result<Vec<u8>, String> {
     match os_keyring_get(&store_id) {
         Ok(payload) => Ok(payload),
         Err(KeyringError::NoEntry) => Err(ERR_NOT_FOUND.to_string()),
-        Err(_err) if use_local_store => get_from_key_store_at(&keystore_dir(), &store_id, id),
+        Err(_err) if use_local_store => get_from_key_store_at(&keystore_dir()?, &store_id, id),
         Err(err) => Err(format!("error reading data from keystore: {err}")),
     }
 }

@@ -24,7 +24,9 @@ SLV asks questions on the terminal. An agent usually has none, so choose command
 - An environment with a password can only be used without a terminal if `SLV_ENV_SECRET_PASSWORD` is set.
 - `slv env rm` and `slv system reset` want a typed answer and fail without one. Ask the user to run them.
 
-Errors go to the error output with exit code 1. `slv vault run` ends with the exit code of the program. `slv vault rm` reports success even if the name doesn't exist.
+Errors go to the error output with exit code 1. Warnings go there as well, but the command goes on. `slv vault run` ends with the exit code of the program. `slv vault rm` reports success even if the name doesn't exist.
+
+If SLV warns that a vault contains the values of a Kubernetes secret in plain text, tell the user to change these secrets. Everyone who has the file knows them.
 
 ## Look at a vault without its values
 
@@ -35,6 +37,8 @@ yq '.spec.slvData | keys' shop.slv.yaml     # names only
 slv vault list --recursive --details        # all vaults below this folder, with numbers of secrets and readers
 ```
 
+Names can have letters, digits, `_`, `-` and `.`. For environment variables, use only `A-Z`, digits and `_`.
+
 ## Everyday commands
 
 ```bash
@@ -44,7 +48,7 @@ slv vault new -v shop.slv.yaml --env-self -s ci -k SLV_EPK_...
 # Add or replace a secret (takes no key)
 printf %s "$TOKEN" | slv vault put -v shop.slv.yaml -n TOKEN --value - --force
 openssl rand -hex 32 | tr -d '\n' | slv vault put -v shop.slv.yaml -n SESSION_KEY --value -
-slv vault put -v shop.slv.yaml --file .env             # import YAML, JSON or .env, one level of names
+slv vault put -v shop.slv.yaml --file .env             # import YAML, JSON or .env, one level of names, values as they are written
 
 # Use secrets without seeing them: each one becomes an environment variable of the program
 slv vault run -v shop.slv.yaml -- npm test
@@ -54,7 +58,8 @@ slv vault run -v shop.slv.yaml -- sh -c 'curl -fsS -H "Authorization: Bearer $TO
 # Remove a secret
 slv vault rm -v shop.slv.yaml -n OLD_KEY
 
-# Move the values of a config file into the vault, leave {{SLV.shop.db__password}} behind, and fill them in later
+# Move the texts of a config file into the vault, leave {{SLV.shop.db__password}} behind, and fill them in later.
+# Comments, numbers and the order stay. --preview shows the result, which has no secrets in it for `ref`, but all of them for `deref`
 slv vault ref -v shop.slv.yaml --file config.yaml
 slv vault deref -v shop.slv.yaml --file config.yaml
 

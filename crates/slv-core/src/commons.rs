@@ -212,37 +212,6 @@ pub fn deserialize<T: DeserializeOwned>(serialized: &str) -> Result<T, String> {
     serde_json::from_slice(&decompressed).map_err(|e| e.to_string())
 }
 
-/// HTTP GET returning body bytes; 200 and 404 are allowed (404 yields empty bytes).
-pub fn get_url_contents(url: &str, headers: &[(String, String)]) -> Result<Vec<u8>, String> {
-    let client = reqwest::blocking::Client::new();
-    let mut request = client
-        .get(url)
-        .build()
-        .map_err(|e| format!("failed to create request: {e}"))?;
-    for (key, value) in headers {
-        request.headers_mut().insert(
-            reqwest::header::HeaderName::from_bytes(key.as_bytes())
-                .map_err(|e| format!("failed to create request: {e}"))?,
-            reqwest::header::HeaderValue::from_str(value)
-                .map_err(|e| format!("failed to create request: {e}"))?,
-        );
-    }
-    let response = client
-        .execute(request)
-        .map_err(|e| format!("request failed: {e}"))?;
-    let status = response.status();
-    if status != reqwest::StatusCode::OK && status != reqwest::StatusCode::NOT_FOUND {
-        return Err(format!("unexpected status code: {}", status.as_u16()));
-    }
-    let bytes = response
-        .bytes()
-        .map_err(|e| format!("failed to read response body: {e}"))?;
-    if status == reqwest::StatusCode::NOT_FOUND {
-        return Ok(Vec::new());
-    }
-    Ok(bytes.to_vec())
-}
-
 /// Convert a YAML value to Go's JSON-like generic model (`string`, bool, number, map, slice, null).
 pub fn parse_yaml_value(bytes: &[u8]) -> Result<Value, String> {
     let yaml: serde_yaml::Value = serde_yaml::from_slice(bytes).map_err(|e| e.to_string())?;
@@ -296,12 +265,63 @@ pub fn read_yaml_value(path: impl AsRef<Path>) -> Result<Value, String> {
     parse_yaml_value(&bytes)
 }
 
+/// Writes a file that belongs to the user. It stays the same file, with its owner, permissions,
+/// links and mounts. If something goes wrong, like a full disk, it gets its old content back.
+pub fn write_in_place(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let path = path.as_ref();
+    let old = fs::read(path);
+    fs::write(path, content).inspect_err(|_| {
+        if let Ok(old) = old {
+            let _ = fs::write(path, old);
+        }
+    })
+}
+
+/// Creates a folder that only this user can open, along with those above it. If there is one
+/// already, it stays as it is.
+pub fn create_private_dir(path: impl AsRef<Path>) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(path)
+}
+
+/// Writes a file that belongs to SLV, and that only this user can read. Other processes see the
+/// old content or the new one, but never a part of it.
+pub fn write_private(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {
+    let write = |path: &Path, options: &mut fs::OpenOptions| {
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(options, 0o600);
+        options.write(true).open(path)?.write_all(content.as_ref())
+    };
+    let path = path.as_ref();
+    // Of a link, only the file behind it changes.
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    let new = path.with_file_name(name);
+    let replaced = write(&new, fs::File::options().create_new(true));
+    replaced
+        .and_then(|()| fs::rename(&new, &path))
+        .or_else(|_| {
+            // Not every file can be replaced, for example not one that is mounted into a container.
+            let _ = fs::remove_file(&new);
+            write(&path, fs::File::options().create(true).truncate(true))
+        })
+}
+
+fn to_managed_yaml(value: &Value) -> Result<String, String> {
+    Ok(format!("{SLV_YAML_NOTICE}{}", marshal_yaml_value(value)?))
+}
+
 /// Write a YAML file with the SLV managed-file notice, matching Go `WriteToYAML`.
 pub fn write_to_yaml(path: impl AsRef<Path>, value: &Value) -> Result<(), String> {
-    let mut bytes = Vec::with_capacity(256);
-    bytes.extend_from_slice(SLV_YAML_NOTICE.as_bytes());
-    bytes.extend_from_slice(marshal_yaml_value(value)?.as_bytes());
-    fs::write(path, bytes).map_err(|e| e.to_string())
+    write_in_place(path, to_managed_yaml(value)?).map_err(|e| e.to_string())
+}
+
+pub fn write_private_yaml(path: impl AsRef<Path>, value: &Value) -> Result<(), String> {
+    write_private(path, to_managed_yaml(value)?).map_err(|e| e.to_string())
 }
 
 /// Read and deserialize a YAML file into `T` (via JSON-model conversion).
@@ -647,6 +667,36 @@ mod tests {
     }
 
     #[test]
+    fn a_private_file_is_replaced_as_a_whole() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("a/b");
+        create_private_dir(&dir).unwrap();
+        let file = dir.join("file");
+        for content in ["first", "a longer second one", "3"] {
+            write_private(&file, content).unwrap();
+            assert_eq!(fs::read_to_string(&file).unwrap(), content);
+        }
+        // Nothing is left over, and a folder can't be written.
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(write_private(&dir, "x").is_err());
+        assert_eq!(fs::read_dir(temp.path().join("a")).unwrap().count(), 1);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+            let mode = |path: &Path| fs::metadata(path).unwrap().mode() & 0o777;
+            assert_eq!((mode(&dir), mode(dir.parent().unwrap())), (0o700, 0o700));
+            assert_eq!(mode(&file), 0o600);
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            let link = temp.path().join("link");
+            symlink(&file, &link).unwrap();
+            write_private(&link, "behind the link").unwrap();
+            assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+            assert_eq!(fs::read_to_string(&file).unwrap(), "behind the link");
+            assert_eq!(mode(&file), 0o600);
+        }
+    }
+
+    #[test]
     fn compression_round_trip() {
         let data = b"hello hello hello hello hello".repeat(10);
         assert_eq!(decompress(&compress(&data).unwrap()).unwrap(), data);
@@ -797,63 +847,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn http_get_handles_status_headers_and_not_found() {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-        use std::thread;
-
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let handle = thread::spawn(move || {
-            let responses = [(200, "body-ok"), (404, "missing"), (500, "boom")];
-            let mut requests = Vec::new();
-            for (status, body) in responses {
-                let (mut stream, _) = listener.accept().unwrap();
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap();
-                requests.push(String::from_utf8_lossy(&buf[..n]).into_owned());
-                let head = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                stream.write_all(head.as_bytes()).unwrap();
-                stream.write_all(body.as_bytes()).unwrap();
-            }
-            requests
-        });
-        let base = format!("http://{addr}");
-        let headers = vec![
-            ("User-Agent".to_string(), "SLV-test".to_string()),
-            ("X-Test".to_string(), "value".to_string()),
-        ];
-        assert_eq!(
-            get_url_contents(&format!("{base}/ok"), &headers).unwrap(),
-            b"body-ok"
-        );
-        assert!(
-            get_url_contents(&format!("{base}/missing"), &headers)
-                .unwrap()
-                .is_empty()
-        );
-        assert_eq!(
-            get_url_contents(&format!("{base}/error"), &headers).unwrap_err(),
-            "unexpected status code: 500"
-        );
-        assert!(get_url_contents("not-a-url", &headers).is_err());
-        assert!(
-            get_url_contents(
-                &format!("{base}/ok"),
-                &[("bad header".to_string(), "v".to_string())]
-            )
-            .is_err()
-        );
-        let requests = handle.join().unwrap();
-        let request = requests[0].to_ascii_lowercase();
-        assert!(request.contains("user-agent: slv-test"), "{request}");
-        assert!(request.contains("x-test: value"), "{request}");
-        assert!(request.starts_with("get /ok http/1.1"), "{request}");
-    }
     #[test]
     fn go_json_pretty_matches_html_escaping() {
         let value = serde_json::json!({"secret": "Go->Rust<&>"});

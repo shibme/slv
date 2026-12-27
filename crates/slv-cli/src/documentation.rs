@@ -1,8 +1,8 @@
 //! Keeps the documentation in `website/content` and the commands in step.
 
-use crate::Cli;
+use crate::{Cli, parse_args};
 use clap::error::ErrorKind;
-use clap::{Command, CommandFactory, Parser};
+use clap::{Command, CommandFactory};
 use std::collections::BTreeSet;
 use std::fs;
 
@@ -93,7 +93,7 @@ fn documented_commands_are_valid() {
             };
             for words in shell_commands(&code) {
                 checked += 1;
-                if let Err(error) = Cli::try_parse_from(&words) {
+                if let Err(error) = parse_args(&words) {
                     problems.push(format!("{name}: `{}`: {error}", words.join(" ")));
                 }
             }
@@ -111,7 +111,7 @@ fn documented_commands_are_valid() {
                     ErrorKind::DisplayHelp,
                     ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand,
                 ];
-                if let Err(error) = Cli::try_parse_from(&words)
+                if let Err(error) = parse_args(&words)
                     && !accepted.contains(&error.kind())
                     && !code.contains("<command>")
                     && !code.contains("<shell>")

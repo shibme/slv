@@ -1,5 +1,7 @@
 //! Application constants and compile-time build metadata.
 
+use crate::commons;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 /// Lowercase application name used for paths, annotations, and keyring service.
@@ -74,51 +76,44 @@ pub fn user_config_dir() -> Result<String, String> {
         }
         return Err("neither $XDG_CONFIG_HOME nor $HOME are defined".to_string());
     }
+    let home = std::env::var("HOME").ok().filter(|home| !home.is_empty());
+    let home = home.ok_or_else(|| "neither $XDG_CONFIG_HOME nor $HOME are defined".to_string());
     if cfg!(target_os = "macos") {
-        let home = std::env::var("HOME")
-            .map_err(|_| "neither $XDG_CONFIG_HOME nor $HOME are defined".to_string())?;
-        return Ok(format!("{home}/Library/Application Support"));
+        return Ok(format!("{}/Library/Application Support", home?));
     }
     if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
         && !xdg.is_empty()
     {
         return Ok(xdg);
     }
-    let home = std::env::var("HOME")
-        .map_err(|_| "neither $XDG_CONFIG_HOME nor $HOME are defined".to_string())?;
-    Ok(format!("{home}/.config"))
+    Ok(format!("{}/.config", home?))
 }
 
-static APP_DATA_DIR: OnceLock<String> = OnceLock::new();
-
-/// Go `config.GetAppDataDir`: `SLV_APP_DATA_DIR` override or user config dir / slv.
+/// Where SLV keeps its own files: `SLV_APP_DATA_DIR`, or `slv` in the folder for settings.
 /// Like Go, resolve and create the directory once per process.
 ///
-/// Many containers have a read-only file system, and most commands can do without the directory.
-/// So it may be missing, and only those who write into it have to report that.
-pub fn get_app_data_dir() -> String {
+/// Many containers have a read-only file system or no home, and most commands can do without the
+/// directory. So it may be missing, and only those who write into it have to report that.
+pub fn get_app_data_dir() -> Result<PathBuf, String> {
+    static APP_DATA_DIR: OnceLock<Result<PathBuf, String>> = OnceLock::new();
     APP_DATA_DIR
         .get_or_init(|| {
-            let root = match std::env::var(ENVAR_SLV_APP_DATA_DIR) {
-                Ok(root) if !root.is_empty() => root,
-                _ => match user_config_dir() {
-                    Ok(root) => format!("{root}/{APP_NAME_LOWERCASE}"),
-                    Err(err) => {
-                        eprintln!("Error while getting slv app data path: {err}");
-                        std::process::exit(1);
-                    }
-                },
+            let chosen = std::env::var_os(ENVAR_SLV_APP_DATA_DIR).filter(|dir| !dir.is_empty());
+            let dir = match chosen {
+                Some(dir) => PathBuf::from(dir),
+                None => user_config_dir()
+                    .map(|dir| PathBuf::from(dir).join(APP_NAME_LOWERCASE))
+                    .map_err(|error| format!("SLV has no folder for its files: {error}"))?,
             };
-            let _ = std::fs::create_dir_all(&root);
-            root
+            let _ = commons::create_private_dir(&dir);
+            Ok(dir)
         })
         .clone()
 }
 
 /// Go `config.ResetAppDataDir`.
 pub fn reset_app_data_dir() -> Result<(), String> {
-    let dir = get_app_data_dir();
-    std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
+    std::fs::remove_dir_all(get_app_data_dir()?).map_err(|e| e.to_string())
 }
 
 /// Compiler version recorded for the Rust version-info line.

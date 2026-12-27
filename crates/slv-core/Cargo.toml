@@ -7,7 +7,7 @@ rust-version.workspace = true
 build = "build.rs"
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [dependencies]
 aws-config = "1"
@@ -19,6 +19,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 flate2 = "1"
 k8s-openapi = { version = "0.29", features = ["latest"] }
 kube = { version = "5", default-features = false, features = ["client", "rustls-tls", "aws-lc-rs"] }
+# Also part of kube.
+granit-parser = { version = "2.2", default-features = false, features = ["std", "error_messages"] }
 git2 = { version = "0.21", default-features = false, features = ["https", "ssh", "vendored-libgit2", "vendored-openssl"] }
 regex = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
@@ -32,6 +34,7 @@ sha1 = "0.10"
 sha2 = "0.11"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread"] }
+url = "2"
 xipher = "2.0.0"
 
 [dev-dependencies]

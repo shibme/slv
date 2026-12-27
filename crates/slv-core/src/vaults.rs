@@ -3,12 +3,17 @@
 use crate::commons;
 use crate::config;
 use crate::crypto::{CryptoError, KeyType, PublicKey, SealedSecret, SecretKey, WrappedKey};
+use crate::documents::{self, Kind, Node, Scalar};
+use crate::dotenv;
+use crate::download;
+use crate::notices;
 use base64::Engine;
 use chrono::Utc;
-use regex::Regex;
+use regex::bytes::Regex;
 use serde_json::{Map, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use thiserror::Error;
@@ -16,8 +21,13 @@ use thiserror::Error;
 pub const VAULT_FILE_NAME_RAW_EXT: &str = config::APP_NAME_LOWERCASE;
 pub const VAULT_FILE_NAME_DESIRED_EXT: &str = ".slv.yaml";
 pub const VAULT_KEY_TYPE: KeyType = KeyType::Vault;
-const SECRET_NAME_PATTERN: &str = r"([A-Za-z0-9_]+)";
-const VAULT_NAME_PATTERN: &str = r"([a-zA-Z0-9_-]+)";
+/// Tools that write to a cluster keep a copy of the whole resource in an annotation. For a secret,
+/// that is a copy of all its values in plain text.
+const RESOURCE_COPY_ANNOTATIONS: [&str; 3] = [
+    "kubectl.kubernetes.io/last-applied-configuration",
+    "kapp.k14s.io/original",
+    "objectset.rio.cattle.io/applied",
+];
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum VaultError {
@@ -34,27 +44,27 @@ pub enum VaultError {
     #[error("vault cannot be shared with another vault")]
     CannotBeSharedWithVault,
     #[error(
-        "invalid name format [name must start with a letter and can only contain letters, numbers and underscores]"
+        "{0:?} can't be the name of an item: only letters, digits, `_`, `-` and `.` are possible, with at least one letter, digit or `_`, and no `..` at the start"
     )]
-    InvalidItemName,
+    InvalidItemName(String),
     #[error("item exists already for the given name")]
     ItemExistsAlready,
+    #[error("a file that is neither JSON nor YAML becomes one item, which needs a name")]
+    ItemNameRequired,
     #[error("no item found for the given name")]
     ItemNotFound,
     #[error("vault public key not found")]
     PublicKeyNotFound,
     #[error(
-        "invalid reference format. references must follow the pattern {{SLV.<vault_name>.<secret_name>}} to allow dereferencing"
+        "invalid import data format - expected a map of string to string [secretName: secretValue] in YAML/JSON/ENV format: {0}"
     )]
-    InvalidReferenceFormat,
-    #[error(
-        "invalid import data format - expected a map of string to string [secretName: secretValue] in YAML/JSON/ENV format"
-    )]
-    InvalidImportDataFormat,
+    InvalidImportDataFormat(String),
     #[error("k8s resource name is required for a k8s compatible SLV vault")]
     K8sNameRequired,
     #[error("vault wrapped keys not found - vault will be inaccessible by any environment")]
     WrappedKeysNotFound,
+    #[error("nobody could open the vault any more. Give somebody else access first")]
+    LastReader,
     #[error("vault is not writable")]
     NotWritable,
     #[error("{0}")]
@@ -74,6 +84,7 @@ pub struct VaultConfig {
     pub wrapped_keys: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct VaultSpec {
     pub data: BTreeMap<String, String>,
     pub config: VaultConfig,
@@ -92,26 +103,43 @@ pub struct Vault {
     pub spec: VaultSpec,
 }
 
-fn secret_name_regex() -> Regex {
-    Regex::new(SECRET_NAME_PATTERN).expect("valid secret name regex")
+/// Kubernetes accepts the same names for the keys of a secret.
+fn is_valid_item_name(name: &str) -> bool {
+    name.contains(is_word)
+        && name
+            .chars()
+            .all(|ch| is_word(ch) || matches!(ch, '-' | '.'))
+        && !name.starts_with("..")
 }
 
-fn unsupported_secret_name_char_regex() -> Regex {
-    Regex::new(r"[^A-Za-z0-9_]").expect("valid unsupported char regex")
+fn is_word(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-fn secret_ref_regex() -> Regex {
-    let pattern = format!(
-        r"\{{\{{\s*(SLV|slv)\.{}\.{}\s*\}}\}}",
-        VAULT_NAME_PATTERN, SECRET_NAME_PATTERN
-    );
-    Regex::new(&pattern).expect("valid secret ref regex")
+/// Matches `{{SLV.vault.item}}` for a pattern of the vault, with the item as the only group.
+fn reference_regex(vault: &str) -> Regex {
+    let pattern = format!(r"\{{\{{\s*(?:SLV|slv)\.{vault}\.([^{{}}\r\n]+?)\s*\}}\}}");
+    Regex::new(&pattern).expect("valid reference regex")
 }
 
 fn is_valid_vault_file_name(file_name: &str) -> bool {
     file_name.ends_with(&format!(".{VAULT_FILE_NAME_RAW_EXT}"))
         || file_name.ends_with(".slv.yaml")
         || file_name.ends_with(".slv.yml")
+}
+
+/// The annotation that holds the values of a Kubernetes secret, if there is one. Up to v0.28.0,
+/// SLV took such annotations over from the secret into the vault.
+fn find_copy_of_secret(metadata: &Map<String, Value>) -> Option<&'static str> {
+    let annotations = metadata.get("annotations")?;
+    RESOURCE_COPY_ANNOTATIONS.into_iter().find(|name| {
+        let text = annotations.get(name).and_then(Value::as_str);
+        let copy = text.and_then(|text| serde_json::from_str::<Value>(text).ok());
+        copy.is_some_and(|copy| {
+            let has_values = |field| copy[field].as_object().is_some_and(|data| !data.is_empty());
+            copy["kind"] == "Secret" && (has_values("data") || has_values("stringData"))
+        })
+    })
 }
 
 fn validate_and_update_metadata(
@@ -166,10 +194,7 @@ pub fn get_name_from_file_path(path: &str) -> String {
     } else {
         base
     };
-    unsupported_secret_name_char_regex()
-        .replace_all(stripped, "_")
-        .into_owned()
-        .replace('.', "_")
+    stripped.replace(|ch| !is_word(ch) && ch != '-', "_")
 }
 
 impl Vault {
@@ -277,7 +302,7 @@ impl Vault {
             spec,
         };
         for public_key in public_keys {
-            vault.share_with_commit(public_key, false)?;
+            vault.share_without_commit(public_key)?;
         }
         vault.commit()?;
         Ok(vault)
@@ -297,9 +322,16 @@ impl Vault {
         let (contents, writable) = if vault_file_or_url.starts_with("http://")
             || vault_file_or_url.starts_with("https://")
         {
-            let headers = vec![("User-Agent".to_string(), config::user_agent())];
-            let contents = commons::get_url_contents(vault_file_or_url, &headers)
-                .map_err(VaultError::Message)?;
+            if download::is_exposed(vault_file_or_url) {
+                notices::add(format!(
+                    "the vault comes from {} without encryption, so others on the way can replace it. Use https:// instead",
+                    download::server_of(vault_file_or_url)
+                ));
+            }
+            let contents = download::get(vault_file_or_url, None).map_err(VaultError::Message)?;
+            if contents.is_empty() {
+                return Err(VaultError::NotFound);
+            }
             (contents, false)
         } else if !commons::file_exists(vault_file_or_url) {
             return Err(VaultError::NotFound);
@@ -326,6 +358,13 @@ impl Vault {
         vault.spec.path = vault_file_or_url.to_string();
         vault.spec.writable = writable;
         vault.validate_and_update()?;
+        if let Some(annotation) = find_copy_of_secret(&vault.metadata) {
+            notices::add(format!(
+                "{vault_file_or_url} contains the values of a Kubernetes secret in plain text, in the annotation {annotation}. \
+                 Everyone who can read the file knows them, so replace these secrets. \
+                 The annotation goes away as soon as SLV changes the vault, for example with `slv vault update`."
+            ));
+        }
         Ok(vault)
     }
 
@@ -394,8 +433,31 @@ impl Vault {
             return Err(VaultError::NotWritable);
         }
         self.validate_and_update()?;
+        if let Some(Value::Object(annotations)) = self.metadata.get_mut("annotations") {
+            annotations.retain(|name, _| !RESOURCE_COPY_ANNOTATIONS.contains(&name.as_str()));
+        }
         let value = self.to_value();
         commons::write_to_yaml(&self.spec.path, &value).map_err(VaultError::Message)
+    }
+
+    /// Changes the vault and writes it. If one of the two fails, nothing has changed at all.
+    fn change<T>(
+        &mut self,
+        change: impl FnOnce(&mut Self) -> Result<T, VaultError>,
+    ) -> Result<T, VaultError> {
+        if !self.spec.writable {
+            return Err(VaultError::NotWritable);
+        }
+        let before = (
+            self.metadata.clone(),
+            self.vault_type.clone(),
+            self.spec.clone(),
+        );
+        let result = change(self).and_then(|value| self.commit().map(|()| value));
+        if result.is_err() {
+            (self.metadata, self.vault_type, self.spec) = before;
+        }
+        result
     }
 
     fn reload(&mut self) -> Result<(), VaultError> {
@@ -440,18 +502,32 @@ impl Vault {
         if !self.is_locked() {
             return Ok(());
         }
-        for wrapped_key_str in &self.spec.config.wrapped_keys {
-            let wrapped_key = WrappedKey::from_string(wrapped_key_str)?;
-            if let Ok(decrypted_key) = secret_key.decrypt_key(&wrapped_key) {
-                *self.spec.secret_key.lock().expect("secret key lock") = Some(decrypted_key);
-                return Ok(());
+        let mut problem = None;
+        for wrapped_key in &self.spec.config.wrapped_keys {
+            let wrapped_key = WrappedKey::from_string(wrapped_key);
+            match wrapped_key.and_then(|wrapped_key| secret_key.decrypt_key(&wrapped_key)) {
+                Ok(vault_key) => {
+                    *self.spec.secret_key.lock().expect("secret key lock") = Some(vault_key);
+                    return Ok(());
+                }
+                Err(CryptoError::SecretKeyMismatch) => {}
+                // It may be meant for somebody else, who uses a newer version of SLV.
+                Err(error) => problem = Some(error),
             }
         }
-        Err(VaultError::NotAccessible)
+        Err(problem.map_or(VaultError::NotAccessible, VaultError::from))
     }
 
     pub fn delete(&mut self) -> Result<(), VaultError> {
         fs::remove_file(&self.spec.path).map_err(|e| VaultError::Message(e.to_string()))
+    }
+
+    /// Older versions accepted more names. Items that have one can still be changed.
+    fn check_item_name(&self, name: &str) -> Result<(), VaultError> {
+        if !is_valid_item_name(name) && !self.item_exists(name) {
+            return Err(VaultError::InvalidItemName(name.to_string()));
+        }
+        Ok(())
     }
 
     fn put_without_commit(
@@ -460,9 +536,7 @@ impl Vault {
         value: &[u8],
         encrypt: bool,
     ) -> Result<(), VaultError> {
-        if !secret_name_regex().is_match(name) {
-            return Err(VaultError::InvalidItemName);
-        }
+        self.check_item_name(name)?;
         let final_value = if encrypt {
             let public_key = self.get_public_key()?;
             public_key
@@ -476,39 +550,48 @@ impl Vault {
     }
 
     pub fn put(&mut self, name: &str, value: &[u8], encrypt: bool) -> Result<(), VaultError> {
-        if !self.spec.writable {
-            return Err(VaultError::NotWritable);
-        }
-        self.put_without_commit(name, value, encrypt)?;
-        self.commit()
+        self.change(|vault| vault.put_without_commit(name, value, encrypt))
     }
 
+    /// Returns how many values there were.
     pub fn import(
         &mut self,
         import_data: &[u8],
         force: bool,
         encrypt: bool,
-    ) -> Result<(), VaultError> {
-        if !self.spec.writable {
-            return Err(VaultError::NotWritable);
+    ) -> Result<usize, VaultError> {
+        let values = self.read_import(import_data)?;
+        if !force && let Some(name) = values.keys().find(|name| self.item_exists(name)) {
+            return Err(VaultError::Message(format!(
+                "the name {name} already exists"
+            )));
         }
-        let data_map: BTreeMap<String, String> = match parse_import_map(import_data) {
-            Ok(map) => map,
-            Err(_) => parse_dotenv(import_data).map_err(|_| VaultError::InvalidImportDataFormat)?,
-        };
-        if !force {
-            for name in data_map.keys() {
-                if self.item_exists(name) {
-                    return Err(VaultError::Message(format!(
-                        "the name {name} already exists"
-                    )));
-                }
+        if values.is_empty() {
+            return Ok(0);
+        }
+        self.change(|vault| {
+            for (name, value) in &values {
+                vault.put_without_commit(name, value, encrypt)?;
             }
+            Ok(values.len())
+        })
+    }
+
+    /// Reads YAML or JSON, or lines like `NAME=value`.
+    fn read_import(&self, data: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, VaultError> {
+        let invalid = VaultError::InvalidImportDataFormat;
+        let text = std::str::from_utf8(data).map_err(|_| invalid("it isn't UTF-8".to_string()))?;
+        let values = match read_simple_map(text) {
+            Some(values) => values?,
+            None => {
+                let values = dotenv::parse(text).map_err(invalid)?.into_iter();
+                values.map(|(name, value)| (name, value.into())).collect()
+            }
+        };
+        for name in values.keys() {
+            self.check_item_name(name)?;
         }
-        for (name, value) in data_map {
-            self.put_without_commit(&name, value.as_bytes(), encrypt)?;
-        }
-        self.commit()
+        Ok(values)
     }
 
     pub fn item_exists(&self, name: &str) -> bool {
@@ -579,31 +662,31 @@ impl Vault {
     }
 
     pub fn delete_items(&mut self, names: &[String]) -> Result<(), VaultError> {
-        if !self.spec.writable {
-            return Err(VaultError::NotWritable);
-        }
-        for name in names {
-            self.spec.data.remove(name);
-        }
-        self.commit()
+        self.change(|vault| {
+            for name in names {
+                vault.spec.data.remove(name);
+            }
+            Ok(())
+        })
     }
 
-    fn share_with_commit(
-        &mut self,
-        public_key: &PublicKey,
-        commit: bool,
-    ) -> Result<bool, VaultError> {
+    fn has_reader(&self, public_key: &PublicKey) -> bool {
+        let mut keys = self.spec.config.wrapped_keys.iter();
+        keys.any(|key| {
+            WrappedKey::from_string(key).is_ok_and(|key| key.is_encrypted_by(public_key))
+        })
+    }
+
+    /// Returns whether that was necessary.
+    fn share_without_commit(&mut self, public_key: &PublicKey) -> Result<bool, VaultError> {
         if self.is_locked() {
             return Err(VaultError::Locked);
         }
         if public_key.key_type() == VAULT_KEY_TYPE {
             return Err(VaultError::CannotBeSharedWithVault);
         }
-        for wrapped_key_str in &self.spec.config.wrapped_keys {
-            let wrapped_key = WrappedKey::from_string(wrapped_key_str)?;
-            if wrapped_key.is_encrypted_by(public_key) {
-                return Ok(false);
-            }
+        if self.has_reader(public_key) {
+            return Ok(false);
         }
         let secret_key = self
             .spec
@@ -617,67 +700,60 @@ impl Vault {
             .config
             .wrapped_keys
             .push(wrapped_key.to_slv_string());
-        if commit {
-            self.commit()?;
-        }
         Ok(true)
     }
 
+    /// Returns whether that was necessary. If not, the file stays as it is.
     pub fn share(&mut self, public_key: &PublicKey) -> Result<bool, VaultError> {
-        if !self.spec.writable {
-            return Err(VaultError::NotWritable);
+        if self.spec.writable && !self.is_locked() && self.has_reader(public_key) {
+            return Ok(false);
         }
-        self.share_with_commit(public_key, true)
+        self.change(|vault| vault.share_without_commit(public_key))
     }
 
+    /// Takes the access from environments, whichever of their keys is given, and returns how many
+    /// keys of the vault have gone. The vault gets a new key, and all values are encrypted again.
     pub fn revoke(
         &mut self,
         public_keys: &[PublicKey],
         quantum_safe: bool,
-    ) -> Result<(), VaultError> {
+    ) -> Result<usize, VaultError> {
         if !self.spec.writable {
             return Err(VaultError::NotWritable);
         }
+        if self.is_locked() {
+            return Err(VaultError::Locked);
+        }
+        let loses_access = |reader: &PublicKey| {
+            let mut keys = public_keys.iter();
+            keys.any(|public_key| public_key.has_same_owner(reader))
+        };
+        let readers = self.list_accessors()?;
+        let (removed, remaining): (Vec<_>, Vec<_>) = readers.into_iter().partition(loses_access);
+        if removed.is_empty() {
+            return Ok(0);
+        }
+        if remaining.is_empty() {
+            return Err(VaultError::LastReader);
+        }
         let items = self.get_all_items()?;
-        for item in items.values() {
-            item.value()?;
-        }
-        let accessors = self.list_accessors()?;
-        let mut new_accessors = Vec::new();
-        for accessor in &accessors {
-            let accessor_str = accessor.to_slv_string()?;
-            let mut found = false;
-            for public_key in public_keys {
-                if public_key.to_slv_string()? == accessor_str {
-                    found = true;
-                    break;
-                }
+        let mut vault_key = SecretKey::new(VAULT_KEY_TYPE)?;
+        let public_key = vault_key.public_key(quantum_safe)?;
+        self.change(|vault| {
+            vault.spec.config.public_key = public_key.to_slv_string()?;
+            vault.spec.public_key = Some(public_key);
+            let mut wrapped_keys = Vec::new();
+            for reader in &remaining {
+                wrapped_keys.push(reader.encrypt_key(&vault_key)?.to_slv_string());
             }
-            if !found {
-                new_accessors.push(accessor.clone());
+            vault.spec.config.wrapped_keys = wrapped_keys;
+            for (name, item) in &items {
+                vault.put_without_commit(name, &item.value()?, !item.is_plaintext())?;
             }
-        }
-        if new_accessors.len() == accessors.len() {
-            return Ok(());
-        }
-        let mut vault_secret_key = SecretKey::new(VAULT_KEY_TYPE)?;
-        let vault_public_key = vault_secret_key.public_key(quantum_safe)?;
-        self.spec.config.public_key = vault_public_key.to_slv_string()?;
-        self.spec.public_key = Some(vault_public_key);
-        *self.spec.secret_key.lock().expect("secret key lock") = Some(vault_secret_key.clone());
-        self.spec.config.wrapped_keys = Vec::new();
-        for accessor in new_accessors {
-            let wrapped_key = accessor.encrypt_key(&vault_secret_key)?;
-            self.spec
-                .config
-                .wrapped_keys
-                .push(wrapped_key.to_slv_string());
-        }
-        for (name, item) in &items {
-            let value = item.value()?;
-            self.put_without_commit(name, &value, !item.is_plaintext())?;
-        }
-        self.commit()
+            // The items above still have the old one.
+            vault.spec.secret_key = Arc::new(Mutex::new(Some(vault_key)));
+            Ok(removed.len())
+        })
     }
 
     pub fn list_accessors(&self) -> Result<Vec<PublicKey>, VaultError> {
@@ -708,6 +784,58 @@ impl Vault {
         false
     }
 
+    /// Takes over the values of a secret, and what describes it. The rest of its metadata only
+    /// means something in the cluster that it comes from.
+    fn merge_k8s_secret(&mut self, secret: &Value) -> Result<(), VaultError> {
+        let invalid = |what: &str| VaultError::Message(format!("invalid k8s secret{what}"));
+        if !secret.is_object() {
+            return Err(invalid(""));
+        }
+        if let Some(kind) = secret["kind"].as_str()
+            && kind != "Secret"
+        {
+            return Err(invalid(&format!(": it is of the kind {kind}")));
+        }
+        for field in ["name", "namespace"] {
+            if let Some(value) = secret["metadata"][field].as_str().filter(|v| !v.is_empty()) {
+                self.metadata.insert(field.to_string(), value.into());
+            }
+        }
+        for field in ["labels", "annotations"] {
+            if let Some(values) = secret["metadata"][field].as_object() {
+                let own = self.metadata.entry(field).or_insert(Value::Null);
+                if !own.is_object() {
+                    *own = Value::Object(Map::new());
+                }
+                own.as_object_mut().expect("a map").extend(values.clone());
+            }
+        }
+        let mut values: BTreeMap<&String, Vec<u8>> = BTreeMap::new();
+        for (key, value) in secret["data"].as_object().into_iter().flatten() {
+            let encoded = value.as_str().or(value.is_null().then_some(""));
+            let mut encoded = encoded.ok_or_else(|| invalid(" data"))?.to_string();
+            encoded.retain(|ch| !matches!(ch, '\r' | '\n'));
+            let decoded = base64::engine::general_purpose::STANDARD.decode(encoded);
+            values.insert(
+                key,
+                decoded.map_err(|e| invalid(&format!(" data: {key}: {e}")))?,
+            );
+        }
+        for (key, value) in secret["stringData"].as_object().into_iter().flatten() {
+            let text = value.as_str().or(value.is_null().then_some(""));
+            let text = text.ok_or_else(|| invalid(" stringData"))?;
+            values.insert(key, text.as_bytes().to_vec());
+        }
+        let secret_type = secret["type"].as_str().unwrap_or("");
+        if !values.is_empty() || !secret_type.is_empty() {
+            self.vault_type = secret_type.to_string();
+        }
+        for (key, value) in values {
+            self.put_without_commit(key, &value, true)?;
+        }
+        Ok(())
+    }
+
     pub fn update(
         &mut self,
         name: &str,
@@ -715,310 +843,236 @@ impl Vault {
         secret_type: &str,
         k8_secret_content: Option<&[u8]>,
     ) -> Result<(), VaultError> {
-        if !self.spec.writable {
-            return Err(VaultError::NotWritable);
-        }
-        self.validate_and_update()?;
-        if let Some(content) = k8_secret_content {
-            let root = commons::parse_yaml_value(content).map_err(VaultError::Message)?;
-            let root_obj = root
-                .as_object()
-                .ok_or_else(|| VaultError::Message("invalid k8s secret".to_string()))?;
-            let metadata = root_obj
-                .get("metadata")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            self.metadata = metadata;
-            let mut secret_data: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-            if let Some(Value::Object(data)) = root_obj.get("data") {
-                for (key, value) in data {
-                    let encoded = value.as_str().ok_or_else(|| {
-                        VaultError::Message("invalid k8s secret data".to_string())
-                    })?;
-                    let decoded = base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .map_err(|e| VaultError::Message(e.to_string()))?;
-                    secret_data.insert(key.clone(), decoded);
-                }
+        self.change(|vault| {
+            vault.validate_and_update()?;
+            if let Some(content) = k8_secret_content {
+                let root = commons::parse_yaml_value(content).map_err(VaultError::Message)?;
+                vault.merge_k8s_secret(&root)?;
             }
-            if let Some(Value::Object(string_data)) = root_obj.get("stringData") {
-                for (key, value) in string_data {
-                    let text = value.as_str().ok_or_else(|| {
-                        VaultError::Message("invalid k8s secret stringData".to_string())
-                    })?;
-                    secret_data.insert(key.clone(), text.as_bytes().to_vec());
-                }
+            if !name.is_empty() {
+                vault.set_name(name);
             }
-            if !secret_data.is_empty() {
-                for (key, value) in secret_data {
-                    self.put_without_commit(&key, &value, true)?;
-                }
-                self.vault_type = root_obj
-                    .get("type")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+            if vault.name().is_empty() {
+                return Err(VaultError::K8sNameRequired);
             }
-        }
-        if !name.is_empty() {
-            self.set_name(name);
-        }
-        if self.name().is_empty() {
-            return Err(VaultError::K8sNameRequired);
-        }
-        if !namespace.is_empty() {
-            self.set_namespace(namespace);
-        }
-        if !secret_type.is_empty() {
-            self.vault_type = secret_type.to_string();
-        }
-        self.commit()
+            if !namespace.is_empty() {
+                vault.set_namespace(namespace);
+            }
+            if !secret_type.is_empty() {
+                vault.vault_type = secret_type.to_string();
+            }
+            Ok(())
+        })
     }
 
     fn get_data_ref(&self, secret_name: &str) -> String {
         format!("{{{{SLV.{}.{}}}}}", self.name(), secret_name)
     }
 
-    fn get_unused_name(&self, name: &str) -> String {
-        let mut name_to_use = name.to_string();
-        let mut i = 1;
-        while self.item_exists(&name_to_use) {
-            name_to_use = format!("{name}_{i}");
-            i += 1;
-        }
-        name_to_use
-    }
-
-    fn ref_blob(
+    /// Puts the values of a file into the vault, and references in their place. Returns the new
+    /// content of the file, without having written anything yet.
+    fn take_values(
         &mut self,
         data: &[u8],
-        secret_name: &str,
+        name: &str,
         force_update: bool,
         encrypt: bool,
-    ) -> (String, bool, Result<(), VaultError>) {
-        if !secret_name_regex().is_match(secret_name) {
-            return (String::new(), false, Err(VaultError::InvalidItemName));
-        }
-        if !force_update && self.item_exists(secret_name) {
-            return (String::new(), true, Err(VaultError::ItemExistsAlready));
-        }
-        let result = self.get_data_ref(secret_name);
-        let error = self.put_without_commit(secret_name, data, encrypt);
-        (result, false, error)
-    }
-
-    fn yaml_traverse_and_update_ref_secrets(
-        &mut self,
-        value: &mut Value,
-        path: &mut Vec<String>,
-        force_update: bool,
-        encrypt: bool,
-    ) -> Result<bool, VaultError> {
-        match value {
-            Value::Object(map) => {
-                let keys: Vec<String> = map.keys().cloned().collect();
-                let mut updated = false;
-                for key in keys {
-                    path.push(key.clone());
-                    let child = map.get_mut(&key).expect("key exists");
-                    let value_updated = self.yaml_traverse_and_update_ref_secrets(
-                        child,
-                        path,
-                        force_update,
-                        encrypt,
-                    )?;
-                    path.pop();
-                    updated = updated || value_updated;
-                }
-                Ok(updated)
+    ) -> Result<Referenced, VaultError> {
+        let kind = documents::kind_of(data);
+        if kind == Kind::Text {
+            if name.is_empty() {
+                return Err(VaultError::ItemNameRequired);
             }
-            Value::Array(items) => {
-                let mut updated = false;
-                for (index, item) in items.iter_mut().enumerate() {
-                    path.push(index.to_string());
-                    let value_updated = self.yaml_traverse_and_update_ref_secrets(
-                        item,
-                        path,
-                        force_update,
-                        encrypt,
-                    )?;
-                    path.pop();
-                    updated = updated || value_updated;
-                }
-                Ok(updated)
+            if !force_update && self.item_exists(name) {
+                return Err(VaultError::ItemExistsAlready);
             }
-            Value::String(secret_value) => {
-                if !secret_ref_regex().is_match(secret_value) {
-                    let simplified = unsupported_secret_name_char_regex()
-                        .replace_all(&path.join("__"), "_")
-                        .into_owned();
-                    let name = if !force_update {
-                        self.get_unused_name(&simplified)
-                    } else {
-                        simplified
-                    };
-                    self.put_without_commit(&name, secret_value.as_bytes(), encrypt)?;
-                    *secret_value = self.get_data_ref(&name);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            }
-            _ => Ok(false),
+            self.put_without_commit(name, data, encrypt)?;
+            return Ok(Referenced {
+                content: self.get_data_ref(name),
+                format: "",
+                count: 1,
+            });
         }
-    }
-
-    fn yaml_json_ref(
-        &mut self,
-        data: &[u8],
-        prefix_or_name: &str,
-        force_update: bool,
-        encrypt: bool,
-        to_json: bool,
-    ) -> (String, bool, bool, Result<(), VaultError>) {
-        let mut unmarshaled = match commons::parse_yaml_value(data) {
-            Ok(value) => value,
-            Err(error) => return (String::new(), false, false, Err(VaultError::Message(error))),
+        let source = std::str::from_utf8(data).expect("YAML and JSON are UTF-8");
+        let any_reference = reference_regex(r"[^{}\r\n]+");
+        let mut names = BTreeSet::new();
+        let mut references = Vec::new();
+        let mut take = |path: &[String], value: &Scalar| -> Result<(), VaultError> {
+            let is_empty_block = value.range.is_empty();
+            if !value.is_text() || is_empty_block || any_reference.is_match(value.text.as_bytes()) {
+                return Ok(());
+            }
+            let base_name = path.join("__").replace(|ch| !is_word(ch), "_");
+            // Two different values must never get the same name, not even if older ones may go.
+            let is_taken = |name: &str| match force_update {
+                true => names.contains(name),
+                false => self.item_exists(name),
+            };
+            let mut candidates = (1..).map(|number| format!("{base_name}_{number}"));
+            let name = match is_taken(&base_name) {
+                true => candidates.find(|name| !is_taken(name)).expect("endless"),
+                false => base_name,
+            };
+            self.put_without_commit(&name, value.text.as_bytes(), encrypt)?;
+            references.push((value.range.clone(), value.style, self.get_data_ref(&name)));
+            names.insert(name);
+            Ok(())
         };
-        let mut path = Vec::new();
-        if !prefix_or_name.is_empty() {
-            path.push(prefix_or_name.to_string());
+        let documents = documents::parse(source).map_err(VaultError::Message)?;
+        let mut path: Vec<String> = Vec::from_iter((!name.is_empty()).then(|| name.to_string()));
+        for document in &documents {
+            document.visit_values(&mut path, &mut take)?;
         }
-        let traverse_result = self.yaml_traverse_and_update_ref_secrets(
-            &mut unmarshaled,
-            &mut path,
-            force_update,
-            encrypt,
-        );
-        match traverse_result {
-            Err(error) => {
-                let conflicting = matches!(error, VaultError::ItemExistsAlready);
-                (String::new(), conflicting, false, Err(error))
-            }
-            Ok(updated) => {
-                let rendered = if to_json {
-                    commons::go_json_marshal_string(&unmarshaled).map_err(VaultError::Message)
-                } else {
-                    commons::marshal_yaml_value(&unmarshaled).map_err(VaultError::Message)
-                };
-                match rendered {
-                    Ok(result) => (result, false, updated, Ok(())),
-                    Err(error) => (String::new(), false, false, Err(error)),
-                }
-            }
-        }
+        let content = documents::replace_values(source, kind, &references);
+        Ok(Referenced {
+            content: content.map_err(VaultError::Message)?,
+            format: if kind == Kind::Json { "JSON" } else { "YAML" },
+            count: references.len(),
+        })
     }
 
-    /// Returns `(result_content, conflicting, error)` mirroring Go's `Vault.Ref`.
+    /// Moves the values of a file into the vault. With `dry_run`, nothing changes.
     pub fn ref_file(
         &mut self,
-        ref_type: &str,
         file: &str,
         name: &str,
         force_update: bool,
         encrypt: bool,
         dry_run: bool,
-    ) -> (String, bool, Result<(), VaultError>) {
+    ) -> Result<Referenced, VaultError> {
         if !self.spec.writable {
-            return (String::new(), false, Err(VaultError::NotWritable));
+            return Err(VaultError::NotWritable);
         }
-        let data = match fs::read(file) {
-            Ok(data) => data,
-            Err(error) => {
-                return (
-                    String::new(),
-                    false,
-                    Err(VaultError::Message(error.to_string())),
-                );
-            }
+        let io_error = |error: std::io::Error| VaultError::Message(format!("{file}: {error}"));
+        let data = fs::read(file).map_err(io_error)?;
+        let same_file = |a: &str, b: &str| {
+            let paths = (fs::canonicalize(a), fs::canonicalize(b));
+            matches!(paths, (Ok(a), Ok(b)) if a == b)
         };
-        let (result, conflicting, updated, mut error) = match ref_type {
-            "yaml" | "yml" => self.yaml_json_ref(&data, name, force_update, encrypt, false),
-            "json" => self.yaml_json_ref(&data, name, force_update, encrypt, true),
-            _ => {
-                let (r, c, e) = self.ref_blob(&data, name, force_update, encrypt);
-                (r, c, true, e)
+        if same_file(file, &self.spec.path) {
+            let message = "a vault can't have references to itself";
+            return Err(VaultError::Message(message.to_string()));
+        }
+        let result = self.take_values(&data, name, force_update, encrypt);
+        let result = result.and_then(|referenced| {
+            // A file that is one item as a whole has nothing around it that could matter.
+            let loss = match referenced.format {
+                "" => None,
+                _ => self.find_loss(&data, &referenced.content, Path::new(file)),
+            };
+            if let Some(loss) = loss {
+                notices::add(format!(
+                    "deref can't turn {file} into what it was before: {loss}"
+                ));
             }
+            if !dry_run && referenced.count > 0 {
+                // A value must never be missing in both. So the vault comes first, but only if
+                // the file can be written too.
+                fs::File::options()
+                    .write(true)
+                    .open(file)
+                    .map_err(io_error)?;
+                let old_vault = fs::read(&self.spec.path).map_err(io_error)?;
+                self.commit()?;
+                if let Err(error) = commons::write_in_place(file, &referenced.content) {
+                    let _ = commons::write_in_place(&self.spec.path, old_vault);
+                    return Err(io_error(error));
+                }
+            }
+            Ok(referenced)
+        });
+        self.reload()?;
+        result
+    }
+
+    /// Why [`Self::deref`] could not turn a file with new references into what it was before.
+    fn find_loss(&self, before: &[u8], with_references: &str, file: &Path) -> Option<String> {
+        if self.is_locked() {
+            return None;
+        }
+        // Some references may have been in the file before.
+        let before = self.deref_content(before, file).ok()?;
+        let result = self.deref_content(with_references.as_bytes(), file);
+        let changed = result.map_err(|error| error.to_string()).and_then(|after| {
+            let before = std::str::from_utf8(&before).map_err(|error| error.to_string())?;
+            let after = std::str::from_utf8(&after).map_err(|error| error.to_string())?;
+            match before == after {
+                true => Ok(Vec::new()),
+                false => documents::changed_values(before, after),
+            }
+        });
+        match changed {
+            Ok(names) if names.is_empty() => None,
+            Ok(names) => Some(format!("these values would change: {}", names.join(", "))),
+            Err(error) => Some(format!("the result could not be read: {error}")),
+        }
+    }
+
+    /// Replaces the references of a text. All of them are looked for in the text itself, so what
+    /// looks like a reference inside of a value stays as it is.
+    fn deref_content(&self, content: &[u8], file: &Path) -> Result<Vec<u8>, VaultError> {
+        let mut references = Vec::new();
+        for captures in reference_regex(&regex::escape(&self.name())).captures_iter(content) {
+            let place = captures.get(0).expect("the whole match");
+            let name = String::from_utf8_lossy(&captures[1]);
+            // It could also be for another vault, whose name has a dot in it.
+            if !self.item_exists(&name) && !name.chars().all(is_word) {
+                continue;
+            }
+            let value = self.get_value(&name).map_err(|error| {
+                let reference = String::from_utf8_lossy(place.as_bytes());
+                VaultError::Message(format!("{reference}: {error}"))
+            })?;
+            references.push((place.range(), value));
+        }
+        let as_text = |(range, value): &(Range<usize>, Vec<u8>)| {
+            let value = String::from_utf8(value.clone()).ok()?;
+            Some((range.clone(), value))
         };
-        if error.is_ok() && !conflicting && !dry_run && updated {
-            if let Err(commit_error) = self.commit() {
-                error = Err(commit_error);
-            } else if let Err(write_error) = fs::write(file, result.as_bytes()) {
-                error = Err(VaultError::Message(write_error.to_string()));
-            }
+        let texts: Option<Vec<_>> = references.iter().map(as_text).collect();
+        if let (Ok(source), Some(references)) = (std::str::from_utf8(content), texts) {
+            let kind = documents::kind_by_name(file, source);
+            return Ok(documents::replace_parts(source, kind, &references).into_bytes());
         }
-        if let Err(reload_error) = self.reload() {
-            error = Err(reload_error);
+        let mut result = Vec::with_capacity(content.len());
+        let mut position = 0;
+        for (range, value) in references {
+            result.extend_from_slice(&content[position..range.start]);
+            result.extend_from_slice(&value);
+            position = range.end;
         }
-        (result, conflicting, error)
+        result.extend_from_slice(&content[position..]);
+        Ok(result)
     }
 
-    fn get_data_by_reference(&self, secret_ref: &str) -> Result<Vec<u8>, VaultError> {
-        let separator = format!(".{}.", self.name());
-        let sliced: Vec<&str> = secret_ref.split(&separator).collect();
-        if sliced.len() != 2 {
-            return Err(VaultError::InvalidReferenceFormat);
-        }
-        let secret_name = sliced[1].trim_matches(|c| c == ' ' || c == '}');
-        self.get(secret_name)?.value()
-    }
-
-    fn deref_content(&self, content: &str) -> Result<Vec<u8>, VaultError> {
-        let pattern = format!(
-            r"\{{\{{\s*(SLV|slv)\.{}\.{}\s*\}}\}}",
-            regex::escape(&self.name()),
-            SECRET_NAME_PATTERN
-        );
-        let regex = Regex::new(&pattern).expect("valid vault ref regex");
-        let refs: Vec<String> = regex
-            .find_iter(content)
-            .map(|m| m.as_str().to_string())
-            .collect();
-        if refs.len() == 1 && content.len() == refs[0].len() {
-            return self.get_data_by_reference(&refs[0]);
-        }
-        let mut out = content.as_bytes().to_vec();
-        for secret_ref in refs {
-            let decrypted = self.get_data_by_reference(&secret_ref)?;
-            out = replace_bytes(&out, secret_ref.as_bytes(), &decrypted);
-        }
-        Ok(out)
-    }
-
-    pub fn deref(&self, file: &str, preview_only_mode: bool) -> Result<String, VaultError> {
+    /// Puts the values into a file, in place of the references. With `preview`, only the result
+    /// is returned.
+    pub fn deref(&self, file: &str, preview: bool) -> Result<Vec<u8>, VaultError> {
         if self.is_locked() {
             return Err(VaultError::Locked);
         }
         if !commons::file_exists(file) {
             return Err(VaultError::Message("file does not exist".to_string()));
         }
-        let data = fs::read_to_string(file).map_err(|e| VaultError::Message(e.to_string()))?;
-        let derefed = self.deref_content(&data)?;
-        if preview_only_mode {
-            return Ok(String::from_utf8_lossy(&derefed).into_owned());
+        let io_error = |error: std::io::Error| VaultError::Message(format!("{file}: {error}"));
+        let content = fs::read(file).map_err(io_error)?;
+        let result = self.deref_content(&content, Path::new(file))?;
+        if !preview && result != content {
+            commons::write_in_place(file, &result).map_err(io_error)?;
         }
-        fs::write(file, derefed).map_err(|e| VaultError::Message(e.to_string()))?;
-        Ok(String::new())
+        Ok(result)
     }
 }
 
-fn replace_bytes(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Vec<u8> {
-    if needle.is_empty() {
-        return haystack.to_vec();
-    }
-    let mut out = Vec::with_capacity(haystack.len());
-    let mut index = 0;
-    while index < haystack.len() {
-        if haystack[index..].starts_with(needle) {
-            out.extend_from_slice(replacement);
-            index += needle.len();
-        } else {
-            out.push(haystack[index]);
-            index += 1;
-        }
-    }
-    out
+/// What has become of a file whose values are in the vault now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Referenced {
+    /// The new content of the file.
+    pub content: String,
+    /// `JSON`, `YAML`, or nothing if the file has become one item as a whole.
+    pub format: &'static str,
+    /// How many values were moved.
+    pub count: usize,
 }
 
 /// Package-level `Get` mirroring Go `vaults.Get` (file path or URL).
@@ -1165,67 +1219,50 @@ fn vault_from_value(root: &Map<String, Value>) -> Result<Vault, VaultError> {
     })
 }
 
-fn parse_import_map(import_data: &[u8]) -> Result<BTreeMap<String, String>, VaultError> {
-    let value = commons::parse_yaml_value(import_data).map_err(VaultError::Message)?;
-    let obj = value
-        .as_object()
-        .ok_or(VaultError::InvalidImportDataFormat)?;
-    let mut out = BTreeMap::new();
-    for (key, value) in obj {
-        let text = value
-            .as_str()
-            .map(str::to_string)
-            .or_else(|| match value {
-                Value::Number(n) => Some(n.to_string()),
-                Value::Bool(b) => Some(b.to_string()),
-                _ => None,
-            })
-            .ok_or(VaultError::InvalidImportDataFormat)?;
-        out.insert(key.clone(), text);
+/// The names and values of a YAML or JSON file. The values stay as they are written there, so
+/// `1.10` doesn't become `1.1`. Returns nothing if it isn't such a file at all.
+fn read_simple_map(text: &str) -> Option<Result<BTreeMap<String, Vec<u8>>, VaultError>> {
+    let documents = documents::parse(text).ok()?;
+    let entries = match &documents[..] {
+        [] => return Some(Ok(BTreeMap::new())),
+        [Node::Map(entries)] => entries,
+        _ => return None,
+    };
+    // A line like `MOTTO=hello: world` would be YAML as well.
+    let is_line = |name: &Node| matches!(name, Node::Scalar(name) if name.text.contains('='));
+    if entries.iter().any(|(name, _)| is_line(name)) {
+        return None;
     }
-    Ok(out)
-}
-
-/// Minimal `.env` parser compatible with `godotenv` for common files.
-fn parse_dotenv(data: &[u8]) -> Result<BTreeMap<String, String>, VaultError> {
-    let text = String::from_utf8_lossy(data);
-    let mut out = BTreeMap::new();
-    for raw_line in text.lines() {
-        let mut line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("export ") {
-            line = rest.trim_start();
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            return Err(VaultError::InvalidImportDataFormat);
+    let invalid = VaultError::InvalidImportDataFormat;
+    let read_entry = |(name, value): &(Node, Node)| {
+        let (Node::Scalar(name) | Node::Alias(Some(name))) = name else {
+            return Err(invalid("a name is no single text".to_string()));
         };
-        let key = key.trim();
-        if key.is_empty() {
-            return Err(VaultError::InvalidImportDataFormat);
-        }
-        let mut value = value.trim().to_string();
-        if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
-            value = value[1..value.len() - 1]
-                .replace("\\n", "\n")
-                .replace("\\r", "\r")
-                .replace("\\t", "\t")
-                .replace("\\\"", "\"")
-                .replace("\\\\", "\\");
-        } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
-            value = value[1..value.len() - 1].to_string();
-        } else if let Some((unquoted, _)) = value.split_once(" #") {
-            value = unquoted.trim_end().to_string();
-        }
-        out.insert(key.to_string(), value);
-    }
-    Ok(out)
+        let name = name.text.to_string();
+        let value = match value {
+            Node::Scalar(value) | Node::Alias(Some(value)) => value,
+            _ => return Err(invalid(format!("the value of {name:?} is no single text"))),
+        };
+        let bytes = if value.is_null() {
+            Vec::new()
+        } else if value.tag.as_deref() == Some("binary") {
+            let mut encoded = value.text.to_string();
+            encoded.retain(|ch| !ch.is_whitespace());
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|error| invalid(format!("the value of {name:?}: {error}")))?
+        } else {
+            value.text.as_bytes().to_vec()
+        };
+        Ok((name, bytes))
+    };
+    Some(entries.iter().map(read_entry).collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn rewrite_go_vault_fixtures_is_byte_identical() {
@@ -1278,6 +1315,605 @@ mod tests {
             "SLV_\u{1f511}SS_",
         ] {
             assert_eq!(read(plain), (false, Some(plain.to_string())), "{plain}");
+        }
+    }
+
+    /// `kubectl apply` keeps a copy of the whole secret in an annotation.
+    #[test]
+    fn a_vault_never_takes_over_plain_values_from_the_metadata_of_a_secret() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("shop.slv.yaml");
+        let path = path.to_str().unwrap();
+        let mut reader = SecretKey::new(KeyType::Environment).unwrap();
+        let reader_key = reader.public_key(false).unwrap();
+        let mut vault = Vault::new(path, "", "", false, false, &[reader_key]).unwrap();
+        vault
+            .metadata
+            .insert("labels".to_string(), json!({"a": "own", "b": "own"}));
+        let created = vault.metadata["creationTimestamp"].clone();
+
+        let encoded = base64::engine::general_purpose::STANDARD.encode("hunter2");
+        let applied = json!({"kind": "Secret", "data": {"PASSWORD": encoded}}).to_string();
+        let secret = json!({
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "type": "Opaque",
+            "metadata": {
+                "name": "web-shop",
+                "namespace": "web",
+                "labels": {"b": "secret", "c": "secret"},
+                "annotations": {
+                    "team": "blue",
+                    "kubectl.kubernetes.io/last-applied-configuration": applied,
+                    "kapp.k14s.io/original": applied,
+                    "objectset.rio.cattle.io/applied": "H4sIAAAA",
+                },
+                "uid": "1",
+                "resourceVersion": "7",
+                "generation": 2,
+                "creationTimestamp": "2020-01-01T00:00:00Z",
+                "ownerReferences": [{"name": "x"}],
+                "managedFields": [{"manager": "kubectl"}],
+                "finalizers": ["x"],
+            },
+            "data": {"PASSWORD": encoded, "WRAPPED": "aHVu\ndGVyMg==\n", "EMPTY": null},
+            "stringData": {"tls.crt": "certificate"},
+        });
+        let content = secret.to_string().into_bytes();
+        vault.update("", "", "", Some(&content)).unwrap();
+
+        let text = fs::read_to_string(path).unwrap();
+        assert!(!text.contains(&encoded) && !text.contains("H4sI"), "{text}");
+        let expected = json!({
+            "name": "web-shop",
+            "namespace": "web",
+            "labels": {"a": "own", "b": "secret", "c": "secret"},
+            "annotations": {"team": "blue", "slv.sh/version": config::VERSION},
+            "creationTimestamp": created,
+        });
+        assert_eq!(Value::Object(vault.metadata.clone()), expected);
+        let mut vault = Vault::open(path).unwrap();
+        vault.unlock(&reader).unwrap();
+        let values = vault.get_all_values().unwrap();
+        let values: Vec<_> = values
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_slice()))
+            .collect();
+        assert_eq!(
+            values,
+            [
+                ("EMPTY", &b""[..]),
+                ("PASSWORD", b"hunter2"),
+                ("WRAPPED", b"hunter2"),
+                ("tls.crt", b"certificate"),
+            ]
+        );
+        assert_eq!(vault.vault_type, "Opaque");
+
+        // A secret without data still has a type.
+        let secret = json!({"kind": "Secret", "type": "kubernetes.io/tls"}).to_string();
+        vault.update("", "", "", Some(secret.as_bytes())).unwrap();
+        assert_eq!(vault.vault_type, "kubernetes.io/tls");
+        assert_eq!(vault.name(), "web-shop");
+        for other in [&br#"{"kind": "ConfigMap", "data": {"A": "x"}}"#[..], b"[]"] {
+            let error = vault.update("", "", "", Some(other)).unwrap_err();
+            assert!(error.to_string().starts_with("invalid k8s secret"));
+        }
+    }
+
+    /// Up to v0.28.0, such copies got into vaults. They are found, and go away with the next change.
+    #[test]
+    fn a_copy_of_a_secret_in_an_old_vault_is_found_and_removed() {
+        let copy_of = |resource: Value| {
+            let mut metadata = Map::new();
+            let name = "kubectl.kubernetes.io/last-applied-configuration";
+            let annotations = json!({name: resource.to_string(), "other": "x"});
+            metadata.insert("annotations".to_string(), annotations);
+            metadata
+        };
+        let values = json!({"A": "eA=="});
+        for resource in [
+            json!({"kind": "Secret", "data": values}),
+            json!({"kind": "Secret", "stringData": values}),
+        ] {
+            assert!(find_copy_of_secret(&copy_of(resource)).is_some());
+        }
+        for harmless in [
+            json!({"kind": "SLV", "spec": {"slvData": values}}),
+            json!({"kind": "Secret", "data": {}}),
+            json!("x"),
+        ] {
+            assert_eq!(find_copy_of_secret(&copy_of(harmless)), None);
+        }
+        assert_eq!(find_copy_of_secret(&Map::new()), None);
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/parity/fixtures/corpus/vaults");
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("old.slv.yaml");
+        fs::copy(fixtures.join("ecc.slv.yaml"), &path).unwrap();
+        let mut vault = Vault::open(path.to_str().unwrap()).unwrap();
+        vault.metadata = copy_of(json!({"kind": "Secret", "data": values}));
+        let mut document = vault.to_value();
+        commons::write_to_yaml(&path, &document).unwrap();
+
+        let mut vault = Vault::open(path.to_str().unwrap()).unwrap();
+        vault.commit().unwrap();
+        document = commons::read_yaml_value(&path).unwrap();
+        let annotations = &document["metadata"]["annotations"];
+        assert_eq!(
+            annotations,
+            &json!({"other": "x", "slv.sh/version": config::VERSION})
+        );
+    }
+
+    #[test]
+    fn new_items_need_a_name_that_works_everywhere() {
+        for name in [
+            "A", "tls.crt", "my-key", "1abc", "_", ".hidden", "-x", "a..b",
+        ] {
+            assert!(is_valid_item_name(name), "{name}");
+        }
+        for name in [
+            "",
+            "-",
+            ".",
+            "..",
+            "..x",
+            "FOO=BAR",
+            "a b",
+            "x/y",
+            "A\tB",
+            "A\n",
+            "\u{fc}",
+            "a\x1b[31m",
+        ] {
+            assert!(!is_valid_item_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn items_with_names_from_older_versions_stay_usable() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v.slv.yaml");
+        let path = path.to_str().unwrap();
+        let mut reader = SecretKey::new(KeyType::Environment).unwrap();
+        let mut other = SecretKey::new(KeyType::Environment).unwrap();
+        let readers = [&mut reader, &mut other].map(|key| key.public_key(false).unwrap());
+        let mut vault = Vault::new(path, "", "", false, false, &readers).unwrap();
+        let error = vault.put("a b", b"x", true).unwrap_err();
+        assert_eq!(error, VaultError::InvalidItemName("a b".to_string()));
+        assert!(error.to_string().starts_with("\"a b\" can't be"));
+
+        vault.spec.data.insert("a b".to_string(), "old".to_string());
+        vault.put("a b", b"new", true).unwrap();
+        vault.import(b"{\"a b\": \"newer\"}", true, true).unwrap();
+        // All values are encrypted again when somebody loses access.
+        vault.revoke(&readers[1..], false).unwrap();
+        let mut vault = Vault::open(path).unwrap();
+        vault.unlock(&reader).unwrap();
+        assert_eq!(vault.get_value("a b").unwrap(), b"newer");
+        vault.delete_item("a b").unwrap();
+        assert!(vault.put("a b", b"x", true).is_err());
+    }
+
+    /// A vault that is called `v`, in a folder of its own.
+    fn test_vault() -> (tempfile::TempDir, Vault) {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("v.slv.yaml");
+        let mut reader = SecretKey::new(KeyType::Environment).unwrap();
+        let reader = reader.public_key(false).unwrap();
+        let vault = Vault::new(path.to_str().unwrap(), "", "", false, false, &[reader]).unwrap();
+        (temp, vault)
+    }
+
+    fn values_of(vault: &Vault) -> BTreeMap<String, String> {
+        let values = vault.get_all_values().unwrap().into_iter();
+        let to_text = |(name, value)| (name, String::from_utf8(value).unwrap());
+        values.map(to_text).collect()
+    }
+
+    #[test]
+    fn what_ref_takes_deref_gives_back() {
+        let values = [
+            "hello",
+            "it's",
+            "''",
+            "say \"hi\"",
+            "a: b",
+            "a #b",
+            "0123",
+            "",
+            " ",
+            " x ",
+            "true",
+            "~",
+            "- x",
+            "{a}",
+            "[",
+            "&a",
+            "*a",
+            "!x",
+            "%",
+            "@",
+            "`",
+            "p\u{e4}ss",
+            "\u{1f511}",
+            "-----BEGIN-----\nabc\n-----END-----\n",
+            "\n",
+            "a\n\n  b\n",
+            "a\r\nb",
+            "\t",
+            "\u{1}",
+            "\u{85}",
+            "\u{2028}",
+            "\\d+",
+            "ends with \\",
+            "\\",
+            "{{ not a reference }}",
+            "{{SLV.v.other}",
+            "$HOME",
+            "<&>",
+        ];
+        // In JSON, these pass for a text that is written for the inside of quotes, or can't be read.
+        let only_yaml = ["C:\\new\\table", "one\\ntwo", "\\\\server", "\u{7f}"];
+        for format in ["json", "yaml"] {
+            let values = values
+                .iter()
+                .chain(only_yaml.iter().filter(|_| format == "yaml"));
+            let values: Vec<String> = values.map(|value| value.to_string()).collect();
+            let original = json!({"list": values, "number": 1.5, "in": {"text": "x"}});
+            let source = match format {
+                "json" => serde_json::to_string_pretty(&original).unwrap(),
+                _ => commons::marshal_yaml_value(&original).unwrap(),
+            };
+            let (temp, mut vault) = test_vault();
+            let file = temp.path().join(format!("config.{format}"));
+            fs::write(&file, &source).unwrap();
+            let file = file.to_str().unwrap();
+            let read = || {
+                let content = fs::read(file).unwrap();
+                match format {
+                    "json" => serde_json::from_slice(&content).unwrap(),
+                    _ => commons::parse_yaml_value(&content).unwrap(),
+                }
+            };
+
+            let result = vault.ref_file(file, "", false, true, true).unwrap();
+            assert_eq!(result.count, values.len() + 1);
+            assert_eq!(fs::read_to_string(file).unwrap(), source);
+            assert!(
+                values_of(&vault).is_empty(),
+                "a preview has changed the vault"
+            );
+
+            vault.ref_file(file, "", false, true, false).unwrap();
+            assert_eq!(values_of(&vault)["list__0"], "hello");
+            assert_eq!(read()["list"][1], "{{SLV.v.list__1}}");
+            assert_eq!(read()["number"], 1.5);
+            // Nothing is left to do.
+            let again = vault.ref_file(file, "", false, true, false).unwrap();
+            assert_eq!(again.count, 0);
+
+            vault.deref(file, false).unwrap();
+            assert_eq!(read(), original, "{format}");
+        }
+    }
+
+    #[test]
+    fn two_values_never_get_the_same_name() {
+        let (temp, mut vault) = test_vault();
+        let file = temp.path().join("c.yaml");
+        let file = file.to_str().unwrap();
+        let source = "a-b: one\na_b: two\na.b: three\na_b_1: four\n";
+        for (force, first) in [(false, ""), (true, ""), (true, ""), (false, "_2")] {
+            fs::write(file, source).unwrap();
+            vault.ref_file(file, "", force, true, false).unwrap();
+            let content = fs::read_to_string(file).unwrap();
+            let expected = format!("a-b: '{{{{SLV.v.a_b{first}}}}}'\n");
+            if first.is_empty() {
+                assert!(content.starts_with(&expected), "{content}");
+                assert_eq!(values_of(&vault).len(), 4);
+            }
+            assert_eq!(
+                vault.deref(file, true).unwrap(),
+                source
+                    .replace(": ", ": '")
+                    .replace('\n', "'\n")
+                    .into_bytes()
+            );
+        }
+        assert_eq!(values_of(&vault).len(), 8);
+        // The old value is replaced, if that is wanted.
+        fs::write(file, "a_b: new\n").unwrap();
+        vault.ref_file(file, "", true, true, false).unwrap();
+        assert_eq!(values_of(&vault)["a_b"], "new");
+        assert_eq!(values_of(&vault).len(), 8);
+    }
+
+    #[test]
+    fn a_file_without_structure_becomes_one_item() {
+        let (temp, mut vault) = test_vault();
+        let file = temp.path().join("token");
+        let file = file.to_str().unwrap();
+        for content in ["123456\n", "one line", "A=1\nB=2\n"] {
+            fs::write(file, content).unwrap();
+            let error = vault.ref_file(file, "", false, true, false).unwrap_err();
+            assert_eq!(error, VaultError::ItemNameRequired);
+            let error = vault.ref_file(file, "a b", false, true, false).unwrap_err();
+            assert_eq!(error, VaultError::InvalidItemName("a b".to_string()));
+            let result = vault
+                .ref_file(file, "my.token-1", true, true, false)
+                .unwrap();
+            assert_eq!(result.content, "{{SLV.v.my.token-1}}");
+            assert_eq!(fs::read_to_string(file).unwrap(), result.content);
+            assert_eq!(vault.deref(file, false).unwrap(), content.as_bytes());
+            assert_eq!(fs::read_to_string(file).unwrap(), content);
+        }
+        let error = vault
+            .ref_file(file, "my.token-1", false, true, false)
+            .unwrap_err();
+        assert_eq!(error, VaultError::ItemExistsAlready);
+        let own_path = vault.path().to_string();
+        let error = vault
+            .ref_file(&own_path, "x", false, true, false)
+            .unwrap_err();
+        assert!(error.to_string().contains("references to itself"));
+        assert_eq!(values_of(&vault).len(), 1);
+    }
+
+    /// If the file stays as it is, so does the vault.
+    #[test]
+    fn ref_knows_what_deref_would_change() {
+        let find_loss = |name: &str, source: &str| {
+            let (_temp, mut vault) = test_vault();
+            vault.put("known", b"C:\\new", true).unwrap();
+            let source = source.as_bytes();
+            let taken = vault.take_values(source, "", false, true).unwrap();
+            vault.find_loss(source, &taken.content, Path::new(name))
+        };
+        let changed = "these values would change: list.1, text";
+        for (name, source, loss) in [
+            (
+                "c.json",
+                r#"{"list": ["x", "one\\ntwo"], "ok": "x", "text": "C:\\new"}"#,
+                Some(changed),
+            ),
+            (
+                "c.json",
+                r#"{"a": "C:\\Users", "b": "say \"hi\"\n", "c": "\u00e4"}"#,
+                None,
+            ),
+            (
+                "c.yaml",
+                "a: C:\\new # why\nb: it's\nc: |\n  1\n  2\n",
+                None,
+            ),
+            // This one was a reference before.
+            ("c.json", r#"{"a": "{{SLV.v.known}}", "b": "x"}"#, None),
+            ("settings", "a: b # why\nb: 1.10\n", None),
+        ] {
+            assert_eq!(find_loss(name, source).as_deref(), loss, "{source}");
+        }
+        // Without an extension, nobody knows that this is YAML.
+        let loss = find_loss("settings", "a: it's\nb: [1, two]\n").unwrap();
+        assert!(loss.starts_with("the result could not be read"), "{loss}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ref_changes_both_files_or_none() {
+        use std::os::unix::fs::PermissionsExt;
+        let (temp, mut vault) = test_vault();
+        let file = temp.path().join("c.yaml");
+        fs::write(&file, "password: hunter2\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        let before = fs::read(vault.path()).unwrap();
+        // The administrator may write everywhere.
+        if fs::File::options().write(true).open(&file).is_ok() {
+            return;
+        }
+        let file = file.to_str().unwrap();
+        let error = vault.ref_file(file, "", false, true, false).unwrap_err();
+        assert!(error.to_string().starts_with(file), "{error}");
+        assert_eq!(fs::read(vault.path()).unwrap(), before);
+        assert!(values_of(&vault).is_empty());
+    }
+
+    #[test]
+    fn references_are_replaced_once_and_only_for_this_vault() {
+        let (temp, mut vault) = test_vault();
+        for (name, value) in [
+            ("a", "<{{SLV.v.b}}>"),
+            ("b", "B"),
+            ("tls.crt", "CRT"),
+            ("my-key", "KEY"),
+        ] {
+            vault.put(name, value.as_bytes(), true).unwrap();
+        }
+        vault.put("binary", b"\xff\x00", true).unwrap();
+        let file = temp.path().join("f.txt");
+        let deref = |content: &[u8]| {
+            fs::write(&file, content).unwrap();
+            vault.deref(file.to_str().unwrap(), true)
+        };
+        let text = "{{SLV.v.a}} {{ slv.v.b }} {{SLV.v.tls.crt}} {{SLV.v.my-key}} {{SLV.v.other.x}} {{SLV.w.b}} {{SLV.v.b}";
+        let expected = "<{{SLV.v.b}}> B CRT KEY {{SLV.v.other.x}} {{SLV.w.b}} {{SLV.v.b}";
+        let result = deref(text.as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(result).unwrap(), expected);
+        assert_eq!(deref(b"{{SLV.v.binary}}").unwrap(), b"\xff\x00");
+        let result = deref(b"\xfe{{SLV.v.binary}}{{SLV.v.b}}\n").unwrap();
+        assert_eq!(result, b"\xfe\xff\x00B\n");
+        let error = deref(b"{{SLV.v.b}} {{SLV.v.missing}}").unwrap_err();
+        let expected = "{{SLV.v.missing}}: no item found for the given name";
+        assert_eq!(error.to_string(), expected);
+    }
+
+    #[test]
+    fn imported_values_stay_as_they_are_written() {
+        let (_temp, mut vault) = test_vault();
+        let yaml = "FLOAT: 1.10\nHEX: 0x1F\nBIG: 123456789012345678901234567890\nEXP: 1e10\nPLUS: +4912345\n\
+                    ZERO: 00123\nYES: yes\nTRUE: True\nNULL_: null\nEMPTY:\nDATE: 2024-01-01\nQUOTED: \"null\"\n\
+                    PEM: |\n  one\n  two\nONCE: &x secret\nTWICE: *x\nBIN: !!binary |\n  aGk=\n1: number\n";
+        assert_eq!(vault.import(yaml.as_bytes(), false, true), Ok(17));
+        let json = br#"{"J1": 1.10, "J2": 12345678901234567890123, "J3": true, "J4": 1E5, "J5": null, "J6": "\ud83d\ude00"}"#;
+        assert_eq!(vault.import(json, false, true), Ok(6));
+        let expected = [
+            ("1", "number"),
+            ("BIG", "123456789012345678901234567890"),
+            ("BIN", "hi"),
+            ("DATE", "2024-01-01"),
+            ("EMPTY", ""),
+            ("EXP", "1e10"),
+            ("FLOAT", "1.10"),
+            ("HEX", "0x1F"),
+            ("J1", "1.10"),
+            ("J2", "12345678901234567890123"),
+            ("J3", "true"),
+            ("J4", "1E5"),
+            ("J5", ""),
+            ("J6", "\u{1f600}"),
+            ("NULL_", ""),
+            ("ONCE", "secret"),
+            ("PEM", "one\ntwo\n"),
+            ("PLUS", "+4912345"),
+            ("QUOTED", "null"),
+            ("TRUE", "True"),
+            ("TWICE", "secret"),
+            ("YES", "yes"),
+            ("ZERO", "00123"),
+        ];
+        let expected = expected.map(|(name, value)| (name.to_string(), value.to_string()));
+        assert_eq!(values_of(&vault), BTreeMap::from(expected));
+    }
+
+    #[test]
+    fn an_import_works_as_a_whole_or_not_at_all() {
+        let (_temp, mut vault) = test_vault();
+        // YAML would read this as well, but with the name `MOTTO=hello`.
+        assert_eq!(vault.import(b"MOTTO=hello: world\n", false, true), Ok(1));
+        assert_eq!(values_of(&vault)["MOTTO"], "hello: world");
+        assert_eq!(vault.import(b"", false, true), Ok(0));
+        for (data, expected) in [
+            (&b"MOTTO: x\nA: 1\n"[..], "the name MOTTO already exists"),
+            (b"A: 1\nB: [1]\n", "the value of \"B\" is no single text"),
+            (b"A:\n  B: 1\n", "the value of \"A\" is no single text"),
+            (
+                b"{\"A\": {\"B\": 1}}",
+                "the value of \"A\" is no single text",
+            ),
+            (b"A: 1\na b: 2\n", "\"a b\" can't be the name of an item"),
+            (b"A=1\na b=2\n", "\"a b\" can't be the name of an item"),
+            (b"A=1\nB\n", "line 2: there is no `=`"),
+            (b"A=\xff\n", "it isn't UTF-8"),
+        ] {
+            let error = vault.import(data, false, true).unwrap_err().to_string();
+            assert!(error.contains(expected), "{error}");
+        }
+        assert_eq!(vault.import(b"MOTTO: x\nA: 1\n", true, true), Ok(2));
+        assert_eq!(values_of(&vault).len(), 2);
+    }
+
+    #[test]
+    fn a_key_that_nobody_can_read_locks_nobody_else_out() {
+        let (_temp, mut vault) = test_vault();
+        let mut reader = SecretKey::new(KeyType::Environment).unwrap();
+        vault.share(&reader.public_key(false).unwrap()).unwrap();
+        let mut bytes = commons::decode(vault.spec.config.wrapped_keys[0].split_at(8).1).unwrap();
+        bytes[0] = 9;
+        vault.spec.config.wrapped_keys[0] = format!("SLV_EWK_{}", commons::encode(&bytes));
+        vault.lock();
+        let mut stranger = SecretKey::new(KeyType::Environment).unwrap();
+        let error = vault.unlock(&stranger).unwrap_err().to_string();
+        assert_eq!(error, "unsupported cryptography version");
+        vault.unlock(&reader).unwrap();
+        let stranger_key = stranger.public_key(false).unwrap();
+        assert!(vault.share(&stranger_key).unwrap());
+        assert!(!vault.share(&stranger_key).unwrap());
+        // Nobody may lose access by accident.
+        assert!(vault.revoke(&[stranger_key], false).is_err());
+        assert_eq!(vault.spec.config.wrapped_keys.len(), 3);
+    }
+
+    #[test]
+    fn whoever_loses_access_loses_it_with_every_key() {
+        let (_temp, mut vault) = test_vault();
+        vault.put("A", b"1", true).unwrap();
+        let mut keys = [(); 2].map(|()| SecretKey::new(KeyType::Environment).unwrap());
+        let [bob, eve] = keys
+            .each_mut()
+            .map(|key| [false, true].map(|quantum_safe| key.public_key(quantum_safe).unwrap()));
+        for key in bob.iter().chain(&eve[..1]) {
+            vault.share(key).unwrap();
+        }
+        let before = fs::read(vault.path()).unwrap();
+        let mut stranger = SecretKey::new(KeyType::Environment).unwrap();
+        let stranger = stranger.public_key(true).unwrap();
+        assert_eq!(vault.revoke(&[stranger], true), Ok(0));
+        assert_eq!(fs::read(vault.path()).unwrap(), before);
+        // Bob has two keys, and Eve is known by the other one of hers.
+        assert_eq!(vault.revoke(&[bob[1].clone(), eve[1].clone()], true), Ok(3));
+        let mut vault = Vault::open(vault.path()).unwrap();
+        for key in &keys {
+            assert_eq!(vault.unlock(key), Err(VaultError::NotAccessible));
+        }
+    }
+
+    #[test]
+    fn a_change_that_fails_leaves_no_trace() {
+        let (temp, mut vault) = test_vault();
+        vault.put("A", b"1", true).unwrap();
+        let mut bob = SecretKey::new(KeyType::Environment).unwrap();
+        let bob = [bob.public_key(false).unwrap()];
+        vault.share(&bob[0]).unwrap();
+        let reader = vault.list_accessors().unwrap().remove(0);
+        let before = fs::read(vault.path()).unwrap();
+        let error = vault.revoke(&[reader, bob[0].clone()], false).unwrap_err();
+        assert_eq!(error, VaultError::LastReader);
+        assert_eq!(fs::read(vault.path()).unwrap(), before);
+
+        // Nobody can write into a folder that doesn't exist.
+        let path = vault.path().to_string();
+        let missing = temp.path().join("missing/v.slv.yaml");
+        vault.set_path(missing.to_str().unwrap());
+        assert!(vault.put("B", b"2", true).is_err());
+        assert!(vault.import(b"C: 3", false, true).is_err());
+        assert!(vault.delete_item("A").is_err());
+        assert!(vault.revoke(&bob, false).is_err());
+        assert!(vault.update("other", "x", "y", None).is_err());
+        assert_eq!(vault.get_item_names(), ["A"]);
+        assert_eq!(vault.get_value("A").unwrap(), b"1");
+        assert_eq!(
+            (vault.name().as_str(), vault.namespace().as_str()),
+            ("v", "")
+        );
+        assert_eq!(vault.list_accessors().unwrap().len(), 2);
+        vault.set_path(&path);
+        vault.put("B", b"2", true).unwrap();
+        assert_eq!(
+            values_of(
+                &Vault::open(&path)
+                    .map(|mut opened| {
+                        opened.spec.secret_key = Arc::clone(&vault.spec.secret_key);
+                        opened
+                    })
+                    .unwrap()
+            )
+            .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn a_vault_is_called_like_its_file() {
+        for (path, name) in [
+            ("/x/my-app.slv.yaml", "my-app"),
+            ("my.app.slv.yml", "my_app"),
+            ("My App.slv.yaml", "My_App"),
+            ("a\\b.slv", "b"),
+            ("https://example.com/x/web-shop.slv.yaml", "web-shop"),
+        ] {
+            assert_eq!(get_name_from_file_path(path), name);
         }
     }
 }

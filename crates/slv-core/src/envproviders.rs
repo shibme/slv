@@ -35,14 +35,20 @@ const GCP_PROVIDER_NAME: &str = "GCP KMS";
 const GCP_PROVIDER_DESC: &str = "Google Cloud Key Management Service";
 const GCP_RESOURCE_NAME_REF: &str = "resource-name";
 const GCP_SYMM_ALGO_REF: &str = "sym";
+const GCP_RESOURCE_NAME_PATTERN: &str = concat!(
+    r"^projects/[A-Za-z0-9][A-Za-z0-9.:_-]*/locations/[A-Za-z0-9-]+",
+    r"/keyRings/[A-Za-z0-9_-]+/cryptoKeys/[A-Za-z0-9_-]+(/cryptoKeyVersions/[0-9]+)?$"
+);
 
 const AZURE_PROVIDER_ID: &str = "azure";
 const AZURE_PROVIDER_NAME: &str = "Azure Key Vault";
-const AZURE_PROVIDER_DESC: &str = "Azure Key Vault (only RSA 4096 with AES 256 GCM supported)";
+const AZURE_PROVIDER_DESC: &str = "Azure Key Vault (RSA keys only)";
 const AZURE_VAULT_URL_REF: &str = "vault-url";
 const AZURE_KEY_NAME_REF: &str = "key-name";
 const AZURE_KEY_VERSION_REF: &str = "key-version";
 const AZURE_KEY_VAULT_URL_PATTERN: &str = r"^https://[a-z0-9-]+\.vault\.azure\.net/$";
+const AZURE_KEY_NAME_PATTERN: &str = r"^[A-Za-z0-9-]+$";
+const AZURE_KEY_VERSION_PATTERN: &str = r"^[A-Za-z0-9]*$";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProviderError {
@@ -367,9 +373,7 @@ fn bind_offline_rsa(
     ref_keys: &[&str],
 ) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
     let Some(rsa_public_key) = inputs.get(RSA_PUB_KEY_REF_NAME).filter(|v| !v.is_empty()) else {
-        return Err(ProviderError::Message(
-            "cloud KMS API binding is not implemented in the Rust port yet".to_string(),
-        ));
+        return Err(ProviderError::InvalidRsaPublicKey);
     };
     let sealed = rsa_encrypt(sk_bytes, rsa_public_key.as_bytes())?;
     let mut reference = BTreeMap::new();
@@ -387,8 +391,7 @@ fn bind_with_aws(
     inputs: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
     let arn = inputs.get(AWS_ARN_REF_NAME).cloned().unwrap_or_default();
-    let re = Regex::new(AWS_KMS_ARN_PATTERN).expect("valid AWS ARN regex");
-    if !re.is_match(&arn) {
+    if !matches_pattern(AWS_KMS_ARN_PATTERN, &arn) {
         return Err(ProviderError::InvalidAwsArn);
     }
     let rsa_present = inputs
@@ -448,27 +451,38 @@ fn bind_with_gcp(
     Ok(reference)
 }
 
+fn matches_pattern(pattern: &str, value: &str) -> bool {
+    Regex::new(pattern).expect("valid regex").is_match(value)
+}
+
+/// A binding may come from anybody. An access token for Azure must only ever go to Azure.
+fn check_azure_key(vault_url: &str, name: &str, version: &str) -> Result<(), ProviderError> {
+    let invalid = |what: &str, value: &str| {
+        ProviderError::Message(format!("invalid Azure Key Vault {what}: {value:?}"))
+    };
+    if !matches_pattern(AZURE_KEY_VAULT_URL_PATTERN, vault_url) {
+        return Err(invalid("URL", vault_url));
+    }
+    if !matches_pattern(AZURE_KEY_NAME_PATTERN, name) {
+        return Err(invalid("key name", name));
+    }
+    if !matches_pattern(AZURE_KEY_VERSION_PATTERN, version) {
+        return Err(invalid("key version", version));
+    }
+    Ok(())
+}
+
 fn bind_with_azure(
     sk_bytes: &[u8],
     inputs: &BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, Vec<u8>>, ProviderError> {
     let vault_url = inputs.get(AZURE_VAULT_URL_REF).cloned().unwrap_or_default();
-    let re = Regex::new(AZURE_KEY_VAULT_URL_PATTERN).expect("valid Azure URL regex");
-    if !re.is_match(&vault_url) {
-        return Err(ProviderError::Message(format!(
-            "invalid Azure Key Vault URL: {vault_url}"
-        )));
-    }
     let key_name = inputs.get(AZURE_KEY_NAME_REF).cloned().unwrap_or_default();
     let key_version = inputs
         .get(AZURE_KEY_VERSION_REF)
         .cloned()
         .unwrap_or_default();
-    if vault_url.is_empty() || key_name.is_empty() {
-        return Err(ProviderError::Message(format!(
-            "missing required inputs: {AZURE_VAULT_URL_REF} and {AZURE_KEY_NAME_REF}"
-        )));
-    }
+    check_azure_key(&vault_url, &key_name, &key_version)?;
     let rsa_present = inputs
         .get(RSA_PUB_KEY_REF_NAME)
         .is_some_and(|v| !v.is_empty());
@@ -487,12 +501,10 @@ fn bind_with_azure(
     Ok(reference)
 }
 
+/// An asymmetric key is used by its version, a symmetric one without.
 fn is_valid_gcp_resource_name(resource_path: &str, symmetric_algo: bool) -> bool {
-    resource_path.starts_with("projects/")
-        && resource_path.contains("locations/")
-        && resource_path.contains("keyRings/")
-        && resource_path.contains("cryptoKeys/")
-        && (symmetric_algo != resource_path.contains("cryptoKeyVersions/"))
+    matches_pattern(GCP_RESOURCE_NAME_PATTERN, resource_path)
+        && (symmetric_algo != resource_path.contains("/cryptoKeyVersions/"))
 }
 
 fn bind(
@@ -517,8 +529,7 @@ fn reference_str<'a>(reference: &'a BTreeMap<String, Vec<u8>>, key: &str) -> &'a
 
 fn unbind_aws(reference: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, ProviderError> {
     let arn = String::from_utf8_lossy(reference_str(reference, AWS_ARN_REF_NAME)).into_owned();
-    let re = Regex::new(AWS_KMS_ARN_PATTERN).expect("valid AWS ARN regex");
-    if !re.is_match(&arn) {
+    if !matches_pattern(AWS_KMS_ARN_PATTERN, &arn) {
         return Err(ProviderError::InvalidAwsArn);
     }
     let sealed = reference_str(reference, SEALED_SECRET_KEY_REF_NAME);
@@ -557,6 +568,7 @@ fn unbind_azure(reference: &BTreeMap<String, Vec<u8>>) -> Result<Vec<u8>, Provid
         String::from_utf8_lossy(reference_str(reference, AZURE_KEY_NAME_REF)).into_owned();
     let key_version =
         String::from_utf8_lossy(reference_str(reference, AZURE_KEY_VERSION_REF)).into_owned();
+    check_azure_key(&vault_url, &key_name, &key_version)?;
     let sealed = reference_str(reference, SEALED_SECRET_KEY_REF_NAME);
     if sealed.is_empty() {
         return Err(ProviderError::Message(
@@ -623,6 +635,17 @@ pub fn get_secret_key_from_secret_binding(binding: &str) -> Result<SecretKey, Pr
     let mut secret_key = SecretKey::from_bytes(&secret_key_bytes)?;
     secret_key.restrict_serialization();
     Ok(secret_key)
+}
+
+/// The definition of an environment that can be given to anybody. A binding to a key service is
+/// part of it, because it is of no use without the permission to use the key. But with one that has
+/// a password, everybody could try passwords.
+pub fn shareable_definition(env: &Environment) -> Result<String, String> {
+    env.to_def_str(!has_shareable_binding(env))
+}
+
+pub fn has_shareable_binding(env: &Environment) -> bool {
+    parse_binding(&env.binding).is_ok_and(|binding| binding.provider != PASSWORD_PROVIDER_ID)
 }
 
 /// Testable password unbind using an explicit password instead of env/TTY.
@@ -695,5 +718,99 @@ mod tests {
         );
         assert!(secret_key.is_serialization_restricted());
         assert!(unbind_password_for_test(&parsed.reference, "wrong-password").is_err());
+    }
+
+    #[test]
+    fn a_definition_for_others_never_has_a_binding_with_a_password() {
+        let binding = |provider: &str| {
+            let reference = BTreeMap::from([("x".to_string(), b"y".to_vec())]);
+            encode_binding(provider, &reference).unwrap()
+        };
+        let shared = |binding: String| {
+            let env = Environment {
+                public_key: "key".to_string(),
+                binding,
+                ..Default::default()
+            };
+            let definition = shareable_definition(&env).unwrap();
+            Environment::from_def_str(&definition).unwrap().binding
+        };
+        for provider in [AWS_PROVIDER_ID, GCP_PROVIDER_ID, AZURE_PROVIDER_ID] {
+            assert_eq!(shared(binding(provider)), binding(provider));
+        }
+        for private in [binding(PASSWORD_PROVIDER_ID), "SLV_ESB_X".to_string()] {
+            assert_eq!(shared(private), "");
+        }
+    }
+
+    /// Anybody can write a binding. Nothing may be sent anywhere before its target is checked, or
+    /// the access token of whoever opens it would go to the author.
+    #[test]
+    fn azure_bindings_only_lead_to_azure() {
+        let unbind_error = |url: &str, name: &str, version: &str| {
+            let reference = BTreeMap::from([
+                (AZURE_VAULT_URL_REF.to_string(), url.as_bytes().to_vec()),
+                (AZURE_KEY_NAME_REF.to_string(), name.as_bytes().to_vec()),
+                (
+                    AZURE_KEY_VERSION_REF.to_string(),
+                    version.as_bytes().to_vec(),
+                ),
+                (SEALED_SECRET_KEY_REF_NAME.to_string(), b"sealed".to_vec()),
+            ]);
+            let binding = encode_binding(AZURE_PROVIDER_ID, &reference).unwrap();
+            get_secret_key_from_secret_binding(&binding)
+                .err()
+                .unwrap()
+                .to_string()
+        };
+        let good = "https://myvault.vault.azure.net/";
+        for url in [
+            "",
+            "https://evil.example/",
+            "http://myvault.vault.azure.net/",
+            "https://myvault.vault.azure.net.evil.example/",
+            "https://evil.example/.vault.azure.net/",
+            "https://evil.example#.vault.azure.net/",
+            "https://user@evil.example/?.vault.azure.net/",
+            "https://myvault.vault.azure.net:8443/",
+            "https://myvault.vault.azure.net/\n",
+        ] {
+            let error = unbind_error(url, "key", "");
+            assert!(error.starts_with("invalid Azure Key Vault URL"), "{error}");
+        }
+        for name in ["", "../secrets/other", "key/encrypt?x=", "a b"] {
+            let error = unbind_error(good, name, "");
+            assert!(error.starts_with("invalid Azure Key Vault key name"));
+        }
+        for version in ["../x", "1?api-version=1", "a/b"] {
+            let error = unbind_error(good, "key", version);
+            assert!(error.starts_with("invalid Azure Key Vault key version"));
+        }
+        assert_eq!(check_azure_key(good, "My-Key1", ""), Ok(()));
+        let version = "78deebed173b48e48f55abf87ed4cf71";
+        assert_eq!(check_azure_key(good, "My-Key1", version), Ok(()));
+    }
+
+    #[test]
+    fn gcp_resource_names_are_checked_as_a_whole() {
+        let key = "projects/p-1/locations/europe-west1/keyRings/ring_1/cryptoKeys/key";
+        let version = format!("{key}/cryptoKeyVersions/2");
+        let domain = "projects/example.com:p-1/locations/global/keyRings/r/cryptoKeys/k";
+        for (name, symmetric) in [(key, true), (domain, true), (&version, false)] {
+            assert!(is_valid_gcp_resource_name(name, symmetric), "{name}");
+            assert!(!is_valid_gcp_resource_name(name, !symmetric), "{name}");
+        }
+        for name in [
+            "",
+            "projects/",
+            "projects/x?locations/keyRings/cryptoKeys/",
+            "projects/../locations/l/keyRings/r/cryptoKeys/k",
+            "projects/p/locations/l/keyRings/r/cryptoKeys/k/",
+            "projects/p/locations/l/keyRings/r/cryptoKeys/k:other?",
+            "projects/p/locations/l/keyRings/r/cryptoKeys/k\n",
+            " projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        ] {
+            assert!(!is_valid_gcp_resource_name(name, true), "{name}");
+        }
     }
 }

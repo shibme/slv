@@ -15,7 +15,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use slv_core::config;
-use slv_core::environments::Environment;
+use slv_core::environments::{Environment, USER};
 use slv_core::envproviders;
 use unicode_width::UnicodeWidthStr;
 
@@ -1381,16 +1381,17 @@ fn environment_fields(
                     TableCell::new(env.public_key.clone(), Style::default().fg(p.table_value)),
                 ]);
             }
-            if let Ok(eds) = env.to_def_str(false)
-                && !eds.is_empty()
-            {
-                rows.push(vec![
-                    TableCell::new("EDS:", Style::default().fg(p.table_label)),
-                    TableCell::new(
-                        env_value(env, "EDS", &eds, revealed),
-                        Style::default().fg(p.table_value),
-                    ),
-                ]);
+            let eds = envproviders::shareable_definition(env).unwrap_or_default();
+            for (label, value) in [("EDS", &eds), ("Secret Binding", &env.binding)] {
+                if !value.is_empty() {
+                    rows.push(vec![
+                        TableCell::new(format!("{label}:"), Style::default().fg(p.table_label)),
+                        TableCell::new(
+                            env_value(env, label, value, revealed),
+                            Style::default().fg(p.table_value),
+                        ),
+                    ]);
+                }
             }
             rows
         }
@@ -1423,7 +1424,7 @@ fn draw_env_info_table(
         let spec = TableSpec {
             headers: Vec::new(),
             rows,
-            max_widths: vec![12, 0],
+            max_widths: vec![15, 0],
             expand_last: true,
         };
         draw_table(
@@ -1582,7 +1583,7 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
             let spec = TableSpec {
                 headers: Vec::new(),
                 rows,
-                max_widths: vec![12, 0],
+                max_widths: vec![15, 0],
                 expand_last: true,
             };
             draw_table(
@@ -1627,7 +1628,7 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
         let spec = TableSpec {
             headers: Vec::new(),
             rows: all_rows,
-            max_widths: vec![12, 0],
+            max_widths: vec![15, 0],
             expand_last: true,
         };
         draw_table(
@@ -1722,7 +1723,7 @@ fn draw_environments_page(buf: &mut Buffer, area: Rect, app: &App) {
         let spec = TableSpec {
             headers: Vec::new(),
             rows: all_rows,
-            max_widths: vec![12, 0],
+            max_widths: vec![15, 0],
             expand_last: true,
         };
         draw_table(
@@ -2447,15 +2448,22 @@ fn draw_new_environment_page(buf: &mut Buffer, area: Rect, app: &App) {
                 info_lines.push(("📋 EDS has been copied to clipboard".to_string(), p.success));
                 info_lines.push((String::new(), p.text_primary));
             }
-            if wizard.secret_key.is_some() {
-                info_lines.push((
-                    "⚠ IMPORTANT: This secret key is available only now!".to_string(),
-                    p.warning,
-                ));
-                info_lines.push((
-                    "Save it securely. You cannot retrieve it later.".to_string(),
-                    p.warning,
-                ));
+            let created = wizard.created.as_ref();
+            let keep = if wizard.secret_key.is_some() {
+                Some([
+                    "⚠ IMPORTANT: This secret key is available only now!",
+                    "Save it securely. You cannot retrieve it later.",
+                ])
+            } else if created.is_some_and(|env| env.env_type == USER) {
+                Some([
+                    "⚠ IMPORTANT: Save the secret binding, which the EDS doesn't contain!",
+                    "Without it, your password opens nothing on another machine.",
+                ])
+            } else {
+                None
+            };
+            if let Some(lines) = keep {
+                info_lines.extend(lines.map(|line| (line.to_string(), p.warning)));
                 info_lines.push((
                     "x shows it, c copies the selected field.".to_string(),
                     p.text_secondary,

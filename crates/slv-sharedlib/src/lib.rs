@@ -113,20 +113,13 @@ fn get_secret_impl(vault_path: &str, secret_name: &str) -> Result<Vec<u8>, Strin
     item.value().map_err(|e| e.to_string())
 }
 
+/// The names aren't encrypted, so nobody needs a key for them.
 fn get_all_secrets_impl(vault_path: &str) -> Result<Vec<u8>, String> {
-    let secret_key = session::get_secret_key().map_err(|e| e.to_string())?;
-    let mut vault = Vault::open(vault_path).map_err(|e| e.to_string())?;
-    vault.unlock(&secret_key).map_err(|e| e.to_string())?;
-    let items = vault.get_all_items().map_err(|e| e.to_string())?;
+    let vault = Vault::open(vault_path).map_err(|e| e.to_string())?;
     // Preserve the legacy JSON shape `{"name":{},"other":{}}`.
-    let mut map = serde_json::Map::new();
-    for name in items.keys() {
-        map.insert(
-            name.clone(),
-            serde_json::Value::Object(serde_json::Map::new()),
-        );
-    }
-    serde_json::to_vec(&serde_json::Value::Object(map)).map_err(|e| e.to_string())
+    let names = vault.get_item_names().into_iter();
+    let map: serde_json::Map<_, _> = names.map(|name| (name, serde_json::json!({}))).collect();
+    serde_json::to_vec(&map).map_err(|e| e.to_string())
 }
 
 fn put_secret_impl(vault_path: &str, secret_name: &str, value: &[u8]) -> Result<(), String> {
@@ -288,6 +281,10 @@ mod tests {
             &[env_pk],
         )
         .unwrap();
+        // Nothing but the names can be read without a key.
+        let names = |path: &Path| get_all_secrets_impl(path.to_str().unwrap());
+        assert_eq!(names(&vault_path).unwrap(), b"{}");
+        assert!(names(&dir.join("missing.slv.yaml")).is_err());
         // Unsafe env mutation is scoped to this single test.
         unsafe { std::env::set_var("SLV_ENV_SECRET_KEY", &sk_str) };
         let vault_c = CString::new(vault_path.to_str().unwrap()).unwrap();

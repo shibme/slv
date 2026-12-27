@@ -454,14 +454,21 @@ pub fn get_public_key_from_k8s(namespace: &str, pq: bool) -> Result<String, Sess
     })
 }
 
-pub fn get_public_key_from_k8s_preferred(
-    namespace: &str,
-    prefer_pq: bool,
-) -> Result<String, SessionError> {
-    match get_public_key_from_k8s(namespace, prefer_pq) {
-        Ok(key) => Ok(key),
-        Err(_) => get_public_key_from_k8s(namespace, !prefer_pq),
-    }
+/// Where to look for the environment of a cluster: the namespace that SLV is usually in.
+pub fn get_cluster_namespace() -> String {
+    std::env::var(ENVAR_SLV_K8S_NAMESPACE)
+        .ok()
+        .filter(|namespace| !namespace.is_empty())
+        .unwrap_or_else(|| config::APP_NAME_LOWERCASE.to_string())
+}
+
+/// The public key of the environment of the current cluster, which may have only one of both kinds.
+pub fn get_cluster_public_key(prefer_pq: bool) -> Result<String, SessionError> {
+    let namespace = get_cluster_namespace();
+    get_public_key_from_k8s(&namespace, prefer_pq).or_else(|error| {
+        get_public_key_from_k8s(&namespace, !prefer_pq)
+            .map_err(|_| SessionError::Message(format!("in the namespace {namespace}: {error}")))
+    })
 }
 
 pub fn get_k8s_cluster_info_from_kubeconfig(

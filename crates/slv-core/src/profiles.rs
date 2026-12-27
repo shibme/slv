@@ -2,8 +2,10 @@
 
 use crate::commons;
 use crate::config;
+use crate::download;
 use crate::environments::{EnvManifest, Environment};
 use crate::keystore;
+use crate::notices;
 use crate::settings::Settings;
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -27,6 +29,7 @@ pub const PROFILE_CRYPTO_KEY_NAME: &[u8] = b"slv_profiles";
 pub const ENV_MANIFEST_FILE_NAMES: &[&str] = &[DEFAULT_ENV_MANIFEST_FILE_NAME, "environments.yml"];
 pub const SETTINGS_FILE_NAMES: &[&str] = &[DEFAULT_SETTINGS_FILE_NAME, "settings.yml"];
 
+const PROFILE_SETUP_LOCK_FILE_NAME: &str = ".setup.lock";
 const CONFIG_HTTP_URL_KEY: &str = "url";
 const CONFIG_HTTP_HEADER_KEY: &str = "auth-header";
 
@@ -46,7 +49,9 @@ pub enum ProfileError {
     ProfileNotFound,
     #[error("profile exists already")]
     ProfileExistsAlready,
-    #[error("invalid profile name")]
+    #[error(
+        "invalid profile name: it can't be empty, `.` or `..`, or contain `/`, `\\`, `:` or control characters"
+    )]
     InvalidProfileName,
     #[error("active profile not set")]
     NoActiveProfileSet,
@@ -62,6 +67,10 @@ pub enum ProfileError {
     RemotePullNotImplemented,
     #[error("remote push not supported")]
     RemotePushNotSupported,
+    #[error(
+        "others on the way could read the credentials, because the connection has no encryption. Use https:// instead"
+    )]
+    ExposedCredentials,
     #[error("{0}")]
     Message(String),
 }
@@ -205,7 +214,7 @@ pub fn parse_go_duration(value: &str) -> Result<Duration, String> {
             .map_err(|_| format!("invalid duration: {value}"))?
             * unit_multiplier(&unit).ok_or_else(|| format!("invalid duration: {value}"))?;
     }
-    Ok(Duration::from_secs_f64(total))
+    Duration::try_from_secs_f64(total).map_err(|_| format!("invalid duration: {value}"))
 }
 
 fn unit_multiplier(unit: &str) -> Option<f64> {
@@ -436,8 +445,8 @@ impl ProfileConfig {
             config_map.insert(key.clone(), Value::String(value.clone()));
         }
         root.insert("config".to_string(), Value::Object(config_map));
-        let result =
-            commons::write_to_yaml(&self.file, &Value::Object(root)).map_err(ProfileError::Message);
+        let result = commons::write_private_yaml(&self.file, &Value::Object(root));
+        let result = result.map_err(ProfileError::Message);
         for (key, value) in plain_map {
             self.config.insert(key, value);
         }
@@ -499,20 +508,19 @@ fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err(format!("invalid HTTP URL: {url}"));
     }
-    let mut headers: Vec<(String, String)> = vec![("User-Agent".to_string(), config::user_agent())];
-    if let Some(header) = cfg.get(CONFIG_HTTP_HEADER_KEY)
-        && !header.is_empty()
-    {
-        let parts: Vec<&str> = header.splitn(2, ':').collect();
-        if parts.len() != 2 {
-            return Err(format!("invalid header format: {header}"));
-        }
-        headers.push((parts[0].trim().to_string(), parts[1].trim().to_string()));
-    }
+    let header = cfg.get(CONFIG_HTTP_HEADER_KEY);
+    let credentials = match header.filter(|header| !header.is_empty()) {
+        // It isn't part of the message, because it could be a secret.
+        Some(header) => Some(header.split_once(':').ok_or(
+            "invalid header format: a name, a colon and a value are necessary, like `Authorization: Bearer <token>`",
+        )?),
+        None => None,
+    };
+    let credentials = credentials.map(|(name, value)| (name.trim(), value.trim()));
     let mut environment_bytes = Vec::new();
     let mut env_manifest_file = String::new();
     for name in ENV_MANIFEST_FILE_NAMES {
-        let bytes = commons::get_url_contents(&format!("{url}/{name}"), &headers)
+        let bytes = download::get(&format!("{url}/{name}"), credentials)
             .map_err(|e| format!("failed to get environments manifest: {e}"))?;
         if !bytes.is_empty() {
             environment_bytes = bytes;
@@ -523,7 +531,7 @@ fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
     let mut settings_bytes = Vec::new();
     let mut settings_file = String::new();
     for name in SETTINGS_FILE_NAMES {
-        let bytes = commons::get_url_contents(&format!("{url}/{name}"), &headers)
+        let bytes = download::get(&format!("{url}/{name}"), credentials)
             .map_err(|e| format!("failed to get settings manifest: {e}"))?;
         if !bytes.is_empty() {
             settings_bytes = bytes;
@@ -552,12 +560,90 @@ fn http_setup(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
     Ok(())
 }
 
-fn profiles_root() -> PathBuf {
-    Path::new(&config::get_app_data_dir()).join(PROFILES_DIR_NAME)
+/// Where a profile comes from, and whether credentials are sent there.
+struct Remote<'a> {
+    address: &'a str,
+    has_credentials: bool,
 }
 
-fn manager_config_path() -> PathBuf {
-    profiles_root().join(PROFILE_MGR_CONFIG_FILE_NAME)
+impl<'a> Remote<'a> {
+    fn new(remote_type: &str, config: &'a BTreeMap<String, String>) -> Self {
+        let key = match remote_type {
+            "http" => CONFIG_HTTP_URL_KEY,
+            _ => "repo",
+        };
+        let address = config.get(key).map_or("", String::as_str);
+        let is_set = |arg: &RemoteArg| config.get(arg.name).is_some_and(|v| !v.is_empty());
+        let mut secrets = get_remote_type_args(remote_type)
+            .iter()
+            .filter(|arg| arg.sensitive);
+        Self {
+            address,
+            has_credentials: secrets.any(is_set) || download::has_login(address),
+        }
+    }
+
+    fn warn_if_exposed(&self, profile_name: &str) {
+        if download::is_exposed(self.address) {
+            let also = match self.has_credentials {
+                true => ", and read its credentials",
+                false => "",
+            };
+            notices::add(format!(
+                "the profile {profile_name} comes from {} without encryption, so others on the way can change its environments{also}. Use https:// instead",
+                download::server_of(self.address)
+            ));
+        }
+    }
+}
+
+fn profiles_root() -> Result<PathBuf, ProfileError> {
+    let dir = config::get_app_data_dir().map_err(ProfileError::Message)?;
+    Ok(dir.join(PROFILES_DIR_NAME))
+}
+
+fn manager_config_path() -> Result<PathBuf, ProfileError> {
+    Ok(profiles_root()?.join(PROFILE_MGR_CONFIG_FILE_NAME))
+}
+
+/// A profile is a folder below `profiles`, so its name has to be one plain part of a path, on
+/// every system.
+fn is_valid_profile_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..")
+        && !name.contains(['/', '\\', ':'])
+        && !name.contains(char::is_control)
+}
+
+/// The folder of a profile that exists. No other name may lead to a folder.
+fn known_profile_dir(profile_name: &str) -> Result<PathBuf, ProfileError> {
+    if !list()?.iter().any(|name| name == profile_name) {
+        return Err(ProfileError::ProfileNotFound);
+    }
+    Ok(profiles_root()?.join(profile_name))
+}
+
+/// Whoever makes a profile shares this lock. So nobody takes a folder for rubbish while it is made.
+fn open_setup_lock(root: &Path) -> std::io::Result<fs::File> {
+    let path = root.join(PROFILE_SETUP_LOCK_FILE_NAME);
+    fs::File::options().create(true).append(true).open(path)
+}
+
+/// Removes what is left of a profile if its setup was interrupted, unless it is still going on.
+fn remove_unfinished_profiles(root: &Path, dirs: &[PathBuf]) -> Result<(), ProfileError> {
+    let lock = open_setup_lock(root);
+    let in_use = |lock: &fs::File| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock));
+    if lock.as_ref().is_ok_and(in_use) {
+        return Ok(());
+    }
+    for dir in dirs {
+        // It may have been finished in the meantime.
+        if dir.is_dir() && !dir.join(PROFILE_CONFIG_FILE_NAME).is_file() {
+            fs::remove_dir_all(dir).map_err(|e| {
+                ProfileError::Message(format!("error removing invalid profile directory: {e}"))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 fn init_profile_manager() -> Result<(), ProfileError> {
@@ -567,14 +653,15 @@ fn init_profile_manager() -> Result<(), ProfileError> {
     if cached.is_some() {
         return Ok(());
     }
-    let root = profiles_root();
+    let root = profiles_root()?;
     if !root.exists() {
-        fs::create_dir_all(&root).map_err(|_| ProfileError::CreatingProfilesHomeDir)?;
+        commons::create_private_dir(&root).map_err(|_| ProfileError::CreatingProfilesHomeDir)?;
     } else if !root.is_dir() {
         return Err(ProfileError::InitializingProfileManagementDir);
     }
     let entries = fs::read_dir(&root).map_err(|_| ProfileError::OpeningProfileManagementDir)?;
     let mut names = BTreeSet::new();
+    let mut unfinished = Vec::new();
     for entry in entries {
         let entry = entry.map_err(|_| ProfileError::OpeningProfileManagementDir)?;
         let path = entry.path();
@@ -584,17 +671,18 @@ fn init_profile_manager() -> Result<(), ProfileError> {
                     names.insert(name.to_string());
                 }
             } else {
-                fs::remove_dir_all(&path).map_err(|e| {
-                    ProfileError::Message(format!("error removing invalid profile directory: {e}"))
-                })?;
+                unfinished.push(path);
             }
         }
     }
-    let cfg_path = manager_config_path();
+    if !unfinished.is_empty() {
+        remove_unfinished_profiles(&root, &unfinished)?;
+    }
+    let cfg_path = root.join(PROFILE_MGR_CONFIG_FILE_NAME);
     if !cfg_path.exists() {
         let mut root_obj = Map::new();
         root_obj.insert("active".to_string(), Value::String(String::new()));
-        commons::write_to_yaml(&cfg_path, &Value::Object(root_obj)).map_err(|e| {
+        commons::write_private_yaml(&cfg_path, &Value::Object(root_obj)).map_err(|e| {
             ProfileError::Message(format!("error creating profile manager config file: {e}"))
         })?;
     }
@@ -603,7 +691,7 @@ fn init_profile_manager() -> Result<(), ProfileError> {
 }
 
 fn read_active_profile_name() -> Result<String, ProfileError> {
-    let path = manager_config_path();
+    let path = manager_config_path()?;
     if !commons::file_exists(&path) {
         return Ok(String::new());
     }
@@ -620,7 +708,7 @@ fn read_active_profile_name() -> Result<String, ProfileError> {
 fn write_active_profile_name(name: &str) -> Result<(), ProfileError> {
     let mut root = Map::new();
     root.insert("active".to_string(), Value::String(name.to_string()));
-    commons::write_to_yaml(manager_config_path(), &Value::Object(root))
+    commons::write_private_yaml(manager_config_path()?, &Value::Object(root))
         .map_err(|_| ProfileError::SettingActiveProfile)
 }
 
@@ -661,6 +749,7 @@ impl Profile {
     }
 
     fn pull_with_config(&self, config: &mut ProfileConfig) -> Result<(), ProfileError> {
+        Remote::new(&config.remote_type, &config.config).warn_if_exposed(&self.name);
         let result = match config.remote_type.as_str() {
             "http" => {
                 if commons::dir_exists(&self.data_dir) {
@@ -727,26 +816,42 @@ impl Profile {
         Ok(())
     }
 
+    /// Finds one of the files that SLV reads or changes in a profile. Whoever can write to the
+    /// repository could have put a link there instead, to any file of this user.
+    fn find_file(&self, names: &[&str]) -> Result<Option<PathBuf>, ProfileError> {
+        for name in names {
+            let path = self.data_dir.join(name);
+            if fs::symlink_metadata(&path).is_err() {
+                continue;
+            }
+            if !is_inside_repository(&path, &self.data_dir) {
+                let problem = "is a link that leads out of the repository";
+                return Err(ProfileError::Message(format!(
+                    "{name} of the profile {} {problem}",
+                    self.name
+                )));
+            }
+            if commons::file_exists(&path) {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
     fn get_env_manifest(&self) -> Result<EnvManifest, ProfileError> {
         if !commons::dir_exists(&self.data_dir) {
             return Err(ProfileError::Message(
                 "profile data directory not found".to_string(),
             ));
         }
-        for name in ENV_MANIFEST_FILE_NAMES {
-            let path = self.data_dir.join(name);
-            if commons::file_exists(&path) {
-                return EnvManifest::get_manifest(path.to_str().unwrap_or(""))
-                    .map_err(|e| ProfileError::Message(e.to_string()));
+        let manifest = match self.find_file(ENV_MANIFEST_FILE_NAMES)? {
+            Some(path) => EnvManifest::get_manifest(&path.to_string_lossy()),
+            None => {
+                let path = self.data_dir.join(DEFAULT_ENV_MANIFEST_FILE_NAME);
+                EnvManifest::new_manifest(&path.to_string_lossy())
             }
-        }
-        EnvManifest::new_manifest(
-            self.data_dir
-                .join(DEFAULT_ENV_MANIFEST_FILE_NAME)
-                .to_str()
-                .unwrap_or(""),
-        )
-        .map_err(|e| ProfileError::Message(e.to_string()))
+        };
+        manifest.map_err(|e| ProfileError::Message(e.to_string()))
     }
 
     pub fn get_root(&self) -> Result<Option<Environment>, ProfileError> {
@@ -770,22 +875,14 @@ impl Profile {
     }
 
     pub fn get_settings(&self) -> Result<Settings, ProfileError> {
-        if commons::dir_exists(&self.data_dir) {
-            for name in SETTINGS_FILE_NAMES {
-                let path = self.data_dir.join(name);
-                if commons::file_exists(&path) {
-                    return Settings::get_manifest(path.to_str().unwrap_or(""))
-                        .map_err(ProfileError::Message);
-                }
+        let settings = match self.find_file(SETTINGS_FILE_NAMES)? {
+            Some(path) => Settings::get_manifest(&path.to_string_lossy()),
+            None => {
+                let path = self.data_dir.join(DEFAULT_SETTINGS_FILE_NAME);
+                Settings::new_manifest(&path.to_string_lossy())
             }
-        }
-        Settings::new_manifest(
-            self.data_dir
-                .join(DEFAULT_SETTINGS_FILE_NAME)
-                .to_str()
-                .unwrap_or(""),
-        )
-        .map_err(ProfileError::Message)
+        };
+        settings.map_err(ProfileError::Message)
     }
 
     fn get_env_manifest_to_write(&mut self) -> Result<EnvManifest, ProfileError> {
@@ -844,32 +941,50 @@ impl Profile {
     }
 }
 
+/// True if a path is really a place in the repository, and none that belongs to git itself.
+fn is_inside_repository(path: &Path, repository: &Path) -> bool {
+    let (Ok(path), Ok(repository)) = (fs::canonicalize(path), fs::canonicalize(repository)) else {
+        return false;
+    };
+    let Ok(inner_path) = path.strip_prefix(repository) else {
+        return false;
+    };
+    let is_of_git = |part: &std::ffi::OsStr| part.eq_ignore_ascii_case(".git");
+    !inner_path.iter().any(is_of_git)
+}
+
+/// With `allow_exposed_credentials`, they may be sent without encryption.
 pub fn new(
     profile_name: &str,
     remote_type: &str,
     read_only: bool,
     update_interval: Duration,
     remote_config: BTreeMap<String, String>,
+    allow_exposed_credentials: bool,
 ) -> Result<(), ProfileError> {
-    if profile_name.is_empty() {
+    if !is_valid_profile_name(profile_name) {
         return Err(ProfileError::InvalidProfileName);
     }
-    init_profile_manager()?;
-    let dir = profiles_root().join(profile_name);
-    let already_known = PROFILE_MANAGER_LIST
-        .lock()
-        .expect("profile manager cache lock")
-        .as_ref()
-        .is_some_and(|names| names.contains(profile_name));
-    if dir.exists() || already_known {
-        return Err(ProfileError::ProfileExistsAlready);
-    }
-    invalidate_profile_cache(&dir, &dir.join(PROFILE_CONFIG_FILE_NAME).to_string_lossy());
     if get_remote_type_args(remote_type).is_empty() {
         return Err(ProfileError::RemoteTypeDoesNotExist);
     }
-    fs::create_dir_all(&dir)
-        .map_err(|e| ProfileError::Message(format!("error creating profile dir: {e}")))?;
+    let remote = Remote::new(remote_type, &remote_config);
+    if remote.has_credentials && download::is_exposed(remote.address) && !allow_exposed_credentials
+    {
+        return Err(ProfileError::ExposedCredentials);
+    }
+    remote.warn_if_exposed(profile_name);
+    init_profile_manager()?;
+    // Released at the end, or when the process ends in between.
+    let root = profiles_root()?;
+    let setup_lock = open_setup_lock(&root);
+    let _ = setup_lock.as_ref().map(fs::File::lock_shared);
+    let dir = root.join(profile_name);
+    fs::create_dir(&dir).map_err(|error| match error.kind() {
+        std::io::ErrorKind::AlreadyExists => ProfileError::ProfileExistsAlready,
+        _ => ProfileError::Message(format!("error creating profile dir: {error}")),
+    })?;
+    invalidate_profile_cache(&dir, &dir.join(PROFILE_CONFIG_FILE_NAME).to_string_lossy());
     let data_dir = dir.join(PROFILE_DATA_DIR_NAME);
     let setup_result = match remote_type {
         "http" => http_setup(data_dir.to_str().unwrap_or(""), &remote_config),
@@ -909,8 +1024,7 @@ pub fn new(
 }
 
 pub fn get(profile_name: &str) -> Result<Profile, ProfileError> {
-    init_profile_manager()?;
-    let dir = profiles_root().join(profile_name);
+    let dir = known_profile_dir(profile_name)?;
     if !dir.exists() {
         return Err(ProfileError::PathDoesNotExist);
     }
@@ -939,18 +1053,7 @@ pub fn get(profile_name: &str) -> Result<Profile, ProfileError> {
 }
 
 pub fn set_active_profile(profile_name: &str) -> Result<(), ProfileError> {
-    if profile_name.is_empty() {
-        return Err(ProfileError::InvalidProfileName);
-    }
-    init_profile_manager()?;
-    let known = PROFILE_MANAGER_LIST
-        .lock()
-        .expect("profile manager cache lock")
-        .as_ref()
-        .is_some_and(|names| names.contains(profile_name));
-    if !known {
-        return Err(ProfileError::ProfileNotFound);
-    }
+    known_profile_dir(profile_name)?;
     write_active_profile_name(profile_name)
 }
 
@@ -974,14 +1077,7 @@ pub fn get_active_profile() -> Result<Profile, ProfileError> {
 }
 
 pub fn delete(profile_name: &str) -> Result<(), ProfileError> {
-    if profile_name.is_empty() {
-        return Err(ProfileError::InvalidProfileName);
-    }
-    init_profile_manager()?;
-    let dir = profiles_root().join(profile_name);
-    if !dir.exists() {
-        return Err(ProfileError::ProfileNotFound);
-    }
+    let dir = known_profile_dir(profile_name)?;
     if read_active_profile_name()? == profile_name {
         return Err(ProfileError::DeletingActiveProfile);
     }
@@ -1139,5 +1235,80 @@ mod tests {
         config.decrypt().unwrap();
         let yaml = commons::read_yaml_value(&path).unwrap();
         assert_eq!(yaml["config"][CONFIG_HTTP_URL_KEY], "http://example.test");
+    }
+
+    #[test]
+    fn credentials_need_encryption() {
+        let is_exposed = |remote_type: &str, config: &[(&str, &str)]| {
+            let config: BTreeMap<_, _> = config
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect();
+            let remote = Remote::new(remote_type, &config);
+            (download::is_exposed(remote.address), remote.has_credentials)
+        };
+        let http = "http://example.com/x";
+        let header = ("auth-header", "X: y");
+        assert_eq!(is_exposed("http", &[("url", http), header]), (true, true));
+        assert_eq!(is_exposed("http", &[("url", http)]), (true, false));
+        let https = "https://example.com/x";
+        assert_eq!(is_exposed("http", &[("url", https), header]), (false, true));
+        let repo = "http://example.com/x.git";
+        let login = [("repo", repo), ("username", "a"), ("token", "b")];
+        assert_eq!(is_exposed("git", &login), (true, true));
+        let repo = "http://me:secret@example.com/x.git";
+        assert_eq!(is_exposed("git", &[("repo", repo)]), (true, true));
+        let repo = "git@example.com:x/y.git";
+        assert!(!is_exposed("git", &[("repo", repo), ("ssh-key", "k")]).0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_in_a_profile_stay_inside_of_it() {
+        use std::os::unix::fs::symlink;
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            name: "team".to_string(),
+            dir: temp.path().to_path_buf(),
+            data_dir: temp.path().join("data"),
+        };
+        let data = &profile.data_dir;
+        fs::create_dir_all(data.join(".git")).unwrap();
+        fs::create_dir(data.join("shared")).unwrap();
+        let content = "allowChanges: true\nenvironments: {}\n";
+        for file in ["../private.yaml", ".git/config", "shared/all.yaml"] {
+            fs::write(data.join(file), content).unwrap();
+        }
+        let link = data.join(DEFAULT_ENV_MANIFEST_FILE_NAME);
+        for target in [
+            "../private.yaml",
+            "../does-not-exist",
+            "shared/../../private.yaml",
+            "/etc/hosts",
+            ".git/config",
+            "environments.yaml",
+        ] {
+            symlink(target, &link).unwrap();
+            let error = profile.list_envs().unwrap_err().to_string();
+            assert!(error.contains("leads out of the repository"), "{error}");
+            fs::remove_file(&link).unwrap();
+        }
+        symlink("shared/all.yaml", &link).unwrap();
+        assert!(profile.list_envs().unwrap().is_empty());
+        // The link stays, and the file behind it changes.
+        let mut manifest = profile.get_env_manifest().unwrap();
+        let env = Environment {
+            public_key: "key".to_string(),
+            ..Default::default()
+        };
+        manifest.put_env(env).unwrap();
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(profile.list_envs().unwrap().len(), 1);
+
+        assert!(!profile.get_settings().unwrap().allow_changes);
+        symlink("../private.yaml", data.join("settings.yml")).unwrap();
+        assert!(profile.get_settings().is_err());
+        fs::write(data.join("settings.yaml"), content).unwrap();
+        assert!(profile.get_settings().unwrap().allow_changes);
     }
 }

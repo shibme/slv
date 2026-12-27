@@ -11,7 +11,7 @@ Securely store, share, and access secrets alongside your codebase with modern en
 
 SLV (Secure Local Vault) is a free and open-source tool that revolutionizes secret management by:
 
-- **🔐 Encrypting secrets at rest and in transit** using industry-standard cryptography
+- **🔐 Encrypting every secret in the file itself** using industry-standard cryptography, so it stays encrypted wherever the file goes
 - **📁 Storing secrets directly in your codebase** without exposing sensitive data
 - **👥 Enabling secure team collaboration** through key-wrapping and envelope encryption techniques
 - **🚀 Integrating seamlessly** with CI/CD pipelines and development workflows

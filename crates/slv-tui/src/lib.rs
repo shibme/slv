@@ -135,6 +135,9 @@ mod tests {
     use super::*;
     use ratatui::backend::TestBackend;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use slv_core::environments::Environment;
+    use slv_core::envproviders;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
     use std::time::Instant;
@@ -817,9 +820,7 @@ mod tests {
     #[test]
     fn keys_of_environments_stay_concealed_until_somebody_asks() {
         let shows = |app: &App, text: &str| draw_text(app, 120, 40).contains(text);
-        let (mut env, secret_key) =
-            slv_core::environments::Environment::new("reader", slv_core::environments::USER, false)
-                .unwrap();
+        let (mut env, secret_key) = Environment::new("reader", "user", false).unwrap();
         let mut app = App::new_without_splash();
         app.page = Page::NewEnvironment;
         app.env_wizard.step = 4;
@@ -834,19 +835,66 @@ mod tests {
         app.page = Page::Environments;
         app.env_focus = app::EnvFocus::Details;
         app.env_view = app::EnvView::Details(env.clone());
-        assert!(shows(&app, "SLV_EDS_"), "this one may be shared");
-        env.binding = "SLV_ESB_EXAMPLE".to_string();
-        app.env_view = app::EnvView::Details(env.clone());
-        assert!(!shows(&app, "SLV_EDS_"));
-        app.handle_key(key(KeyCode::Char('x')));
-        assert!(shows(&app, "SLV_EDS_"));
+        assert!(shows(&app, "SLV_EDS_") && !shows(&app, "Secret Binding"));
+        let binding = |provider| {
+            let reference = BTreeMap::from([("ssk".to_string(), b"x".to_vec())]);
+            envproviders::encode_binding(provider, &reference).unwrap()
+        };
+        let binding_of_definition = |env: &Environment| {
+            let rows = App::env_detail_fields(env);
+            let definition = &rows.iter().find(|(label, _)| *label == "EDS").unwrap().1;
+            Environment::from_def_str(definition).unwrap().binding
+        };
 
+        // Anybody could try passwords, so that binding is never part of the definition.
+        env.binding = binding("password");
+        app.env_view = app::EnvView::Details(env.clone());
+        assert_eq!(binding_of_definition(&env), "");
+        assert!(shows(&app, "SLV_EDS_") && shows(&app, "Secret Binding"));
+        assert!(!shows(&app, "SLV_ESB_"));
+        app.handle_key(key(KeyCode::Char('x')));
+        assert!(shows(&app, "SLV_ESB_"));
         let text = app::format_env_details(&env, false);
-        assert!(
-            !text.contains("SLV_ESB_") && !text.contains("SLV_EDS_"),
-            "{text}"
-        );
-        assert!(app::format_env_details(&env, true).contains("SLV_ESB_EXAMPLE"));
+        assert!(text.contains("SLV_EDS_") && !text.contains("SLV_ESB_"));
+        assert!(app::format_env_details(&env, true).contains(&env.binding));
+
+        // Everybody who may use the key of a service can also have the binding to it.
+        env.binding = binding("aws");
+        assert_eq!(binding_of_definition(&env), env.binding);
+        let text = app::format_env_details(&env, false);
+        assert!(!text.contains("SLV_ESB_") && !text.contains("SLV_EDS_"));
+    }
+
+    /// Names can come from anybody, and must not control the terminal.
+    #[test]
+    fn escape_sequences_in_a_name_do_nothing() {
+        let mut env = Environment::new("x", "user", false).unwrap().0;
+        env.name = "ev\u{1b}[31mil\u{202e}\u{7}!".to_string();
+        let mut app = App::new_without_splash();
+        app.page = Page::Environments;
+        app.env_view = app::EnvView::Details(env.clone());
+        for _ in 0..2 {
+            let text = draw_text(&app, 120, 40);
+            assert!(text.contains("ev[31mil!"), "{text}");
+            let is_unsafe = |ch: char| ch != '\n' && ch.is_control() || ch == '\u{202e}';
+            assert!(!text.contains(is_unsafe));
+            app.show_info(env.name.clone());
+        }
+    }
+
+    #[test]
+    fn notices_are_shown_one_after_another() {
+        let mut app = App::new_without_splash();
+        slv_core::notices::add("first notice");
+        slv_core::notices::add("second notice");
+        for notice in ["first notice", "second notice"] {
+            app.tick();
+            app.tick();
+            assert!(draw_text(&app, 120, 40).contains(notice));
+            app.handle_key(key(KeyCode::Esc));
+        }
+        app.tick();
+        assert!(app.overlay.is_none());
     }
 
     #[test]

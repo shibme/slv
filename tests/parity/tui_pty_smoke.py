@@ -58,20 +58,22 @@ def cli(args: list[str], cwd: pathlib.Path, env: dict[str, str]) -> str:
     ).stdout
 
 
+def new_environment(name: str, cwd: pathlib.Path, env: dict[str, str]) -> tuple[str, str]:
+    """The public and the secret key"""
+    created = cli(["env", "new", "service", "direct", "--name", name, "--ecc"], cwd, env)
+    fields = dict(line.split(":", 1) for line in created.splitlines() if ":" in line)
+    return fields["Public Key"].strip(), fields["Secret Key"].strip()
+
+
 def check_secrets_on_screen(base: pathlib.Path, env: dict[str, str]) -> str:
     """Secrets are concealed until x is pressed, and a locked vault stays locked."""
     work = base / "secrets"
     work.mkdir()
-    created = cli(["env", "new", "service", "direct", "--name", "ci", "--ecc"], work, env)
-    fields = {
-        line.split(":", 1)[0].strip(): line.split(":", 1)[1].strip()
-        for line in created.splitlines()
-        if ":" in line
-    }
+    public_key, secret_key = new_environment("ci", work, env)
     vault = ["-v", "app.slv.yaml"]
-    cli(["vault", "new", *vault, "--ecc", "-k", fields["Public Key"]], work, env)
+    cli(["vault", "new", *vault, "--ecc", "-k", public_key], work, env)
     cli(["vault", "put", *vault, "-n", "db_password", "--value", "correct-horse-battery"], work, env)
-    env = {**env, "SLV_ENV_SECRET_KEY": fields["Secret Key"]}
+    env = {**env, "SLV_ENV_SECRET_KEY": secret_key}
     proc, master, raw = start(work, env)
     secret = "correct-horse-battery"
 

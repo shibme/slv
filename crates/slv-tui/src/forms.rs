@@ -1,18 +1,19 @@
 //! Modal form submissions and vault new/edit page actions.
 
-use crate::app::{
-    App, CONCEALED, FormField, FormKind, Overlay, detect_ref_type, expand_path, format_env_details,
-};
+use crate::app::{App, CONCEALED, FormField, FormKind, Overlay, expand_path, format_env_details};
 use base64::Engine;
 use slv_core::config;
 use slv_core::crypto::{PublicKey, SecretKey};
 use slv_core::environments::Environment;
 use slv_core::envproviders;
-use slv_core::profiles;
+use slv_core::export::{self, Entry, Format};
+use slv_core::profiles::{self, ProfileError};
 use slv_core::session;
+use slv_core::vaults::VaultError;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 fn value(fields: &[FormField], idx: usize) -> String {
     fields
@@ -27,6 +28,20 @@ fn raw_value(fields: &[FormField], idx: usize) -> String {
 
 fn checked(fields: &[FormField], idx: usize) -> bool {
     fields.get(idx).map(|f| f.as_bool()).unwrap_or(false)
+}
+
+/// The folder is chosen elsewhere, so this has to be the name of a file and nothing more.
+fn check_vault_file_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty() {
+        return Err("File name is required");
+    }
+    if name.contains(['/', '\\']) || name.contains(char::is_control) {
+        return Err("File name must not contain / or \\");
+    }
+    if !name.ends_with(".slv.yaml") && !name.ends_with(".slv.yml") {
+        return Err("File name must end with .slv.yaml or .slv.yml");
+    }
+    Ok(())
 }
 
 impl App {
@@ -107,8 +122,11 @@ impl App {
                 };
                 let path = path.clone();
                 match vault.import(&data, force, true) {
-                    Ok(()) => {
-                        self.set_message(format!("Imported secrets from {file}"));
+                    Ok(count) => {
+                        self.set_message(match count {
+                            0 => format!("There is nothing to import in {file}"),
+                            _ => format!("Imported {count} item(s) from {file}"),
+                        });
                         self.refresh_current_vault(&path);
                     }
                     Err(error) => self.show_error(format!("Error importing secrets: {error}")),
@@ -193,7 +211,8 @@ impl App {
                         };
                         let path = path.clone();
                         match vault.revoke(&[public_key], true) {
-                            Ok(()) => {
+                            Ok(0) => self.show_info("This environment has no access to the vault."),
+                            Ok(_) => {
                                 self.set_message("Access revoked");
                                 self.refresh_current_vault(&path);
                             }
@@ -316,6 +335,7 @@ impl App {
                         if preview {
                             // The references stand in for the secrets.
                             let concealed = fs::read_to_string(&file).unwrap_or_default();
+                            let result = String::from_utf8_lossy(&result).into_owned();
                             self.show_secret_text("Dereference Preview", result, concealed);
                         } else {
                             self.set_message(format!("Dereferenced {file}"));
@@ -333,35 +353,28 @@ impl App {
                     self.show_error("File path is required");
                     return;
                 }
-                let ref_type = match detect_ref_type(&file) {
-                    Ok(ref_type) => ref_type,
-                    Err(error) => {
-                        self.show_error(format!("Error reading file: {error}"));
-                        return;
-                    }
-                };
-                if prefix.is_empty() && ref_type.is_empty() {
-                    self.show_error("Secret prefix is required for non-YAML/JSON files");
-                    return;
-                }
                 let Some((path, vault, _)) = self.vault.as_mut() else {
                     return;
                 };
                 let path = path.clone();
-                let (result, conflicting, outcome) =
-                    vault.ref_file(&ref_type, &file, &prefix, force, true, preview);
-                if conflicting {
-                    self.show_error("Conflict found. Use a different prefix or enable overwrite.");
-                    return;
-                }
-                match outcome {
-                    Ok(()) => {
-                        if preview {
-                            self.show_text("Reference Preview", result, true);
-                        } else {
-                            self.set_message("Referenced file with vault");
-                            self.refresh_current_vault(&path);
-                        }
+                match vault.ref_file(&file, &prefix, force, true, preview) {
+                    Ok(result) if preview => {
+                        self.show_text("Reference Preview", result.content, true);
+                    }
+                    Ok(result) => {
+                        self.set_message(match result.count {
+                            0 => format!("There is no text to move in {file}"),
+                            count => format!("Moved {count} value(s) from {file} into the vault"),
+                        });
+                        self.refresh_current_vault(&path);
+                    }
+                    Err(VaultError::ItemNameRequired) => {
+                        self.show_error("Secret prefix is required for non-YAML/JSON files");
+                    }
+                    Err(VaultError::ItemExistsAlready) => {
+                        self.show_error(
+                            "Conflict found. Use a different prefix or enable overwrite.",
+                        );
                     }
                     Err(error) => self.show_error(format!("Error referencing file: {error}")),
                 }
@@ -380,13 +393,7 @@ impl App {
                     self.show_error("Error getting Kubernetes public key: Kubernetes environment lookup is unavailable in isolated mode");
                     return;
                 }
-                let namespace = session::get_k8s_namespace();
-                let namespace = if namespace.is_empty() {
-                    config::APP_NAME_LOWERCASE.to_string()
-                } else {
-                    namespace
-                };
-                match session::get_public_key_from_k8s_preferred(&namespace, pq) {
+                match session::get_cluster_public_key(pq) {
                     Ok(public_key_str) => match PublicKey::from_string(&public_key_str) {
                         Ok(public_key) => {
                             let Some((path, vault, _)) = self.vault.as_mut() else {
@@ -430,8 +437,8 @@ impl App {
                     );
                     return;
                 }
-                let secrets = match vault.get_all_values() {
-                    Ok(secrets) => secrets,
+                let envs = match export::command_environment(vault, &prefix) {
+                    Ok(envs) => envs,
                     Err(error) => {
                         self.show_error(format!("Error loading secrets: {error}"));
                         return;
@@ -458,15 +465,6 @@ impl App {
                 if argv.is_empty() {
                     self.show_error("Command is empty");
                     return;
-                }
-                let mut envs: Vec<(String, String)> = std::env::vars()
-                    .filter(|(key, _)| !key.starts_with("SLV_ENV_SECRET_"))
-                    .collect();
-                for (name, value) in secrets {
-                    envs.push((
-                        format!("{prefix}{name}"),
-                        String::from_utf8_lossy(&value).into_owned(),
-                    ));
                 }
                 self.pending_command = Some(crate::app::PendingCommand {
                     program: argv[0].clone(),
@@ -537,22 +535,12 @@ impl App {
                         config.insert(arg.name.to_string(), val);
                     }
                 }
-                match profiles::new(&name, remote_type, read_only, interval, config) {
-                    Ok(()) => {
-                        self.set_message(format!("Created profile: {name}"));
-                        self.reload_profiles();
-                    }
-                    Err(error) => self.show_error(format!("Error creating profile: {error}")),
-                }
+                self.create_profile(name, remote_type, read_only, interval, config, false);
             }
             FormKind::RenameVault => {
                 let new_name = value(&fields, 0);
-                if new_name.is_empty() {
-                    self.show_error("File name cannot be empty");
-                    return;
-                }
-                if !new_name.ends_with(".slv.yaml") && !new_name.ends_with(".slv.yml") {
-                    self.show_error("File name must end with .slv.yaml or .slv.yml");
+                if let Err(error) = check_vault_file_name(&new_name) {
+                    self.show_error(error);
                     return;
                 }
                 let Some(file) = self.selected_vault_file() else {
@@ -652,14 +640,8 @@ impl App {
             }
             FormKind::EnvK8sView => {
                 let prefer_pq = checked(&fields, 0);
-                let namespace = session::get_k8s_namespace();
-                let namespace = if namespace.is_empty() {
-                    config::APP_NAME_LOWERCASE.to_string()
-                } else {
-                    namespace
-                };
                 let cluster = session::get_k8s_cluster_info();
-                let key = session::get_public_key_from_k8s_preferred(&namespace, prefer_pq);
+                let key = session::get_cluster_public_key(prefer_pq);
                 match (cluster, key) {
                     (Ok((cname, address, user)), Ok(pk)) => {
                         let profile_env = profiles::get_active_profile()
@@ -687,6 +669,40 @@ impl App {
                         .show_error(format!("Error getting Kubernetes environment key: {error}")),
                 }
             }
+        }
+    }
+
+    fn create_profile(
+        &mut self,
+        name: String,
+        remote_type: &'static str,
+        read_only: bool,
+        interval: Duration,
+        config: BTreeMap<String, String>,
+        allow_exposed_credentials: bool,
+    ) {
+        let result = profiles::new(
+            &name,
+            remote_type,
+            read_only,
+            interval,
+            config.clone(),
+            allow_exposed_credentials,
+        );
+        match result {
+            Ok(()) => {
+                self.set_message(format!("Created profile: {name}"));
+                self.reload_profiles();
+            }
+            Err(ProfileError::ExposedCredentials) => self.show_confirm(
+                "No Encryption",
+                "The address starts with http://, so others on the way could read the credentials. Send them anyway?".to_string(),
+                "Send anyway",
+                "Cancel",
+                true,
+                move |app| app.create_profile(name, remote_type, read_only, interval, config, true),
+            ),
+            Err(error) => self.show_error(format!("Error creating profile: {error}")),
         }
     }
 
@@ -723,81 +739,34 @@ impl App {
         let Some((_, vault, _)) = &self.vault else {
             return Err("vault not loaded".to_string());
         };
-        let mut names = vault.get_item_names();
-        if let Some(only) = only_item {
-            names = vec![only.to_string()];
-        }
-        names.sort();
-        for name in &names {
-            if let Ok(item) = vault.get(name)
-                && !item.is_plaintext()
-                && vault.is_locked()
-            {
+        let Some(format) = Format::from_name(format) else {
+            return Err(format!(
+                "unsupported export format {format:?} (use json, yaml or env)"
+            ));
+        };
+        let mut entries = Vec::new();
+        for (name, item) in vault.get_all_items().map_err(|e| e.to_string())? {
+            if only_item.is_some_and(|only| only != name) {
+                continue;
+            }
+            if !item.is_plaintext() && vault.is_locked() {
                 return Err(
                     "cannot export encrypted secrets while the vault is locked. Press l to unlock it first."
                         .to_string(),
                 );
             }
-        }
-        let mut values = BTreeMap::new();
-        let mut plain_values = BTreeMap::new();
-        for name in &names {
-            let item = vault.get(name).map_err(|e| e.to_string())?;
-            let mut item_value = item
-                .value_string()
+            let mut entry = Entry::new(&name, &item)
                 .map_err(|e| format!("error getting value for {name}: {e}"))?;
-            if encode_b64 {
-                item_value =
-                    base64::engine::general_purpose::STANDARD.encode(item_value.as_bytes());
-            }
             if conceal && !item.is_plaintext() {
-                item_value = CONCEALED.to_string();
+                entry.value = CONCEALED.into();
+            } else if encode_b64 {
+                let base64 = base64::engine::general_purpose::STANDARD;
+                entry.value = base64.encode(&entry.value).into_bytes();
             }
-            plain_values.insert(name.clone(), item_value.clone());
-            let entry = if with_metadata {
-                let mut map = serde_json::Map::new();
-                map.insert("value".to_string(), serde_json::Value::String(item_value));
-                if item.is_plaintext() {
-                    map.insert("isPlaintext".to_string(), serde_json::Value::Bool(true));
-                }
-                if let Some(encrypted_at) = item.encrypted_at() {
-                    map.insert(
-                        "encryptedAt".to_string(),
-                        serde_json::Value::String(
-                            encrypted_at
-                                .with_timezone(&chrono::Local)
-                                .to_rfc3339_opts(chrono::SecondsFormat::Secs, false),
-                        ),
-                    );
-                }
-                if !item.hash().is_empty() {
-                    map.insert("hash".to_string(), serde_json::Value::String(item.hash()));
-                }
-                serde_json::Value::Object(map)
-            } else {
-                serde_json::Value::String(item_value)
-            };
-            values.insert(name.clone(), entry);
+            entries.push(entry);
         }
-        match format {
-            "json" => slv_core::commons::go_json_marshal_pretty(&values),
-            "yaml" | "yml" => {
-                let value = serde_json::to_value(&values).map_err(|e| e.to_string())?;
-                slv_core::commons::marshal_yaml_value(&value)
-            }
-            "env" | "envars" | "envar" | ".env" => {
-                let mut out = String::new();
-                for name in &names {
-                    let mut val = plain_values.get(name).cloned().unwrap_or_default();
-                    val = val.replace('\\', "\\\\").replace('"', "\\\"");
-                    out.push_str(&format!("{name}=\"{val}\"\n"));
-                }
-                Ok(out)
-            }
-            _ => Err(format!(
-                "unsupported export format {format:?} (use json, yaml or env)"
-            )),
-        }
+        let text = export::export(format, &entries, with_metadata)?;
+        Ok(String::from_utf8_lossy(&text).into_owned())
     }
 
     pub fn submit_vault_form(&mut self) {
@@ -811,12 +780,8 @@ impl App {
             self.show_error("vault name is required");
             return;
         }
-        if file_name.is_empty() {
-            self.show_error("file name is required");
-            return;
-        }
-        if !file_name.ends_with(".slv.yaml") && !file_name.ends_with(".slv.yml") {
-            self.show_error("file name must end with .slv.yaml or .slv.yml");
+        if let Err(error) = check_vault_file_name(&file_name) {
+            self.show_error(error);
             return;
         }
         if !form.editing {
@@ -903,13 +868,13 @@ impl App {
                                 desired.push((env.public_key.clone(), pk));
                             }
                         }
-                        for (key_str, pk) in &desired {
-                            if !existing.contains(key_str)
-                                && let Err(error) = vault.share(pk)
-                            {
-                                self.show_error(format!("error sharing vault: {error}"));
-                                return;
-                            }
+                        let share = |vault: &mut slv_core::vaults::Vault| {
+                            let mut keys = desired.iter().map(|(_, key)| key);
+                            keys.try_for_each(|key| vault.share(key).map(|_| ()))
+                        };
+                        if let Err(error) = share(vault) {
+                            self.show_error(format!("error sharing vault: {error}"));
+                            return;
                         }
                         let mut to_revoke = Vec::new();
                         for key_str in &existing {
@@ -919,8 +884,11 @@ impl App {
                                 to_revoke.push(pk);
                             }
                         }
+                        // An environment can have two keys here, and loses both of them at once. If
+                        // only one was taken off the list, the other one gets access again.
                         if !to_revoke.is_empty()
-                            && let Err(error) = vault.revoke(&to_revoke, true)
+                            && let Err(error) =
+                                vault.revoke(&to_revoke, true).and_then(|_| share(vault))
                         {
                             self.show_error(format!("error revoking vault access: {error}"));
                             return;

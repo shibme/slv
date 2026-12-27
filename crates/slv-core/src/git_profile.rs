@@ -11,6 +11,11 @@ use git2::{
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::Once;
+
+const CONNECT_TIMEOUT_MS: i32 = 10_000;
+/// How long a server may say nothing at all.
+const SERVER_TIMEOUT_MS: i32 = 60_000;
 
 const GIT_URL_REGEX_PATTERN: &str = r"(?i)^(?:(https?|git|ssh)://[A-Za-z0-9_.@\-~:/]+\.git|git@[A-Za-z0-9_.\-]+:[A-Za-z0-9_./~\-]+\.git)$";
 
@@ -28,6 +33,18 @@ enum GitAuth {
     Basic { username: String, token: String },
     SshKey { key: String },
     SshAgent,
+}
+
+/// Without this, a server that never answers would stop SLV forever.
+#[allow(unsafe_code)]
+fn set_timeouts() {
+    static DONE: Once = Once::new();
+    // SAFETY: These are global settings, which nobody may read at the same time. Every use of the
+    // network by libgit2 is in this module, and waits for this first.
+    DONE.call_once(|| unsafe {
+        let _ = git2::opts::set_server_connect_timeout_in_milliseconds(CONNECT_TIMEOUT_MS);
+        let _ = git2::opts::set_server_timeout_in_milliseconds(SERVER_TIMEOUT_MS);
+    });
 }
 
 fn validate_git_url(url: &str, allow_file_url: bool) -> Result<(), String> {
@@ -160,7 +177,9 @@ fn validate_ssh_private_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whoever wants to use the network needs these, so this is also the place for the timeouts.
 fn callbacks(auth: &GitAuth) -> RemoteCallbacks<'static> {
+    set_timeouts();
     let auth = auth.clone();
     let mut callbacks = RemoteCallbacks::new();
     callbacks.credentials(move |_url, _username, allowed| match &auth {
@@ -375,6 +394,20 @@ pub(crate) fn push(
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_server_that_never_answers_does_not_stop_slv() {
+        callbacks(&GitAuth::None);
+        // SAFETY: Nobody changes them any more.
+        #[allow(unsafe_code)]
+        let timeouts = unsafe {
+            (
+                git2::opts::get_server_connect_timeout_in_milliseconds().unwrap(),
+                git2::opts::get_server_timeout_in_milliseconds().unwrap(),
+            )
+        };
+        assert_eq!(timeouts, (CONNECT_TIMEOUT_MS, SERVER_TIMEOUT_MS));
+    }
 
     fn test_dir(name: &str) -> std::path::PathBuf {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -312,7 +312,7 @@ fn vaults_read_and_decrypt_go_fixtures() {
     let app_file = temp.path().join("app.yaml");
     let expected = vaults["ref_vault"]["deref_preview"].as_str().unwrap();
     let preview = ref_vault.deref(app_file.to_str().unwrap(), true).unwrap();
-    assert_eq!(preview, expected);
+    assert_eq!(String::from_utf8(preview).unwrap(), expected);
     assert_eq!(
         fs::read_to_string(&app_file).unwrap(),
         vaults["ref_vault"]["ref_file_bytes"].as_str().unwrap()
@@ -439,27 +439,23 @@ fn vault_crud_and_refs_work_in_rust() {
         "app:\n  token: tok\n  nested:\n    - val\n  num: 42\n",
     )
     .unwrap();
-    let (result, conflicting, err) = ref_vault.ref_file(
-        "yaml",
-        config_file.to_str().unwrap(),
-        "app",
-        false,
-        true,
-        false,
+    let result = ref_vault
+        .ref_file(config_file.to_str().unwrap(), "app", false, true, false)
+        .unwrap();
+    assert_eq!((result.format, result.count), ("YAML", 2));
+    assert_eq!(
+        result.content,
+        "app:\n  token: '{{SLV.app.app__app__token}}'\n  nested:\n    - '{{SLV.app.app__app__nested__0}}'\n  num: 42\n"
     );
-    assert!(!conflicting);
-    err.unwrap();
-    assert!(result.contains("{{SLV.app.app__app__token}}"));
-    assert!(result.contains("app__app__nested__0"));
-    assert!(result.contains("num: 42"));
-    assert_eq!(fs::read_to_string(&config_file).unwrap(), result);
+    assert_eq!(fs::read_to_string(&config_file).unwrap(), result.content);
     assert_eq!(ref_vault.get_value("app__app__token").unwrap(), b"tok");
     let preview = ref_vault
         .deref(config_file.to_str().unwrap(), true)
         .unwrap();
-    assert!(preview.contains("token: 'tok'"));
-    assert!(preview.contains("'val'"));
-    assert!(preview.contains("num: 42"));
+    assert_eq!(
+        String::from_utf8(preview).unwrap(),
+        "app:\n  token: 'tok'\n  nested:\n    - 'val'\n  num: 42\n"
+    );
 
     // K8s secret import/update.
     let k8s_vault_path = temp.path().join("pets.slv.yaml");

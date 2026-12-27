@@ -5,7 +5,6 @@ use crate::config;
 use crate::crypto::{self, KeyType, PublicKey, SecretKey};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
 use thiserror::Error;
 
 pub const ENV_DEF_STRING_ABBREV: &str = "EDS";
@@ -108,7 +107,8 @@ impl Environment {
     }
 
     pub fn add_tags(&mut self, tags: &[String]) {
-        self.tags.extend_from_slice(tags);
+        let tags = tags.iter().map(|tag| tag.trim().to_string());
+        self.tags.extend(tags.filter(|tag| !tag.is_empty()));
     }
 
     pub fn from_def_str(env_def: &str) -> Result<Self, EnvironmentError> {
@@ -141,7 +141,7 @@ impl Environment {
     }
 
     pub fn get_self() -> Option<Self> {
-        let path = PathBuf::from(config::get_app_data_dir()).join(SELF_ENV_FILE_NAME);
+        let path = config::get_app_data_dir().ok()?.join(SELF_ENV_FILE_NAME);
         commons::read_from_yaml::<Self>(&path).ok()
     }
 
@@ -152,15 +152,15 @@ impl Environment {
         if self.env_type != USER {
             return Err(EnvironmentError::MarkingSelfNonUserEnv);
         }
-        let dir = PathBuf::from(config::get_app_data_dir());
-        std::fs::create_dir_all(&dir).map_err(|error| {
+        let dir = config::get_app_data_dir().map_err(EnvironmentError::Message)?;
+        commons::create_private_dir(&dir).map_err(|error| {
             let dir = dir.display();
             EnvironmentError::Message(format!("SLV can't store anything in {dir}: {error}"))
         })?;
         let path = dir.join(SELF_ENV_FILE_NAME);
         let value =
             serde_json::to_value(self).map_err(|e| EnvironmentError::Message(e.to_string()))?;
-        commons::write_to_yaml(&path, &value).map_err(EnvironmentError::Message)
+        commons::write_private_yaml(&path, &value).map_err(EnvironmentError::Message)
     }
 }
 

@@ -6,6 +6,7 @@ use slv_core::config;
 use slv_core::crypto::{PublicKey, SecretKey};
 use slv_core::environments::{Environment, SERVICE, USER};
 use slv_core::envproviders;
+use slv_core::notices;
 use slv_core::profiles;
 use slv_core::session;
 use slv_core::vaults::{Vault, VaultItem};
@@ -529,23 +530,6 @@ pub fn parse_yes_no(value: &str, default: bool) -> bool {
     }
 }
 
-pub fn detect_ref_type(file: &str) -> Result<String, String> {
-    let content = fs::read(file).map_err(|e| e.to_string())?;
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&content) {
-        if matches!(value, serde_json::Value::String(_)) {
-            return Ok(String::new());
-        }
-        return Ok("json".to_string());
-    }
-    if let Ok(value) = slv_core::commons::parse_yaml_value(&content) {
-        if matches!(value, serde_json::Value::String(_)) {
-            return Ok(String::new());
-        }
-        return Ok("yaml".to_string());
-    }
-    Ok(String::new())
-}
-
 pub fn expand_path(path: &str) -> String {
     let trimmed = path.trim();
     if let Some(rest) = trimmed.strip_prefix("~/")
@@ -564,7 +548,7 @@ pub fn expand_path(path: &str) -> String {
 pub struct PendingCommand {
     pub program: String,
     pub args: Vec<String>,
-    pub envs: Vec<(String, String)>,
+    pub envs: Vec<(std::ffi::OsString, std::ffi::OsString)>,
 }
 
 pub struct App {
@@ -583,6 +567,7 @@ pub struct App {
     pub splash_started: Instant,
     pub main_started: Instant,
     pub pending_command: Option<PendingCommand>,
+    unread_notices: Vec<String>,
     pub isolated: bool,
 
     pub recent: Vec<String>,
@@ -671,6 +656,7 @@ impl App {
             splash_started: Instant::now(),
             main_started: Instant::now(),
             pending_command: None,
+            unread_notices: Vec::new(),
             isolated,
             recent: Vec::new(),
             recent_file: recent_file.clone(),
@@ -728,7 +714,7 @@ impl App {
     }
 
     pub fn new() -> Self {
-        let recent_file = Some(PathBuf::from(config::get_app_data_dir()).join("tui-recent.json"));
+        let recent_file = recent::default_path();
         Self::build(recent_file, false)
     }
 
@@ -864,6 +850,12 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        self.unread_notices.extend(notices::take());
+        // One after another, and only when nothing else needs an answer.
+        if self.overlay.is_none() && !self.show_splash && !self.unread_notices.is_empty() {
+            let notice = self.unread_notices.remove(0);
+            self.show_info(format!("Please note: {notice}"));
+        }
         if self
             .revealed_at
             .is_some_and(|since| since.elapsed() > REVEAL_TIME)
@@ -1024,7 +1016,7 @@ impl App {
                     if env.binding.is_empty() {
                         String::new()
                     } else {
-                        format!(" | {} EDS", self.reveal_hint())
+                        format!(" | {} secrets", self.reveal_hint())
                     }
                 };
                 let top = match self.env_focus {
@@ -3366,10 +3358,11 @@ impl App {
         if !env.public_key.is_empty() {
             rows.push(("Public Key", env.public_key.clone()));
         }
-        if let Ok(eds) = env.to_def_str(false)
-            && !eds.is_empty()
-        {
+        if let Ok(eds) = envproviders::shareable_definition(env) {
             rows.push(("EDS", eds));
+        }
+        if !env.binding.is_empty() {
+            rows.push(("Secret Binding", env.binding.clone()));
         }
         rows
     }
@@ -3930,7 +3923,7 @@ impl App {
                 description: "Copy environment definition string to clipboard".to_string(),
                 danger: false,
                 action: Box::new(move |app| {
-                    if let Ok(eds) = env_copy.to_def_str(false) {
+                    if let Ok(eds) = envproviders::shareable_definition(&env_copy) {
                         clipboard::write(&eds);
                         app.set_message("Copied EDS");
                     }
@@ -3946,7 +3939,7 @@ impl App {
             danger: false,
             action: Box::new({
                 let env_name = env_name.clone();
-                move |app| match env_copy.to_def_str(false) {
+                move |app| match envproviders::shareable_definition(&env_copy) {
                     Ok(eds) => {
                         clipboard::write(&eds);
                         app.set_message(format!("Copied EDS for {}", env_name));
@@ -4499,6 +4492,24 @@ impl App {
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty())
             .collect();
+        // Nobody should get a new key along with an error that could have been known before.
+        let mut profile = None;
+        if self.env_wizard.add_to_profile {
+            match profiles::get_active_profile() {
+                Ok(active) if active.is_push_supported() => profile = Some(active),
+                Ok(active) => {
+                    self.show_error(format!(
+                        "Profile ({}) does not support adding environments",
+                        active.name()
+                    ));
+                    return;
+                }
+                Err(error) => {
+                    self.show_error(format!("Failed to get active profile: {error}"));
+                    return;
+                }
+            }
+        }
         let created: Result<(Environment, Option<SecretKey>), String> =
             if self.env_wizard.provider == "direct" {
                 Environment::new(
@@ -4534,27 +4545,17 @@ impl App {
                     return;
                 }
                 let secret_key_str = secret_key.map(|sk| sk.to_slv_string());
-                if self.env_wizard.add_to_profile {
-                    let mut profile = match profiles::get_active_profile() {
-                        Ok(profile) => profile,
-                        Err(error) => {
-                            self.show_error(format!("Failed to get active profile: {error}"));
-                            return;
-                        }
-                    };
-                    if !profile.is_push_supported() {
-                        self.show_error(format!(
-                            "Profile ({}) does not support adding environments",
-                            profile.name()
-                        ));
-                        return;
-                    }
-                    if let Err(error) = profile.put_env(env.clone()) {
-                        self.show_error(format!("Failed to add environment to profile: {error}"));
-                        return;
-                    }
+                // It exists in any case, so the result has to be shown.
+                if let Some(mut profile) = profile
+                    && let Err(error) = profile.put_env(env.clone())
+                {
+                    self.env_wizard.add_to_profile = false;
+                    self.show_error(format!(
+                        "The environment was created, but not added to the profile {}: {error}\n\nYou can add it later with its EDS.",
+                        profile.name()
+                    ));
                 }
-                if let Some(eds) = env.to_def_str(false).ok()
+                if let Ok(eds) = envproviders::shareable_definition(&env)
                     && !self.isolated
                 {
                     clipboard::write(&eds);
@@ -4640,7 +4641,7 @@ impl App {
             rows.push(("Tags".to_string(), env.tags.join(", ")));
         }
         rows.push(("Public Key".to_string(), env.public_key.clone()));
-        if let Ok(eds) = env.to_def_str(false) {
+        if let Ok(eds) = envproviders::shareable_definition(env) {
             rows.push(("EDS".to_string(), eds));
         }
         if !env.binding.is_empty() {
@@ -5074,13 +5075,8 @@ impl App {
 
     pub fn set_share_with_k8s(&mut self, checked: bool) {
         if checked {
-            let namespace = session::get_k8s_namespace();
-            let namespace = if namespace.is_empty() {
-                config::APP_NAME_LOWERCASE.to_string()
-            } else {
-                namespace
-            };
-            match session::get_public_key_from_k8s_preferred(&namespace, true) {
+            let namespace = session::get_cluster_namespace();
+            match session::get_cluster_public_key(true) {
                 Ok(public_key_str) => {
                     match PublicKey::from_string(&public_key_str) {
                         Ok(_) => {
@@ -5115,7 +5111,7 @@ impl App {
                     }
                 }
                 Err(error) => {
-                    self.show_error(format!("Failed to get K8s environment: no public key found in K8s namespace '{namespace}': {error}"));
+                    self.show_error(format!("Failed to get K8s environment: {error}"));
                 }
             }
         } else if let Some(form) = self.vault_form.as_mut() {
@@ -5261,7 +5257,11 @@ impl App {
                     .unwrap_or(config::RUST_VERSION)
                     .to_string(),
             ),
-            ("App Data Dir".to_string(), config::get_app_data_dir()),
+            (
+                "App Data Dir".to_string(),
+                config::get_app_data_dir()
+                    .map_or_else(|_| "-".into(), |dir| dir.display().to_string()),
+            ),
             (
                 "Profiles".to_string(),
                 format!("{profile_count} (active: {active_display})"),
@@ -5292,7 +5292,7 @@ impl App {
 pub fn env_value<'a>(env: &Environment, label: &str, value: &'a str, revealed: bool) -> &'a str {
     let secret = match label {
         "Secret Key" | "Secret Binding" => true,
-        "EDS" => !env.binding.is_empty(),
+        "EDS" => envproviders::has_shareable_binding(env),
         _ => false,
     };
     if secret && !revealed {
@@ -5303,7 +5303,7 @@ pub fn env_value<'a>(env: &Environment, label: &str, value: &'a str, revealed: b
 }
 
 pub fn format_env_details(env: &Environment, revealed: bool) -> String {
-    let eds = env.to_def_str(false);
+    let eds = envproviders::shareable_definition(env);
     let mut out = String::new();
     out.push_str(&format!(
         "Name: {}\n",
@@ -5366,7 +5366,7 @@ pub fn context_help(page: Page) -> (&'static str, &'static str) {
         ),
         Page::Environments => (
             "Environments Help",
-            "Environments\n\n↑/↓            Navigate results / fields\nEnter          View environment details (and Enter again to edit a field)\na              New environment wizard\ne              Edit selected environment (Name / Email / Tags)\nd              Delete selected environment from active profile\nx              Show / hide an EDS that holds a secret binding\nc              Copy selected field / public key\n/              Focus search (name, email, tag, public key or EDS)\nr              Refresh list\nm              Actions (copy EDS, delete, root, self, K8s)\nTab            Switch panels / search\nBackspace/Esc  Back from details or EDS view\nEsc or q       Back to main menu",
+            "Environments\n\n↑/↓            Navigate results / fields\nEnter          View environment details (and Enter again to edit a field)\na              New environment wizard\ne              Edit selected environment (Name / Email / Tags)\nd              Delete selected environment from active profile\nx              Show / hide the secret binding\nc              Copy selected field / public key\n/              Focus search (name, email, tag, public key or EDS)\nr              Refresh list\nm              Actions (copy EDS, delete, root, self, K8s)\nTab            Switch panels / search\nBackspace/Esc  Back from details or EDS view\nEsc or q       Back to main menu",
         ),
         Page::NewEnvironment => (
             "New Environment Help",
@@ -5444,7 +5444,7 @@ Environments:
 - e: Edit selected environment (Name / Email / Tags)
 - d: Delete selected environment from active profile
 - c: Copy selected field / environment value / public key
-- x: Show / hide an EDS that holds a secret binding
+- x: Show / hide the secret binding
 - /: Focus search (name, email, tag, public key or SLV_EDS_)
 - r: Refresh      m: Environment actions
 - Actions menu: copy EDS, delete, set root, register self, show root/self/K8s

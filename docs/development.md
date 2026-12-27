@@ -6,11 +6,12 @@ SLV is implemented as a single Rust workspace at the repository root.
 
 - `crates/slv-core` — formats, crypto, vaults, environments, profiles, keystore, session, cloud KMS.
 - `crates/slv-cli` — CLI command tree and formatting.
-- `crates/slv-api` — deferred hidden `slv web` HTTP API placeholder (returns an explicit not-implemented error).
+- `crates/slv-api` — a place for the hidden `slv web`, which doesn't exist yet and only says so.
 - `crates/slv-tui` — interactive TUI.
 - `crates/slv-k8s` — Kubernetes operator, job, webhook, and certificate rotation.
 - `crates/slv-sharedlib` — native C ABI `cdylib`.
-- `crates/slv-app` — single `slv` binary with `SLV_MODE` dispatch.
+- `crates/slv-app` — single `slv` binary with `SLV_MODE` dispatch. Its tests run this binary and check
+  what scripts rely on: options, output, exit codes, and what happens to files.
 - `crates/slv-testkit` — test normalization helpers.
 - `xtask` — repository automation (`cargo xtask ...`).
 - `charts/slv` — single Helm chart supporting `operator`, `job`, and `cronjob` modes.
@@ -63,9 +64,6 @@ python3 tests/k8s/operator_e2e.py path/to/static/linux/slv
 On macOS, build the Linux binary with `cargo zigbuild --target
 aarch64-unknown-linux-musl -p slv-app`, and add `--slv target/debug/slv` for the
 command that runs on your computer.
-
-The hidden experimental `slv web` REST API remains a deferred gap in
-`crates/slv-api`.
 
 ## Website
 

@@ -1,6 +1,7 @@
 //! Clipboard and recent-vault persistence helpers.
 
 use base64::Engine;
+use slv_core::commons;
 use slv_core::config;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
@@ -84,8 +85,8 @@ pub mod recent {
     use super::*;
     pub const MAX_RECENT: usize = 5;
 
-    fn default_path() -> PathBuf {
-        PathBuf::from(config::get_app_data_dir()).join("tui-recent.json")
+    pub fn default_path() -> Option<PathBuf> {
+        Some(config::get_app_data_dir().ok()?.join("tui-recent.json"))
     }
 
     pub fn load_from(path: &Path) -> Vec<String> {
@@ -118,10 +119,6 @@ pub mod recent {
         out
     }
 
-    pub fn load() -> Vec<String> {
-        load_from(&default_path())
-    }
-
     pub fn add_to(path: &Path, vault_path: &str) {
         let trimmed = vault_path.trim();
         if trimmed.is_empty() {
@@ -145,13 +142,9 @@ pub mod recent {
         let body = serde_json::json!({ "recent": next });
         if let Ok(text) = serde_json::to_string_pretty(&body) {
             if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
+                let _ = commons::create_private_dir(parent);
             }
-            let _ = fs::write(path, text);
+            let _ = commons::write_private(path, text);
         }
-    }
-
-    pub fn add(vault_path: &str) {
-        add_to(&default_path(), vault_path);
     }
 }
