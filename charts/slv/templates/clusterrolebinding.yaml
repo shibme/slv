@@ -13,7 +13,21 @@ roleRef:
 {{- if eq .Values.mode "operator" }}
 {{- $webhook := .Values.operator.webhook }}
 {{- $certManagement := and $webhook.enabled (not $webhook.disableAutomaticCertManagement) }}
-{{- if or $certManagement (gt (int .Values.operator.replicas) 1) }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: slv-leader-election
+  namespace: {{ .Release.Namespace }}
+subjects:
+- kind: ServiceAccount
+  name: {{ .Values.serviceAccount.name }}
+  namespace: {{ .Release.Namespace }}
+roleRef:
+  kind: Role
+  name: slv-leader-election
+  apiGroup: rbac.authorization.k8s.io
+{{- if $certManagement }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding

@@ -52,13 +52,15 @@ grep -Eq 'schedule: "0 \* \* \* \*"' "$TMP/cronjob.yaml"
 absent "^kind: Job$" "$TMP/cronjob.yaml"
 absent "^kind: Deployment$" "$TMP/cronjob.yaml"
 
-# With leader election enabled the lease rules must exist even when automatic
-# certificate management is disabled, and include the patch verb.
-helm template slv "$CHART" \
-  --set operator.replicas=2 \
+# Replicas always elect a leader, and are allowed to, whatever else is turned off.
+helm template slv "$CHART" --namespace vaults \
   --set operator.webhook.disableAutomaticCertManagement=true > "$TMP/operator-leader.yaml"
-grep -q "coordination.k8s.io" "$TMP/operator-leader.yaml"
-grep -q "patch" "$TMP/operator-leader.yaml"
+grep -q -- "--leader-elect=true" "$TMP/operator-leader.yaml"
+grep -q 'resourceNames: \["736c7673.slv.sh"\]' "$TMP/operator-leader.yaml"
+grep -A3 "^kind: Role$" "$TMP/operator-leader.yaml" | grep -q "namespace: vaults"
+grep -A3 "^kind: RoleBinding$" "$TMP/operator-leader.yaml" | grep -q "namespace: vaults"
+absent "slv-webhook-clusterrole" "$TMP/operator-leader.yaml"
+absent "slv-leader-election" "$TMP/job.yaml"
 grep -q 'name: SLV_MODE' "$TMP/operator-leader.yaml"
 grep -q 'value: "k8s_operator"' "$TMP/operator-leader.yaml"
 grep -q "SLV_DISABLE_CERT_ROTATION" "$TMP/operator-leader.yaml"

@@ -9,29 +9,25 @@ mod certs;
 mod leader;
 mod operator;
 mod reconcile;
+mod server;
 #[cfg(test)]
 mod testing;
 mod webhook;
 
-use http_body_util::Full;
-use hyper::body::{Bytes, Incoming};
-use hyper::service::service_fn;
-use hyper::{Request, Response, StatusCode};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as HttpBuilder;
+use hyper::StatusCode;
 use kube::api::{Api, DynamicObject, ListParams, PartialObjectMeta};
 use kube::{Client, ResourceExt};
 use leader::LeaderElector;
 use operator::Operator;
 use reconcile::{OwnSecrets, Vaults, explain, vault_resource};
+use server::{Answer, Handler, Limits, response};
 use slv_core::config;
 use slv_core::crypto::SecretKey;
 use slv_core::session::{self, SessionError};
-use std::convert::Infallible;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 #[derive(Debug, Clone)]
@@ -175,123 +171,33 @@ impl OperatorMetrics {
     }
 }
 
-fn response_with_body(
-    status: StatusCode,
-    content_type: &'static str,
-    body: String,
-) -> Response<Full<Bytes>> {
-    let len = body.len();
-    Response::builder()
-        .status(status)
-        .header("content-type", content_type)
-        .header("content-length", len.to_string())
-        .body(Full::new(Bytes::from(body)))
-        .expect("valid HTTP response")
-}
+const PLAIN_TEXT: &str = "text/plain; charset=utf-8";
 
-fn health_response(path: &str, ready: bool) -> Response<Full<Bytes>> {
+fn health_response(path: &str, ready: bool) -> Answer {
     match path {
-        "/healthz" => response_with_body(
-            StatusCode::OK,
-            "text/plain; charset=utf-8",
-            "ok".to_string(),
-        ),
-        "/readyz" if ready => response_with_body(
-            StatusCode::OK,
-            "text/plain; charset=utf-8",
-            "ok".to_string(),
-        ),
-        "/readyz" => response_with_body(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "text/plain; charset=utf-8",
-            "not ready\n".to_string(),
-        ),
-        _ => response_with_body(
-            StatusCode::NOT_FOUND,
-            "text/plain; charset=utf-8",
-            "404 page not found\n".to_string(),
-        ),
+        "/healthz" => response(StatusCode::OK, PLAIN_TEXT, "ok"),
+        "/readyz" if ready => response(StatusCode::OK, PLAIN_TEXT, "ok"),
+        "/readyz" => response(StatusCode::SERVICE_UNAVAILABLE, PLAIN_TEXT, "not ready\n"),
+        _ => response(StatusCode::NOT_FOUND, PLAIN_TEXT, "404 page not found\n"),
     }
 }
 
-fn metrics_response(path: &str, metrics: &OperatorMetrics) -> Response<Full<Bytes>> {
+fn metrics_response(path: &str, metrics: &OperatorMetrics) -> Answer {
     match path {
-        "/metrics" => response_with_body(
-            StatusCode::OK,
-            "text/plain; version=0.0.4; charset=utf-8",
-            metrics.render(),
-        ),
-        _ => response_with_body(
-            StatusCode::NOT_FOUND,
-            "text/plain; charset=utf-8",
-            "404 page not found\n".to_string(),
-        ),
-    }
-}
-
-type HttpResponseFactory = Arc<dyn Fn(&str) -> Response<Full<Bytes>> + Send + Sync>;
-
-/// The next connection. If somebody hangs up at once, that is no reason to end the server.
-async fn accept(listener: &TcpListener) -> Result<TcpStream, String> {
-    use std::io::ErrorKind::{ConnectionAborted, ConnectionReset};
-    loop {
-        match listener.accept().await {
-            Ok((stream, _)) => return Ok(stream),
-            Err(error) if matches!(error.kind(), ConnectionAborted | ConnectionReset) => {}
-            Err(error) => return Err(error.to_string()),
+        "/metrics" => {
+            let content_type = "text/plain; version=0.0.4; charset=utf-8";
+            response(StatusCode::OK, content_type, metrics.render())
         }
+        _ => response(StatusCode::NOT_FOUND, PLAIN_TEXT, "404 page not found\n"),
     }
 }
 
-async fn serve_http(listener: TcpListener, factory: HttpResponseFactory) -> Result<(), String> {
-    loop {
-        let stream = accept(&listener).await?;
-        let factory = factory.clone();
-        tokio::spawn(async move {
-            let service = service_fn(move |request: Request<Incoming>| {
-                let response = factory(request.uri().path());
-                async move { Ok::<_, Infallible>(response) }
-            });
-            if let Err(error) = HttpBuilder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(stream), service)
-                .await
-            {
-                eprintln!("HTTP connection error: {error}");
-            }
-        });
-    }
-}
-
-async fn serve_https(
-    listener: TcpListener,
-    tls_config: Arc<rustls::ServerConfig>,
-    factory: HttpResponseFactory,
-) -> Result<(), String> {
-    let acceptor = tokio_rustls::TlsAcceptor::from(tls_config);
-    loop {
-        let stream = accept(&listener).await?;
-        let acceptor = acceptor.clone();
-        let factory = factory.clone();
-        tokio::spawn(async move {
-            let tls_stream = match acceptor.accept(stream).await {
-                Ok(stream) => stream,
-                Err(error) => {
-                    eprintln!("HTTPS handshake error: {error}");
-                    return;
-                }
-            };
-            let service = service_fn(move |request: Request<Incoming>| {
-                let response = factory(request.uri().path());
-                async move { Ok::<_, Infallible>(response) }
-            });
-            if let Err(error) = HttpBuilder::new(TokioExecutor::new())
-                .serve_connection(TokioIo::new(tls_stream), service)
-                .await
-            {
-                eprintln!("HTTPS connection error: {error}");
-            }
-        });
-    }
+/// Answers by the path alone.
+fn by_path(answer: impl Fn(&str) -> Answer + Send + Sync + 'static) -> Handler {
+    Arc::new(move |request| {
+        let answer = answer(request.uri().path());
+        Box::pin(std::future::ready(answer))
+    })
 }
 
 async fn bind_http_listener(address: &str) -> Result<TcpListener, String> {
@@ -366,7 +272,11 @@ async fn write_all_secrets(key: &SecretKey) -> anyhow::Result<()> {
     let namespace = session::get_k8s_namespace();
     let vaults = Vaults {
         client: client.clone(),
-        own_secrets: OwnSecrets::new(&namespace, [session::get_k8s_secret_name()]),
+        // There can also be an operator in the same namespace.
+        own_secrets: OwnSecrets::new(
+            &namespace,
+            [session::get_k8s_secret_name(), certs::secret_name()],
+        ),
         owned: false,
     };
     let all: Api<PartialObjectMeta<DynamicObject>> = Api::all_with(client, &vault_resource());
@@ -408,6 +318,8 @@ pub fn run_operator() -> anyhow::Result<()> {
 /// Requests can still arrive for a moment, until Kubernetes has told everybody that this replica
 /// is gone. Nobody could change a vault if they weren't answered.
 const ANSWER_AFTER_STOP: Duration = Duration::from_secs(5);
+/// Much longer than the leader needs to make a certificate
+const WAIT_FOR_LEADER: Duration = Duration::from_secs(10);
 
 async fn operate(flags: OperatorConfig, key: SecretKey) -> anyhow::Result<()> {
     let stopping = stop_signal()?;
@@ -434,6 +346,7 @@ async fn operate(flags: OperatorConfig, key: SecretKey) -> anyhow::Result<()> {
     start_http_servers(&flags, &metrics, certificate.clone(), &failed)
         .await
         .map_err(anyhow::Error::msg)?;
+    let first_certificate = certificate.clone().filter(|_| rotates_certificates);
     if let Some(certificate) = certificate {
         let listener = webhook::bind_listener().map_err(anyhow::Error::msg)?;
         let server = webhook::serve_webhook(listener, certificate, own_secrets.clone());
@@ -474,8 +387,16 @@ async fn operate(flags: OperatorConfig, key: SecretKey) -> anyhow::Result<()> {
             }
         }
     };
+    let begin = async {
+        if let Some(certificate) = first_certificate {
+            let begin = certificates.begin_without_leader(certificate, WAIT_FOR_LEADER);
+            begin.await;
+        }
+        std::future::pending::<()>().await;
+    };
     tokio::select! {
         () = work => {}
+        () = begin => {}
         Some(error) = failure.recv() => anyhow::bail!(error),
     }
     anyhow::ensure!(*stopping.borrow(), "the watch for vaults has ended");
@@ -493,42 +414,36 @@ async fn start_http_servers(
     certificate: Option<certs::Certificate>,
     failed: &mpsc::UnboundedSender<String>,
 ) -> Result<(), String> {
-    if flags.health_probe_bind_address != "0" {
-        let listener = bind_http_listener(&flags.health_probe_bind_address).await?;
+    let start = |name, listener, certificate, handler| {
         let failed = failed.clone();
-        let ready = move || certificate.as_ref().is_none_or(|c| c.borrow().is_some());
-        let factory: HttpResponseFactory = Arc::new(move |path| health_response(path, ready()));
         tokio::spawn(async move {
-            if let Err(error) = serve_http(listener, factory).await {
-                let _ = failed.send(format!("health probe server failed: {error}"));
+            let limits = Limits::default();
+            if let Err(error) = server::serve(name, listener, certificate, limits, handler).await {
+                let _ = failed.send(format!("{name} server failed: {error}"));
             }
         });
+    };
+    if flags.health_probe_bind_address != "0" {
+        let listener = bind_http_listener(&flags.health_probe_bind_address).await?;
+        let ready = move || certificate.as_ref().is_none_or(|c| c.borrow().is_some());
+        let handler = by_path(move |path| health_response(path, ready()));
+        start("health probe", listener, None, handler);
     }
     if flags.metrics_bind_address != "0" {
         let listener = bind_http_listener(&flags.metrics_bind_address).await?;
-        let (metrics, failed) = (metrics.clone(), failed.clone());
-        let factory: HttpResponseFactory = Arc::new(move |path| metrics_response(path, &metrics));
-        let tls_config = match flags.metrics_secure {
+        let metrics = metrics.clone();
+        let handler = by_path(move |path| metrics_response(path, &metrics));
+        let certificate = match flags.metrics_secure {
             true => {
                 let year = Duration::from_secs(365 * 24 * 3600);
                 let material = certs::generate("localhost", "slv-metrics", "slv", year, year)?;
-                Some(Arc::new(certs::tls_server_config(
-                    &material.cert_pem,
-                    &material.key_pem,
-                    flags.enable_http2,
-                )?))
+                let (cert, key) = (&material.cert_pem, &material.key_pem);
+                let config = certs::tls_server_config(cert, key, flags.enable_http2)?;
+                Some(watch::channel(Some(Arc::new(config))).1)
             }
             false => None,
         };
-        tokio::spawn(async move {
-            let result = match tls_config {
-                Some(tls_config) => serve_https(listener, tls_config, factory).await,
-                None => serve_http(listener, factory).await,
-            };
-            if let Err(error) = result {
-                let _ = failed.send(format!("metrics server failed: {error}"));
-            }
-        });
+        start("metrics", listener, certificate, handler);
     }
     Ok(())
 }

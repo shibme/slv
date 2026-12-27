@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import http.client
 import json
 import os
 import pathlib
@@ -19,6 +20,8 @@ import pty
 import re
 import select
 import shutil
+import socket
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -535,10 +538,60 @@ def a_vault_can_be_deleted_even_if_it_cannot_be_opened_any_more() -> None:
 # ---------------------------------------------------------------- other ways to run it
 
 
+def leader() -> str:
+    """The pod that leads. What comes behind its name was a number up to v0.28.0."""
+    holder = get("lease", "736c7673.slv.sh", "slv")["spec"]["holderIdentity"]
+    return re.split(r"_|-(?=\d+$)", holder)[0]
+
+
+@contextlib.contextmanager
+def forwarded(pod: str, port: int) -> Iterator[int]:
+    """A port on this computer that leads to one of a pod. For the pod, all of that is a single client."""
+    command = ("kubectl", "port-forward", "-n", "slv", f"pod/{pod}", f":{port}")
+    kubeconfig = {**os.environ, "KUBECONFIG": str(WORK / "kubeconfig")}
+    quiet = subprocess.DEVNULL
+    process = subprocess.Popen(command, env=kubeconfig, stdout=subprocess.PIPE, stderr=quiet, text=True)
+    try:
+        yield int(re.search(r"127\.0\.0\.1:(\d+)", process.stdout.readline())[1])
+    finally:
+        process.terminate()
+        process.wait()
+
+
+def answer_to_a_huge_request(port: int) -> int | None:
+    trust_all = ssl._create_unverified_context()
+    client = http.client.HTTPSConnection("127.0.0.1", port, context=trust_all, timeout=20)
+    with contextlib.closing(client), contextlib.suppress(OSError):
+        client.putrequest("POST", "/validate")
+        client.putheader("Content-Length", str(8 * 1024 * 1024))
+        client.endheaders()
+        return client.getresponse().status
+    return None
+
+
+@case
+def nobody_can_keep_the_check_busy() -> None:
+    install()
+    pod = pods()[0]
+    with somebody_changes_a_vault():
+        # More connections than one client may have, and none of them ever says anything.
+        with forwarded(pod, 9443) as port:
+            silent = [socket.create_connection(("127.0.0.1", port)) for _ in range(300)]
+            time.sleep(6)
+            for connection in silent:
+                connection.close()
+        # More than a vault can ever have. The connections above take a moment to go away, and until
+        # then, there is no place for another one.
+        with forwarded(pod, 9443) as port:
+            eventually("a request is refused for its size", lambda: answer_to_a_huge_request(port) == 413)
+    assert pods() == [pod], "the operator has to survive that"
+    restarts = get("pod", pod, "slv")["status"]["containerStatuses"][0]["restartCount"]
+    assert restarts == 0
+
+
 @case
 def replicas_take_turns() -> None:
     install(operator={"replicas": 2})
-    leader = lambda: get("lease", "736c7673.slv.sh", "slv")["spec"]["holderIdentity"].rsplit("-", 1)[0]
     is_new = lambda old: leader() not in ("", old)
     with somebody_changes_a_vault():
         old = eventually("there is a leader", leader)
@@ -641,6 +694,9 @@ def a_certificate_of_your_own() -> None:
     kubectl("patch", "validatingwebhookconfiguration", config, "--type=json", "-p", json.dumps(patch))
     it_can_be_reached()
     Vault("own-certificate", {"A": "1"}).apply().becomes({"A": "1"})
+    # And back. The leader has no use for a certificate from SLV, so the new pod has to make it.
+    install()
+    Vault("own-certificate", {"A": "2"}).apply().becomes({"A": "2"})
 
 
 @case
@@ -653,6 +709,22 @@ def a_binding_instead_of_a_key() -> None:
     kubectl("create", "secret", "generic", "binding", "-n", "slv", f"--from-literal=SecretBinding={KEYS['bound'][1]}")
     install(k8sSecret="binding", env=env)
     Vault("bound", {"A": "2"}, readers=("bound",)).apply().becomes({"A": "2"})
+
+
+@case
+def a_replica_can_be_added_by_hand() -> None:
+    """The last one with an operator, because the number belongs to `kubectl` from now on. Helm would
+    refuse to change it."""
+    install()
+    kubectl("scale", "deploy/slv-operator", "-n", "slv", "--replicas=2")
+    settled(2)
+    led = [pod for pod in pods() if "acquired leadership" in log(pod)]
+    assert led == [leader()], f"{led} instead of {leader()}"
+    Vault("by-hand", {"A": "1"}).apply().becomes({"A": "1"})
+    assert times("Created secret: web/by-hand") == 1
+    kubectl("scale", "deploy/slv-operator", "-n", "slv", "--replicas=1")
+    settled()
+    Vault("by-hand", {"A": "2"}).apply().becomes({"A": "2"})
 
 
 @case

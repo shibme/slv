@@ -1,22 +1,27 @@
-//! Validating admission webhook HTTPS server.
+//! Checks every vault before Kubernetes accepts it.
 
 use crate::certs::Certificate;
 use crate::reconcile::OwnSecrets;
-use http_body_util::{BodyExt, Full};
-use hyper::body::{Bytes, Incoming};
-use hyper::service::service_fn;
-use hyper::{Request, Response};
-use hyper_util::rt::{TokioExecutor, TokioIo};
-use hyper_util::server::conn::auto::Builder as HttpBuilder;
+use crate::server::{self, Answer, BodyReader, Handler, Limits, response};
+use hyper::StatusCode;
+use hyper::body::Incoming;
 use kube::api::DynamicObject;
 use serde_json::{Value, json};
 use slv_core::crypto::SecretKey;
 use slv_core::session;
 use slv_core::vaults::Vault;
-use std::convert::Infallible;
 use std::sync::Arc;
-use tokio::net::{TcpListener, TcpStream};
-use tokio_rustls::TlsAcceptor;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+/// Kubernetes doesn't wait any longer for an answer.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// A vault can have 3 MB at most, and comes along with the one that it replaces.
+const MAX_REQUEST: usize = 7 * 1024 * 1024;
+const LARGE_REQUESTS: usize = 4;
+/// Checks at the same time. They only wait for the processor, so more of them would be of no use.
+const PARALLEL_CHECKS: usize = 4;
 
 pub fn validate_slv_object(object: &Value, secret_key: &SecretKey) -> Result<(), String> {
     let mut vault = Vault::from_value(object).map_err(|e| e.to_string())?;
@@ -57,42 +62,47 @@ fn admission_response(review: &Value, own_secrets: &OwnSecrets) -> Value {
     })
 }
 
-async fn handle_admission_request(
-    request: Request<Incoming>,
-    own_secrets: Arc<OwnSecrets>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
-    let collected = match request.into_body().collect().await {
-        Ok(body) => body.to_bytes(),
-        Err(error) => {
-            eprintln!("webhook request body error: {error}");
-            Bytes::new()
-        }
-    };
-    let review: Value = serde_json::from_slice(&collected).unwrap_or(Value::Null);
-    let response = admission_response(&review, &own_secrets);
-    let body = serde_json::to_vec(&response).unwrap_or_else(|_| b"{}".to_vec());
-    let response = Response::builder()
-        .status(200)
-        .header("content-type", "application/json")
-        .header("content-length", body.len().to_string())
-        .body(Full::new(Bytes::from(body)))
-        .expect("valid response");
-    Ok(response)
+struct Checker {
+    own_secrets: OwnSecrets,
+    bodies: BodyReader,
+    checks: Arc<Semaphore>,
 }
 
-async fn handle_connection(
-    stream: TcpStream,
-    acceptor: TlsAcceptor,
-    own_secrets: Arc<OwnSecrets>,
-) -> Result<(), String> {
-    let tls_stream = acceptor.accept(stream).await.map_err(|e| e.to_string())?;
-    HttpBuilder::new(TokioExecutor::new())
-        .serve_connection(
-            TokioIo::new(tls_stream),
-            service_fn(move |request| handle_admission_request(request, own_secrets.clone())),
-        )
-        .await
-        .map_err(|e| e.to_string())
+impl Checker {
+    async fn answer(self: Arc<Self>, body: Incoming) -> Result<Answer, StatusCode> {
+        let content = self.bodies.read(body).await?;
+        let checks = self.checks.clone().acquire_owned().await;
+        // This takes a while for a vault with many values, and others want an answer too.
+        let check = tokio::task::spawn_blocking(move || {
+            let _permit = checks;
+            let review = serde_json::from_slice(&content.bytes);
+            review.map(|review| admission_response(&review, &self.own_secrets).to_string())
+        });
+        match check.await {
+            Ok(Ok(review)) => Ok(response(StatusCode::OK, "application/json", review)),
+            Ok(Err(_)) => Err(StatusCode::BAD_REQUEST),
+            Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    }
+}
+
+fn handler(own_secrets: OwnSecrets) -> Handler {
+    let checker = Arc::new(Checker {
+        own_secrets,
+        bodies: BodyReader::new(MAX_REQUEST, LARGE_REQUESTS),
+        checks: Arc::new(Semaphore::new(PARALLEL_CHECKS)),
+    });
+    Arc::new(move |request| {
+        let answer = checker.clone().answer(request.into_body());
+        Box::pin(async move {
+            let answer = tokio::time::timeout(REQUEST_TIMEOUT, answer).await;
+            let answer = answer.unwrap_or(Err(StatusCode::REQUEST_TIMEOUT));
+            answer.unwrap_or_else(|status| {
+                eprintln!("webhook request: {status}");
+                response(status, "text/plain; charset=utf-8", format!("{status}\n"))
+            })
+        })
+    })
 }
 
 pub fn bind_listener() -> Result<TcpListener, String> {
@@ -109,20 +119,9 @@ pub(crate) async fn serve_webhook(
     certificate: Certificate,
     own_secrets: OwnSecrets,
 ) -> Result<(), String> {
-    let own_secrets = Arc::new(own_secrets);
-    loop {
-        let stream = crate::accept(&listener).await?;
-        let Some(config) = certificate.borrow().clone() else {
-            continue;
-        };
-        let own_secrets = own_secrets.clone();
-        tokio::spawn(async move {
-            let acceptor = TlsAcceptor::from(config);
-            if let Err(error) = handle_connection(stream, acceptor, own_secrets).await {
-                eprintln!("webhook request error: {error}");
-            }
-        });
-    }
+    let handler = handler(own_secrets);
+    let limits = Limits::default();
+    server::serve("webhook", listener, Some(certificate), limits, handler).await
 }
 
 #[cfg(test)]
@@ -249,6 +248,16 @@ mod tests {
         let response = admission_request(&client, addr.port()).await.unwrap();
         assert_eq!(response["response"]["allowed"], true);
         assert_eq!(response["response"]["uid"], "abc");
+        for (body, status) in [
+            ("no review".to_string(), 400),
+            ("x".repeat(MAX_REQUEST + 1), 413),
+        ] {
+            let url = format!("https://localhost:{}/validate", addr.port());
+            // The connection may be gone before all of a large request was sent.
+            if let Ok(response) = client.post(url).body(body).send().await {
+                assert_eq!(response.status().as_u16(), status);
+            }
+        }
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }

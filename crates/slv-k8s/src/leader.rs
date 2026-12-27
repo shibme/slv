@@ -6,6 +6,7 @@ use chrono::{SecondsFormat, Utc};
 use kube::Client;
 use kube::api::{Api, ApiResource, DynamicObject, Patch, PatchParams, PostParams};
 use serde_json::{Value, json};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::time::Duration;
 use tokio::time::{Instant, sleep, timeout};
 
@@ -28,12 +29,7 @@ pub struct LeaderElector {
 
 impl LeaderElector {
     pub fn new(client: &Client, namespace: &str) -> Self {
-        let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
-        Self::with_identity(
-            client,
-            namespace,
-            format!("{hostname}-{}", std::process::id()),
-        )
+        Self::with_identity(client, namespace, new_identity())
     }
 
     fn with_identity(client: &Client, namespace: &str, identity: String) -> Self {
@@ -181,6 +177,13 @@ impl LeaderElector {
     }
 }
 
+/// A name for this replica. It must be different for each of them, even if two have the same host.
+fn new_identity() -> String {
+    let hostname = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown".to_string());
+    let random = RandomState::new().build_hasher().finish();
+    format!("{hostname}_{random:016x}")
+}
+
 fn holder(lease: &DynamicObject) -> &str {
     lease.data["spec"]["holderIdentity"]
         .as_str()
@@ -287,6 +290,11 @@ mod tests {
         );
         sleep(Duration::from_millis(500)).await;
         assert_eq!(elector.try_to_hold().await, Ok(true));
+    }
+
+    #[test]
+    fn every_replica_has_a_name_of_its_own() {
+        assert_ne!(new_identity(), new_identity());
     }
 
     #[tokio::test]

@@ -30,7 +30,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::time::Duration;
 use time::OffsetDateTime;
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::Instant;
 
 pub const CA_CERT_KEY: &str = "ca.crt";
@@ -210,40 +210,11 @@ fn ca_bundle(current: &str, ca_pem: &str, keep_previous: bool) -> String {
         .collect()
 }
 
-async fn patch_webhook_ca_bundle(
-    client: &Client,
-    vwh_name: &str,
-    ca_pem: &str,
-    keep_previous: bool,
-) -> Result<(), String> {
-    let api = webhook_config_api(client);
-    let Some(mut config) = api.get_opt(vwh_name).await.map_err(|e| explain(&e))? else {
-        return Ok(());
-    };
-    let Some(webhooks) = config.data["webhooks"].as_array_mut() else {
-        return Ok(());
-    };
-    let base64 = base64::engine::general_purpose::STANDARD;
-    let mut changed = false;
-    for webhook in webhooks {
-        let client_config = &mut webhook["clientConfig"];
-        let current = client_config["caBundle"].as_str().unwrap_or_default();
-        let current = String::from_utf8(base64.decode(current).unwrap_or_default());
-        let current = current.unwrap_or_default();
-        let bundle = ca_bundle(&current, ca_pem, keep_previous);
-        if bundle != current {
-            client_config["caBundle"] = Value::String(base64.encode(bundle));
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(());
-    }
-    let patch = Patch::Merge(json!({"webhooks": config.data["webhooks"]}));
-    api.patch(vwh_name, &PatchParams::default(), &patch)
-        .await
-        .map(|_| ())
-        .map_err(|e| explain(&e))
+/// True if a webhook in the configuration is for another service than ours, which has its own
+/// authority.
+fn is_for_another_service(client_config: &Value, namespace: &str, service: &str) -> bool {
+    let other = &client_config["service"];
+    other.is_object() && (other["name"] != service || other["namespace"] != namespace)
 }
 
 fn expires_before_lookahead(pem: &str, now: DateTime<Utc>, lookahead: Duration) -> bool {
@@ -333,6 +304,11 @@ pub(crate) fn from_files(cert_dir: &str, enable_http2: bool) -> Certificate {
     certificate
 }
 
+/// The secret that has the certificate for the check of vaults.
+pub(crate) fn secret_name() -> String {
+    env_or_default("SLV_WEBHOOK_SECRET_NAME", "slv-webhook-server-cert")
+}
+
 /// The certificate for the check of vaults, and all about its renewal.
 pub(crate) struct Rotation {
     client: Client,
@@ -340,6 +316,7 @@ pub(crate) struct Rotation {
     pub(crate) secret_name: String,
     pub(crate) cert_dir: String,
     webhook_config_name: String,
+    service: String,
     dns_name: String,
     ca_name: String,
     ca_org: String,
@@ -349,6 +326,8 @@ pub(crate) struct Rotation {
     check_frequency: Duration,
     /// Somebody has deleted the certificate.
     missing: Arc<Notify>,
+    /// Only one certificate is made at a time.
+    working: Mutex<()>,
 }
 
 impl Rotation {
@@ -360,13 +339,14 @@ impl Rotation {
         Self {
             client: client.clone(),
             namespace: namespace.to_string(),
-            secret_name: text("SLV_WEBHOOK_SECRET_NAME", "slv-webhook-server-cert"),
+            secret_name: secret_name(),
             cert_dir: text(
                 "SLV_WEBHOOK_CERT_DIR",
                 "/tmp/k8s-webhook-server/serving-certs",
             ),
             webhook_config_name: text("SLV_WEBHOOK_VWH_NAME", "slv-operator-validating-webhook"),
             dns_name: format!("{service}.{namespace}.svc"),
+            service,
             ca_name: text("SLV_WEBHOOK_CA_NAME", "slv-webhook-ca"),
             ca_org: text("SLV_WEBHOOK_CA_ORG", "slv"),
             ca_validity: hours("SLV_CA_CERT_DURATION", 3 * 365 * 24),
@@ -374,6 +354,7 @@ impl Rotation {
             lookahead: hours("SLV_LOOKAHEAD_INTERVAL", 7 * 24),
             check_frequency: hours("SLV_ROTATION_CHECK_FREQUENCY", 24),
             missing: Arc::default(),
+            working: Mutex::default(),
         }
     }
 
@@ -419,13 +400,15 @@ impl Rotation {
 
     /// Makes sure that there is a valid certificate, again and again.
     pub(crate) async fn keep_fresh(&self) {
-        let mut renewed: Option<Instant> = None;
+        // Until a moment ago, another replica was the leader. If that had other settings, it may
+        // still answer requests with a certificate of another authority.
+        let mut changed = Instant::now();
         loop {
-            let is_recent = renewed.is_some_and(|at| at.elapsed() < KEEP_PREVIOUS);
+            let is_recent = changed.elapsed() < KEEP_PREVIOUS;
             let pause = match self.ensure(is_recent).await {
                 Ok(true) => {
                     println!("renewed the webhook certificate");
-                    renewed = Some(Instant::now());
+                    changed = Instant::now();
                     self.check_frequency
                 }
                 Ok(false) => self.check_frequency,
@@ -437,6 +420,23 @@ impl Rotation {
             tokio::select! {
                 () = tokio::time::sleep(pause) => {}
                 () = self.missing.notified() => {}
+            }
+        }
+    }
+
+    /// Makes the first certificate if the leader doesn't do that within some time. The leader can be
+    /// a replica with other settings, which doesn't need one, and which Kubernetes only stops when
+    /// this one is ready.
+    pub(crate) async fn begin_without_leader(&self, certificate: Certificate, patience: Duration) {
+        loop {
+            tokio::time::sleep(patience).await;
+            if certificate.borrow().is_some() {
+                return;
+            }
+            match self.ensure(true).await {
+                Ok(true) => println!("made a webhook certificate without the leader"),
+                Ok(false) => {}
+                Err(error) => eprintln!("webhook certificate: {error}"),
             }
         }
     }
@@ -469,6 +469,7 @@ impl Rotation {
     /// Returns whether the certificate was renewed. With `keep_previous`, Kubernetes still accepts the
     /// authority before the current one.
     async fn ensure(&self, keep_previous: bool) -> Result<bool, String> {
+        let _working = self.working.lock().await;
         let secrets: Api<Secret> = Api::namespaced(self.client.clone(), &self.namespace);
         let secret = secrets.get_opt(&self.secret_name).await;
         let mut secret = secret.map_err(|e| explain(&e))?;
@@ -502,9 +503,44 @@ impl Rotation {
         result.map(|_| true).map_err(|e| explain(&e))
     }
 
+    /// Tells Kubernetes which authority to accept.
     async fn announce(&self, material: &CertMaterial, keep_previous: bool) -> Result<(), String> {
-        let config = &self.webhook_config_name;
-        patch_webhook_ca_bundle(&self.client, config, &material.ca_pem, keep_previous).await
+        let api = webhook_config_api(&self.client);
+        let name = &self.webhook_config_name;
+        let config = api.get_opt(name).await.map_err(|e| explain(&e))?;
+        let Some(mut config) = config else {
+            return Ok(());
+        };
+        let Some(webhooks) = config.data["webhooks"].as_array_mut() else {
+            return Ok(());
+        };
+        let base64 = base64::engine::general_purpose::STANDARD;
+        let mut changed = false;
+        for webhook in webhooks {
+            let client_config = &mut webhook["clientConfig"];
+            if is_for_another_service(client_config, &self.namespace, &self.service) {
+                continue;
+            }
+            let current = client_config["caBundle"].as_str().unwrap_or_default();
+            let current = String::from_utf8(base64.decode(current).unwrap_or_default());
+            let current = current.unwrap_or_default();
+            let bundle = ca_bundle(&current, &material.ca_pem, keep_previous);
+            if bundle != current {
+                client_config["caBundle"] = Value::String(base64.encode(bundle));
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        // The list is replaced as a whole. With the version, that fails if somebody else has
+        // changed it in the meantime, and then this starts anew.
+        let patch = Patch::Merge(json!({
+            "metadata": {"resourceVersion": config.metadata.resource_version},
+            "webhooks": config.data["webhooks"],
+        }));
+        let result = api.patch(name, &PatchParams::default(), &patch).await;
+        result.map(|_| ()).map_err(|e| explain(&e))
     }
 }
 
@@ -629,11 +665,17 @@ mod tests {
         let config = json!({
             "apiVersion": "admissionregistration.k8s.io/v1",
             "kind": "ValidatingWebhookConfiguration",
-            "metadata": {"name": "slv-operator-validating-webhook"},
-            "webhooks": [{"name": "validate.slv.sh", "clientConfig": {
-                "service": {"name": "slv-webhook-service", "namespace": "slv"},
-                "caBundle": base64.encode(&material.ca_pem)
-            }}]
+            "metadata": {"name": "slv-operator-validating-webhook", "resourceVersion": "8"},
+            "webhooks": [
+                {"name": "validate.slv.sh", "clientConfig": {
+                    "service": {"name": "slv-webhook-service", "namespace": "slv"},
+                    "caBundle": base64.encode(&material.ca_pem)
+                }},
+                {"name": "other.example.com", "clientConfig": {
+                    "service": {"name": "other", "namespace": "slv"},
+                    "caBundle": "b3RoZXI="
+                }},
+            ]
         })
         .to_string();
         let kubernetes = mock_kubernetes(move |request| {
@@ -705,6 +747,49 @@ mod tests {
         let bundle = announced(sent(&requests, "PATCH").unwrap());
         assert!(bundle.contains(renewed.ca_pem.trim()));
         assert!(bundle.contains(existing.ca_pem.trim()));
+        let patch = sent_body(sent(&requests, "PATCH").unwrap());
+        assert_eq!(patch["metadata"], json!({"resourceVersion": "8"}));
+        let other = &patch["webhooks"][1];
+        assert_eq!(other["clientConfig"]["caBundle"], "b3RoZXI=");
+    }
+
+    #[tokio::test]
+    async fn a_replica_does_not_wait_forever_for_the_leader() {
+        let existing = material(HOUR);
+        let (kubernetes, mut rotation) = cluster(&existing).await;
+        rotation.lookahead = 2000 * HOUR;
+        let (sender, certificate) = watch::channel(None);
+        let patience = Duration::from_millis(20);
+        let arrive = async {
+            while sent(&kubernetes.requests(), "PUT").is_none() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let config = tls_server_config(&existing.cert_pem, &existing.key_pem, false).unwrap();
+            sender.send_replace(Some(Arc::new(config)));
+        };
+        tokio::join!(
+            rotation.begin_without_leader(certificate.clone(), patience),
+            arrive
+        );
+        // The leader still uses its own certificate.
+        let bundle = announced(sent(&kubernetes.requests(), "PATCH").unwrap());
+        assert!(bundle.contains(existing.ca_pem.trim()));
+
+        // With a certificate, there is nothing to do.
+        let before = kubernetes.requests().len();
+        rotation.begin_without_leader(certificate, patience).await;
+        assert_eq!(kubernetes.requests().len(), before);
+    }
+
+    #[test]
+    fn only_a_webhook_for_another_service_is_left_alone() {
+        let check = |config| is_for_another_service(&config, "slv", "slv-webhook-service");
+        let service = |name: &str, namespace: &str| json!({"service": {"name": name, "namespace": namespace}});
+        assert!(!check(service("slv-webhook-service", "slv")));
+        assert!(!check(json!({"url": "https://slv.example.com/"})));
+        assert!(!check(json!({})));
+        assert!(check(service("other", "slv")));
+        assert!(check(service("slv-webhook-service", "web")));
     }
 
     #[test]

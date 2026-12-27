@@ -39,14 +39,28 @@ rules:
 {{- if eq .Values.mode "operator" }}
 {{- $webhook := .Values.operator.webhook }}
 {{- $certManagement := and $webhook.enabled (not $webhook.disableAutomaticCertManagement) }}
-{{- if or $certManagement (gt (int .Values.operator.replicas) 1) }}
+---
+# Even a single replica needs this, because there are two for a moment during an update.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: slv-leader-election
+  namespace: {{ .Release.Namespace }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    resourceNames: ["736c7673.slv.sh"]
+    verbs: ["get", "patch"]
+{{- if $certManagement }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
   name: slv-webhook-clusterrole
 rules:
-{{- if $certManagement }}
   - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["validatingwebhookconfigurations"]
     resourceNames: [{{ $webhook.validatingWebhookConfigName | default "slv-operator-validating-webhook" }}]
@@ -57,14 +71,5 @@ rules:
   - apiGroups: [""]
     resources: ["secrets"]
     verbs: ["get", "create", "update", "delete", "patch"]
-{{- end }}
-{{- if gt (int .Values.operator.replicas) 1 }}
-  - apiGroups: ["coordination.k8s.io"]
-    resources: ["leases"]
-    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
-  - apiGroups: [""]
-    resources: ["events"]
-    verbs: ["create", "patch"]
-{{- end }}
 {{- end }}
 {{- end }}

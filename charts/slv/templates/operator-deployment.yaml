@@ -93,8 +93,7 @@ spec:
           volumeMounts:
             {{- toYaml . | nindent 12 }}
           {{- end }}
-          {{- if gt (int .Values.operator.replicas) 1 }}
+          # Also with one replica, because somebody could scale the deployment by hand.
           args:
             - "--leader-elect=true"
-          {{- end }}
 {{- end }}
