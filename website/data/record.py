@@ -121,8 +121,10 @@ def terminal(args, keys, env):
 
     program = subprocess.Popen(args, cwd=WORK, env=env, stdin=inside, stdout=inside, stderr=inside, preexec_fn=own_terminal)
     os.close(inside)
+    ended = False
 
     def read(seconds, until=""):
+        nonlocal ended
         end = time.time() + (20 if until else seconds)
         while time.time() < end:
             if until and any(until in line for line in screen.display):
@@ -132,6 +134,7 @@ def terminal(args, keys, env):
             try:
                 stream.feed(os.read(outside, 65536))
             except OSError:
+                ended = True  # It has closed its side of the terminal.
                 return
 
     for key, *time_and_text in keys:
@@ -141,7 +144,7 @@ def terminal(args, keys, env):
         [(cell.data, cell.fg, cell.bg, cell.bold, cell.reverse) for cell in (screen.buffer[row][column] for column in range(COLUMNS))]
         for row in range(ROWS)
     ]
-    ended = program.poll() is not None
+    ended = ended or program.poll() is not None
     program.kill()
     program.wait()
     os.close(outside)
