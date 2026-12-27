@@ -281,7 +281,7 @@ jobs:
           set -euo pipefail
           for arch in amd64 arm64; do
             docker buildx build --platform "linux/${arch}" --load -t "slv:test-${arch}" .
-            docker run --rm --platform "linux/${arch}" "slv:test-${arch}" version | grep -q "SLV Version"
+            docker run --rm --platform "linux/${arch}" "slv:test-${arch}" version | grep "SLV Version"
           done
 
   helm:
@@ -396,7 +396,7 @@ jobs:
           export SLV_ENV_SECRET_KEY="$sk"
           "$exe" vault put -v app.slv.yaml --name db_pass --value supersecret
           exported="$("$exe" vault get -v app.slv.yaml -n db_pass)"
-          printf '%s\n' "$exported" | grep -q "supersecret"
+          grep "supersecret" <<< "$exported"
 
   test-action:
     name: Test Action

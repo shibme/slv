@@ -558,14 +558,16 @@ def forwarded(pod: str, port: int) -> Iterator[int]:
         process.wait()
 
 
-def answer_to_a_huge_request(port: int) -> int | None:
+def answer_to_a_huge_request(pod: str) -> int | None:
     trust_all = ssl._create_unverified_context()
-    client = http.client.HTTPSConnection("127.0.0.1", port, context=trust_all, timeout=20)
-    with contextlib.closing(client), contextlib.suppress(OSError):
-        client.putrequest("POST", "/validate")
-        client.putheader("Content-Length", str(8 * 1024 * 1024))
-        client.endheaders()
-        return client.getresponse().status
+    # If the pod hangs up, `kubectl port-forward` ends too. So every request needs its own.
+    with forwarded(pod, 9443) as port:
+        client = http.client.HTTPSConnection("127.0.0.1", port, context=trust_all, timeout=20)
+        with contextlib.closing(client), contextlib.suppress(OSError):
+            client.putrequest("POST", "/validate")
+            client.putheader("Content-Length", str(8 * 1024 * 1024))
+            client.endheaders()
+            return client.getresponse().status
     return None
 
 
@@ -582,8 +584,7 @@ def nobody_can_keep_the_check_busy() -> None:
                 connection.close()
         # More than a vault can ever have. The connections above take a moment to go away, and until
         # then, there is no place for another one.
-        with forwarded(pod, 9443) as port:
-            eventually("a request is refused for its size", lambda: answer_to_a_huge_request(port) == 413)
+        eventually("a request is refused for its size", lambda: answer_to_a_huge_request(pod) == 413)
     assert pods() == [pod], "the operator has to survive that"
     restarts = get("pod", pod, "slv")["status"]["containerStatuses"][0]["restartCount"]
     assert restarts == 0

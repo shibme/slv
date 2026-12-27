@@ -12,6 +12,7 @@ on:
       - 'Dockerfile'
       - 'charts/**'
       - 'k8s/**'
+      - 'pages/scripts/**'
       - '.github/workflows/test-builds.yaml'
       - '.github/workflows/release.yaml'
     branches:
@@ -27,6 +28,7 @@ on:
       - 'Dockerfile'
       - 'charts/**'
       - 'k8s/**'
+      - 'pages/scripts/**'
       - '.github/workflows/test-builds.yaml'
       - '.github/workflows/release.yaml'
   workflow_dispatch:
@@ -81,6 +83,17 @@ jobs:
           python3 tests/terminal/completion.py target/debug/slv bash zsh fish elvish pwsh
       - name: Test the C library
         run: tests/c-library/run.sh
+
+  installers:
+    name: Installers
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Check the install scripts and the Homebrew cask
+        run: scripts/validate-installers.sh
 
   host-release-artifacts:
     name: Host Release Artifacts
@@ -395,8 +408,8 @@ jobs:
       - name: Build and smoke linux/amd64 image
         run: |
           docker buildx build --platform linux/amd64 --load -t slv:test-amd64 .
-          docker run --rm --platform linux/amd64 slv:test-amd64 version | grep -q "SLV Version"
+          docker run --rm --platform linux/amd64 slv:test-amd64 version | grep "SLV Version"
       - name: Build and smoke linux/arm64 image
         run: |
           docker buildx build --platform linux/arm64 --load -t slv:test-arm64 .
-          docker run --rm --platform linux/arm64 slv:test-arm64 version | grep -q "SLV Version"
+          docker run --rm --platform linux/arm64 slv:test-arm64 version | grep "SLV Version"

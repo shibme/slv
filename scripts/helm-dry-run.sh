@@ -57,8 +57,8 @@ helm template slv "$CHART" --namespace vaults \
   --set operator.webhook.disableAutomaticCertManagement=true > "$TMP/operator-leader.yaml"
 grep -q -- "--leader-elect=true" "$TMP/operator-leader.yaml"
 grep -q 'resourceNames: \["736c7673.slv.sh"\]' "$TMP/operator-leader.yaml"
-grep -A3 "^kind: Role$" "$TMP/operator-leader.yaml" | grep -q "namespace: vaults"
-grep -A3 "^kind: RoleBinding$" "$TMP/operator-leader.yaml" | grep -q "namespace: vaults"
+grep -A3 "^kind: Role$" "$TMP/operator-leader.yaml" | grep "namespace: vaults" >/dev/null
+grep -A3 "^kind: RoleBinding$" "$TMP/operator-leader.yaml" | grep "namespace: vaults" >/dev/null
 absent "slv-webhook-clusterrole" "$TMP/operator-leader.yaml"
 absent "slv-leader-election" "$TMP/job.yaml"
 grep -q 'name: SLV_MODE' "$TMP/operator-leader.yaml"
