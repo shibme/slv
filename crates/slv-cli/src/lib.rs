@@ -898,6 +898,17 @@ fn unlock_vault(vault: &mut Vault) -> Result<(), String> {
     Ok(())
 }
 
+/// Asks before something is replaced or deleted. A person may decline, which is no error.
+/// If nobody is at the terminal, a script has to learn that nothing has happened.
+fn confirm(question: &str, expected: &str, otherwise: &str) -> Result<bool, String> {
+    let confirmed = input::get_confirmation(question, expected).unwrap_or(false);
+    if !confirmed && !input::is_interactive() {
+        println!();
+        return Err(otherwise.to_string());
+    }
+    Ok(confirmed)
+}
+
 fn resolve_public_keys(
     pubkeys: &[String],
     searches: &[String],
@@ -1262,20 +1273,21 @@ fn run_inner(cli: Cli) -> Result<(), String> {
         Commands::System { command } => match command {
             SystemCommands::Reset { yes } => {
                 let self_env = Environment::get_self();
-                let mut confirm = yes;
-                if !confirm || self_env.is_some() {
+                let mut confirmed = yes;
+                if !confirmed || self_env.is_some() {
                     if let Some(env) = &self_env {
                         println!(
                             "You have a registered environment. Consider backing it up before continuing:"
                         );
                         show_env(env, true, true);
                     }
-                    confirm = input::get_confirmation(
+                    confirmed = confirm(
                         "Are you sure you wish to proceed? (yes/no): ",
                         "yes",
+                        "nothing was reset, because nobody has confirmed it",
                     )?;
                 }
-                if confirm {
+                if confirmed {
                     config::reset_app_data_dir().map_err(|e| e.to_string())?;
                     println!("System reset successful");
                 } else {
@@ -1394,9 +1406,10 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
                     let self_env = Environment::get_self();
                     if let Some(env) = &self_env {
                         show_env(env, true, true);
-                        if !input::get_confirmation(
+                        if !confirm(
                             "You are already registered as an environment, this will replace the existing environment. Proceed? (yes/no): ",
                             "yes",
+                            "the existing environment was not replaced, because nobody has confirmed it",
                         )? {
                             println!("Operation aborted");
                             return Ok(());
@@ -1496,7 +1509,12 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
             }
             Ok(())
         }
-        EnvCommands::LsRemove { env_search, .. } => {
+        EnvCommands::LsRemove {
+            env_pubkey,
+            env_search,
+            env_self,
+            env_k8s,
+        } => {
             let mut profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
             if !profile.is_push_supported() {
                 return Err(format!(
@@ -1504,21 +1522,37 @@ fn handle_env(command: EnvCommands) -> Result<(), String> {
                     profile.name()
                 ));
             }
-            let queries: Vec<&str> = env_search.iter().map(String::as_str).collect();
-            let envs = profile.search_envs(&queries).map_err(|e| e.to_string())?;
-            if !envs.is_empty() {
-                for env in &envs {
-                    show_env(env, false, false);
-                    println!();
+            let mut envs: Vec<Environment> = Vec::new();
+            for key in
+                resolve_public_keys(&env_pubkey, &env_search, env_self, env_k8s, false, true)?
+            {
+                let key = key.to_slv_string().map_err(|e| e.to_string())?;
+                if let Some(env) = profile.get_env(&key).map_err(|e| e.to_string())?
+                    && !envs.iter().any(|known| known.public_key == env.public_key)
+                {
+                    envs.push(env);
                 }
-                if input::get_confirmation("Delete the above environment(s)? (yes/no): ", "yes")? {
-                    for env in envs {
-                        profile
-                            .delete_env(&env.public_key)
-                            .map_err(|e| e.to_string())?;
-                        println!("Environment {} deleted successfully", env.name);
-                    }
-                }
+            }
+            if envs.is_empty() {
+                return Err("no matching environments found".to_string());
+            }
+            for env in &envs {
+                show_env(env, false, false);
+                println!();
+            }
+            if !confirm(
+                "Delete the above environment(s)? (yes/no): ",
+                "yes",
+                "no environment was deleted, because nobody has confirmed it",
+            )? {
+                println!("Operation aborted");
+                return Ok(());
+            }
+            for env in envs {
+                profile
+                    .delete_env(&env.public_key)
+                    .map_err(|e| e.to_string())?;
+                println!("Environment {} deleted successfully", env.name);
             }
             Ok(())
         }
@@ -1921,14 +1955,21 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                 .unwrap_or_default();
             let item_name = name;
             if let Some(item_name) = item_name.clone() {
-                if !force
-                    && vault.item_exists(&item_name)
-                    && input::get_visible_input(
+                if !force && vault.item_exists(&item_name) {
+                    let exists =
+                        format!("the name {item_name} already exists. Use --force to replace it");
+                    // The question would take a value from the input for the answer.
+                    if item_value == "-" {
+                        return Err(exists);
+                    }
+                    if !confirm(
                         "Secret already exists. Do you wish to overwrite it? (y/n): ",
-                    )? != "y"
-                {
-                    println!("Operation aborted");
-                    return Ok(());
+                        "y",
+                        &exists,
+                    )? {
+                        println!("Operation aborted");
+                        return Ok(());
+                    }
                 }
                 let secret_bytes = match item_value.as_str() {
                     "" => input::get_multi_line_hidden_input(&format!(
@@ -2199,7 +2240,9 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             };
             let vault_file = require_vault(&vault_flag)?;
             let pq = bool_flag(quantum_safe) && !ecc;
-            let keys = resolve_public_keys(&env_pubkey, &env_search, env_self, env_k8s, true, pq)?;
+            // The root environment gets access along with others, but never loses it along with them.
+            let root = matches!(sub, VaultAccessSub::Grant);
+            let keys = resolve_public_keys(&env_pubkey, &env_search, env_self, env_k8s, root, pq)?;
             let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
             let secret_key = session::get_secret_key().map_err(|e| e.to_string())?;
             vault.unlock(&secret_key).map_err(|e| e.to_string())?;

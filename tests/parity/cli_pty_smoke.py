@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import fcntl
+import functools
+import http.server
+import json
 import os
 import pathlib
 import pty
@@ -13,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import termios
+import threading
 import time
 
 BIN = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/slv").resolve()
@@ -50,6 +54,63 @@ def run_isolated(args: list[str], cwd: pathlib.Path, env: dict[str, str]) -> sub
     if proc.returncode != 0:
         raise AssertionError(f"{args} failed: {proc.stdout}\n{proc.stderr}")
     return proc
+
+
+def new_environment(name: str, cwd: pathlib.Path, env: dict[str, str]) -> tuple[str, str]:
+    """Creates an environment and returns its public and its secret key."""
+    out = run_isolated(["env", "new", "service", "direct", "--name", name, "--ecc"], cwd, env).stdout
+    lines = [line.strip().split(":", 1) for line in out.splitlines() if ":" in line]
+    fields = {name: value.strip() for name, value in lines}
+    return fields["Public Key"], fields["Secret Key"]
+
+
+def check_unanswered_questions(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
+    """Without a terminal, nothing may be replaced, and a script has to notice."""
+    vault = ["-v", "pty.slv.yaml", "-n", "interactive_secret"]
+    reader = {**env, "SLV_ENV_SECRET_KEY": secret_key}
+    for args, given in ((["--value", "-"], "y\nnew value"), (["--value", "new value"], "")):
+        proc = subprocess.run(
+            [str(BIN), "vault", "put", *vault, *args],
+            cwd=work, env=env, input=given, capture_output=True, text=True, timeout=30,
+        )
+        assert proc.returncode == 1, f"put {args} ended with {proc.returncode}: {proc.stdout}"
+        assert "already exists. Use --force" in proc.stderr, proc.stderr
+        assert run_isolated(["vault", "get", *vault], work, reader).stdout.strip() == "hidden-value-123"
+    subprocess.run(
+        [str(BIN), "vault", "put", *vault, "--value", "-", "--force"],
+        cwd=work, env=env, input="new value", check=True, capture_output=True, text=True, timeout=30,
+    )
+    assert run_isolated(["vault", "get", *vault], work, reader).stdout.strip() == "new value"
+
+
+def check_root_environment(base: pathlib.Path, env: dict[str, str]) -> None:
+    """The root environment gets access to every vault, and keeps it when others lose theirs."""
+    work, site = base / "work", base / "site"
+    site.mkdir()
+    keys = {name: new_environment(name, work, env) for name in ("me", "other", "root")}
+    entries = {
+        name: {"publicKey": public, "name": name, "type": "service"} for name, (public, _) in keys.items()
+    }
+    manifest = {"root": entries.pop("root"), "environments": {e["publicKey"]: e for e in entries.values()}}
+    (site / "environments.yaml").write_text(json.dumps(manifest))
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=site)
+    handler.func.log_message = lambda *_: None
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        address = f"http://127.0.0.1:{server.server_port}"
+        run_isolated(["profile", "new", "http", "--name", "team", "--url", address], work, env)
+        run_isolated(["vault", "new", "-v", "team.slv.yaml", "--ecc", "-s", "me", "-s", "other"], work, env)
+        before = run_isolated(["vault", "-v", "team.slv.yaml"], work, env).stdout
+        assert all(public in before for public, _ in keys.values()), before
+        reader = {**env, "SLV_ENV_SECRET_KEY": keys["me"][1]}
+        run_isolated(["vault", "access", "rm", "-v", "team.slv.yaml", "--ecc", "-s", "other"], work, reader)
+        after = run_isolated(["vault", "-v", "team.slv.yaml"], work, env).stdout
+        assert keys["other"][0] not in after, "the removed environment still has access"
+        assert keys["root"][0] in after, "the root environment has lost its access"
+        assert keys["me"][0] in after, after
+    finally:
+        server.shutdown()
 
 
 def main() -> int:
@@ -166,6 +227,8 @@ def main() -> int:
         if got != "hidden-value-123":
             print(f"value changed after declining overwrite: {got!r}", file=sys.stderr)
             return 1
+        check_unanswered_questions(work, env, sk)
+        check_root_environment(base, env)
     print("CLI PTY smoke: ok")
     return 0
 
