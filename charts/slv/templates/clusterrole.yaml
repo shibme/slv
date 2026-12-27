@@ -9,14 +9,10 @@ rules:
       - "get"
       - "list"
       - "watch"
-      - "update"
-      - "patch"
   - apiGroups: ["slv.sh"]
     resources: ["slvs/status"]
     verbs:
-      - "get"
       - "patch"
-      - "update"
   - apiGroups: ["slv.sh"]
     resources: ["slvs/finalizers"]
     verbs:
@@ -64,12 +60,6 @@ rules:
   - apiGroups: ["admissionregistration.k8s.io"]
     resources: ["validatingwebhookconfigurations"]
     resourceNames: [{{ $webhook.validatingWebhookConfigName | default "slv-operator-validating-webhook" }}]
-    verbs: ["get", "patch", "update"]
-  - apiGroups: ["admissionregistration.k8s.io"]
-    resources: ["validatingwebhookconfigurations"]
-    verbs: ["list", "watch"]
-  - apiGroups: [""]
-    resources: ["secrets"]
-    verbs: ["get", "create", "update", "delete", "patch"]
+    verbs: ["get", "patch"]
 {{- end }}
 {{- end }}
