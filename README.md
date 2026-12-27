@@ -30,7 +30,7 @@ SLV (Secure Local Vault) is a free and open-source tool that revolutionizes secr
 
 ## 🤝 Contributing
 
-We welcome contributions! Please see our [contributing guidelines](https://slv.sh/docs/contributing) for details.
+We welcome contributions! Please see our [contributing guidelines](https://slv.sh/docs/#contribute) for details.
 
 1. Fork the repository
 2. Create your feature branch (`git checkout -b feature/amazing-feature`)

@@ -1,0 +1,283 @@
+"""Records the screens of `slv tui` for the demo on the website.
+
+Presses every key on every page in STATES, so that the demo leads exactly where
+the program does. It creates an environment, a profile and vaults, so run it in
+a container, with an `slv` for Linux (takes about ten minutes):
+
+    docker run --rm -v "$PWD:/repo" -v "$PWD/slv:/usr/local/bin/slv" debian sh -c '
+        apt-get update -q && apt-get install -yq git python3 python3-pyte &&
+        python3 /repo/website/data/record.py /repo/website/data/tui.json'
+"""
+
+import fcntl
+import json
+import os
+import pty
+import select
+import shutil
+import struct
+import subprocess
+import sys
+import termios
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from multiprocessing import Pool, Queue
+from pathlib import Path
+
+import pyte
+
+COLUMNS, ROWS = 120, 34
+HOME = Path("/home/alice")
+APP, WORK, SAVED = HOME / ".config/slv", HOME / "shop", Path("/tmp/app")
+WORKERS = 6
+PASSWORD = "Correct-Horse-9"
+ENV = {
+    "PATH": os.environ["PATH"], "HOME": str(HOME), "SLV_APP_DATA_DIR": str(APP),
+    "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8", "SLV_TUI_MOTION": "off",
+}
+ENTER, TAB, ESCAPE = "\r", "\t", "\x1b"
+KEYS = ["1", "2", "3", "4", "5", "j", "k", "m", "x", "l", ENTER, TAB, ESCAPE]
+# Not a key: what happens if nobody presses one. A secret on the screen hides again.
+WAIT, HIDES_AFTER = "wait", 10.6
+
+# Every page, and the keys that lead to it from the start.
+VAULT = "1\t\r"
+STATES = {
+    "menu": "", "menu-2": "j", "menu-3": "jj", "menu-4": "jjj", "menu-5": "jjjj",
+    "vaults": "1", "vaults-2": "1j", "vaults-menu": "1m", "folder": "1j\r", "files": "1\t", "files-menu": "1\tm",
+    "vault": VAULT, "vault-2": VAULT + "j", "vault-3": VAULT + "jj",
+    "vault-menu": VAULT + "m", "vault-menu-2": VAULT + "mj",
+    "access": VAULT + "\t", "access-2": VAULT + "\tj", "access-3": VAULT + "\tjj", "access-menu": VAULT + "\tm",
+    "reader": VAULT + "\t\r", "reader-2": VAULT + "\tj\r", "reader-3": VAULT + "\tjj\r",
+    "items": VAULT + "\t\t", "items-2": VAULT + "\t\tj", "items-3": VAULT + "\t\tjj", "items-4": VAULT + "\t\tjjj",
+    "items-shown": VAULT + "\t\tx", "items-3-shown": VAULT + "\t\tjjx", "items-4-shown": VAULT + "\t\tjjjx",
+    "value": VAULT + "\t\t\r", "value-2": VAULT + "\t\tj\r", "value-3": VAULT + "\t\tjj\r", "value-4": VAULT + "\t\tjjj\r",
+    "value-shown": VAULT + "\t\t\rx", "value-3-shown": VAULT + "\t\tjj\rx", "value-4-shown": VAULT + "\t\tjjj\rx",
+    "locked": VAULT + "l", "locked-2": VAULT + "lj", "locked-3": VAULT + "ljj",
+    "locked-access": VAULT + "l\t", "locked-access-2": VAULT + "l\tj", "locked-access-3": VAULT + "l\tjj",
+    "locked-items": VAULT + "\t\tl", "locked-items-2": VAULT + "\t\tlj", "locked-items-3": VAULT + "\t\tljj", "locked-items-4": VAULT + "\t\tljjj",
+    "locked-show": VAULT + "\t\tlx", "locked-show-3": VAULT + "\t\tljjx", "locked-show-4": VAULT + "\t\tljjjx",
+    "locked-value": VAULT + "\t\tl\r", "locked-value-2": VAULT + "\t\tlj\r", "locked-value-3": VAULT + "\t\tljj\r", "locked-value-4": VAULT + "\t\tljjj\r",
+    "actions": VAULT + "\t\tm", "actions-2": VAULT + "\t\tmj", "actions-3": VAULT + "\t\tmjj", "actions-4": VAULT + "\t\tmjjj",
+    "profiles": "2", "profiles-menu": "2m",
+    "environments": "3", "environments-2": "3j", "environments-3": "3jj", "environments-menu": "3m",
+    "environment": "3\r", "environment-shown": "3\rx", "environment-2": "3j\r", "environment-3": "3jj\r",
+    "system": "4", "system-2": "4j", "system-3": "4jj", "system-4": "4jjj", "help": "5",
+}
+
+
+class GitServer(BaseHTTPRequestHandler):
+    """Profiles need a repository that they can push to."""
+
+    protocol_version = "HTTP/1.1"
+
+    def read_body(self):
+        if self.headers.get("transfer-encoding", "").lower() != "chunked":
+            return self.rfile.read(int(self.headers.get("content-length", 0)))
+        body = b""
+        while size := int(self.rfile.readline(), 16):
+            body += self.rfile.read(size)
+            self.rfile.readline()
+        self.rfile.readline()
+        return body
+
+    def do_GET(self):
+        path, _, query = self.path.partition("?")
+        body = self.read_body()
+        env = {
+            "PATH": os.environ["PATH"], "GIT_PROJECT_ROOT": "/srv/git", "GIT_HTTP_EXPORT_ALL": "1",
+            "REQUEST_METHOD": self.command, "PATH_INFO": path, "QUERY_STRING": query,
+            "CONTENT_TYPE": self.headers.get("content-type", ""), "CONTENT_LENGTH": str(len(body)),
+            "HTTP_CONTENT_ENCODING": self.headers.get("content-encoding", ""),
+        }
+        answer = subprocess.run(["git", "http-backend"], input=body, env=env, capture_output=True).stdout
+        head, _, content = answer.partition(b"\r\n\r\n")
+        headers = dict(line.split(": ", 1) for line in head.decode().splitlines())
+        self.send_response(int(headers.pop("Status", "200").split()[0]))
+        for name, value in {**headers, "Content-Length": str(len(content))}.items():
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(content)
+
+    do_POST = do_GET
+
+    def log_message(self, *_):
+        pass
+
+
+def terminal(args, keys, env):
+    """Types into a program and returns what is on its screen, or None if it has ended.
+
+    Each key comes with the time that its effect takes, and maybe with a text to wait for."""
+    screen = pyte.Screen(COLUMNS, ROWS)
+    stream = pyte.ByteStream(screen)
+    outside, inside = pty.openpty()
+    fcntl.ioctl(inside, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
+
+    def own_terminal():
+        os.setsid()
+        fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+    program = subprocess.Popen(args, cwd=WORK, env=env, stdin=inside, stdout=inside, stderr=inside, preexec_fn=own_terminal)
+    os.close(inside)
+
+    def read(seconds, until=""):
+        end = time.time() + (20 if until else seconds)
+        while time.time() < end:
+            if until and any(until in line for line in screen.display):
+                until, end = "", time.time() + seconds
+            if not select.select([outside], [], [], 0.03)[0]:
+                continue
+            try:
+                stream.feed(os.read(outside, 65536))
+            except OSError:
+                return
+
+    for key, *time_and_text in keys:
+        os.write(outside, key.encode())
+        read(*time_and_text)
+    cells = [
+        [(cell.data, cell.fg, cell.bg, cell.bold, cell.reverse) for cell in (screen.buffer[row][column] for column in range(COLUMNS))]
+        for row in range(ROWS)
+    ]
+    ended = program.poll() is not None
+    program.kill()
+    program.wait()
+    os.close(outside)
+    return None if ended else cells
+
+
+def take_copy(numbers):
+    """Every worker has its own copy of the data, in a folder whose name is as long as the real one."""
+    global copy
+    copy = APP.with_name(f"s{numbers.get()}")
+
+
+def with_real_name(row):
+    """Puts the real folder back into a row of the screen. Nothing moves, because both are equally long."""
+    at = "".join(cell[0][:1] or " " for cell in row).find(f"{copy.parent.name}/{copy.name}")
+    if at < 0:
+        return row
+    at += len(copy.parent.name) + 1
+    return row[:at] + [(letter, *cell[1:]) for letter, cell in zip(APP.name, row[at:])] + row[at + len(APP.name):]
+
+
+def play(path, wait=0):
+    """Starts the program with the same data as before and types a path."""
+    shutil.rmtree(copy, ignore_errors=True)
+    shutil.copytree(SAVED, copy)
+    keys, opened, locked = [("", 0.35, "Main Menu")], False, False
+    for index, key in enumerate(path):
+        # This takes a while, because the password has to be turned into a key.
+        opens = (key == ENTER and not opened and TAB in path[:index]) or (key == "l" and locked)
+        keys.append((key, 0.35, "[UNLOCKED]") if opens else (key, 0.35))
+        opened, locked = opened or opens, (key == "l" and opened) != locked
+    if wait:
+        keys.append(("", wait))
+    cells = terminal(["slv", "tui"], keys, {**ENV, "SLV_APP_DATA_DIR": str(copy), "SLV_ENV_SECRET_PASSWORD": PASSWORD})
+    return cells and [with_real_name(row) for row in cells]
+
+
+def attempt(name_and_key):
+    """What a key does on a page."""
+    name, key = name_and_key
+    return play(STATES[name], HIDES_AFTER) if key == WAIT else play(STATES[name] + key)
+
+
+def slv(*args, field=None):
+    output = subprocess.run(["slv", *args], env=ENV, cwd=WORK, check=True, capture_output=True, text=True).stdout
+    return next((line.split(":", 1)[1].strip() for line in output.splitlines() if field and line.startswith(field)), "")
+
+
+def prepare():
+    (WORK / "deploy").mkdir(parents=True)
+    git = ["git", "-c", "user.name=Alice", "-c", "user.email=alice@example.com"]
+    subprocess.run([*git, "init", "-q", "-b", "main", "/tmp/seed"], check=True)
+    subprocess.run([*git, "-C", "/tmp/seed", "commit", "-q", "--allow-empty", "-m", "Start"], check=True)
+    subprocess.run([*git, "clone", "-q", "--bare", "/tmp/seed", "/srv/git/team.git"], check=True)
+    subprocess.run([*git, "-C", "/srv/git/team.git", "config", "http.receivepack", "true"], check=True)
+    threading.Thread(target=ThreadingHTTPServer(("127.0.0.1", 8000), GitServer).serve_forever, daemon=True).start()
+
+    alice = ["--name", "alice", "--email", "alice@example.com", "--tags", "backend"]
+    slv("profile", "new", "git", "--name", "shop-team", "--repo", "http://127.0.0.1:8000/team.git", "--branch", "main",
+        "--committer-name", "Alice", "--committer-email", "alice@example.com")
+    slv("env", "add", "--root", "--env-def", slv("env", "new", "service", "direct", "--name", "recovery", field="Env Definition"))
+    for name, tag in (("ci", "build"), ("prod", "cluster")):
+        slv("env", "new", "service", "direct", "--name", name, "--tags", tag, "--email", "platform@example.com", "--add")
+    terminal(["slv", "env", "new", "self", *alice, "--add"], [("", 1), (PASSWORD + ENTER, 1), (PASSWORD + ENTER, 5)], ENV)
+    vaults = {
+        "shop.slv.yaml": {"DATABASE_URL": "postgres://shop:hunter2@db/shop", "SESSION_KEY": "b7e1f0c49ad25c3e", "STRIPE_KEY": "pay-4fQ2m9LkVx7T"},
+        "deploy/staging.slv.yaml": {"DATABASE_URL": "postgres://staging@db/shop"},
+    }
+    for file, values in vaults.items():
+        slv("vault", "new", "-v", file, "--env-self", "-s", "prod", "-s", "ci")
+        for name, value in values.items():
+            slv("vault", "put", "-v", file, "-n", name, "--value", value)
+        slv("vault", "put", "-v", file, "-n", "LOG_LEVEL", "--value", "info", "--plaintext")
+    shutil.copytree(APP, SAVED)
+
+
+def compact(cells, styles):
+    """Neighbors with the same look become one piece of text: [[style, text], ...]."""
+    runs = []
+    for letter, color, background, bold, reverse in cells:
+        if not letter:
+            continue  # the second half of a wide letter
+        color = "cccccc" if color == "default" else color
+        background = None if background in ("000000", "default") else background
+        if reverse:
+            color, background = background or "000000", color
+        style = (color, background, bold)
+        if letter == " " and runs and runs[-1][0][1] == background:
+            style = runs[-1][0]
+        if runs and runs[-1][0] == style:
+            runs[-1][1] += letter
+        else:
+            runs.append([style, letter])
+    return tuple((styles.setdefault(style, len(styles)), text) for style, text in runs)
+
+
+def as_json(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def find(screens, result, name, key):
+    """The page that a key leads to. None: the program has ended, or shows a page that the demo doesn't know.
+
+    Some pages look the same, for example a message above different rows. Then the path decides which one it is."""
+    alike = [other for other, cells in screens.items() if cells == result]
+    if name in alike:
+        return name
+    return next((other for other in alike if STATES[other] == STATES[name] + key), alike[0] if alike else None)
+
+
+def main(target):
+    prepare()
+    numbers = Queue()
+    for number in range(WORKERS):
+        numbers.put(10 + number)
+    attempts = [(name, key) for name in STATES for key in KEYS] + [(name, WAIT) for name in STATES if name.endswith("-shown")]
+    moves = {name: {} for name in STATES}
+    with Pool(WORKERS, take_copy, [numbers]) as pool:
+        screens = dict(zip(STATES, pool.imap(play, STATES.values())))
+        for done, ((name, key), cells) in enumerate(zip(attempts, pool.imap(attempt, attempts)), 1):
+            if (to := find(screens, cells, name, key)) != name:
+                moves[name][key] = to
+            if key == KEYS[-1]:
+                print(f"{done} of {len(attempts)}", name, moves[name], file=sys.stderr, flush=True)
+
+    styles, rows = {}, {}
+    pages = {name: [rows.setdefault(compact(row, styles), len(rows)) for row in cells] for name, cells in screens.items()}
+    parts = {
+        "first": '"menu"',
+        "styles": as_json(list(styles)),
+        "rows": "[\n" + ",\n".join(map(as_json, rows)) + "\n]",
+        "screens": "{\n" + ",\n".join(f"{as_json(name)}:{as_json(page)}" for name, page in pages.items()) + "\n}",
+        "moves": "{\n" + ",\n".join(f"{as_json(name)}:{as_json(keys)}" for name, keys in moves.items()) + "\n}",
+    }
+    # One row or page for each line, so that changes stay readable in Git.
+    Path(target).write_text("{\n" + ",\n".join(f'"{name}":{part}' for name, part in parts.items()) + "\n}\n")
+
+
+main(sys.argv[1])

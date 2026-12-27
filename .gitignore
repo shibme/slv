@@ -9,7 +9,6 @@ slv-dev
 .claude/
 action/node_modules/
 website/node_modules/
-website/build/
-website/.docusaurus/
+website/build*/
 **/__pycache__/
 *.pyc

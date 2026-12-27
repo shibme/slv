@@ -1,0 +1,55 @@
+name: Test Website
+
+on:
+  push:
+    paths:
+      - 'website/**'
+      - '.github/workflows/test-website.yaml'
+    branches:
+      - main
+  pull_request:
+    paths:
+      - 'website/**'
+      - '.github/workflows/test-website.yaml'
+  workflow_dispatch:
+
+jobs:
+
+  website:
+    name: Website
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '26'
+      - name: Check, build and test
+        working-directory: website
+        run: |
+          npm ci
+          npm run check
+          npm run build
+          npm test
+
+  documentation:
+    name: Documented Commands
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: 1.100.1
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: . -> target
+      - name: Compare the documentation with the commands
+        run: cargo test -p slv-cli documentation

@@ -2376,6 +2376,9 @@ pub fn run() -> i32 {
 }
 
 #[cfg(test)]
+mod documentation;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

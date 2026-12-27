@@ -1,0 +1,771 @@
+/* The documentation */
+[data-page='docs'] {
+  --wide: 1312px;
+  /* Only the bar stays when somebody scrolls. */
+  --head: 64px;
+  --top: 50px;
+}
+[data-page='docs'] .top {
+  top: calc(-1 * var(--head));
+}
+/* Except when somebody gets to the row above it with the keyboard. */
+[data-page='docs'] .top:has(.top-inner :focus-visible) {
+  top: 0;
+}
+.bar {
+  position: relative;
+  border-top: 1px solid var(--line);
+}
+.bar-inner {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  max-width: calc(var(--wide) + 2 * var(--edge));
+  height: 49px;
+  margin: auto;
+  padding-inline: var(--edge);
+}
+.top .bar-groups {
+  flex: 1;
+  gap: 2px;
+  margin-left: -11px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.top .bar-groups a {
+  padding: 13px 11px 12px;
+  font-size: 0.9rem;
+}
+.bar-tools {
+  display: flex;
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.25s,
+    visibility 0.25s;
+}
+.bar-tools .tool {
+  width: 38px;
+  height: 38px;
+}
+.stuck .bar-tools {
+  opacity: 1;
+  visibility: visible;
+}
+.bar-contents {
+  display: none;
+}
+.bar :focus-visible {
+  outline-offset: -4px;
+}
+.progress {
+  position: absolute;
+  inset: auto 0 -1px;
+  height: 2px;
+  background: linear-gradient(90deg, var(--ruby-b), var(--ruby-a));
+  scale: 0 1;
+  transform-origin: 0;
+}
+@supports (animation-timeline: scroll()) {
+  .progress {
+    animation: fill linear both;
+    animation-timeline: scroll(root);
+  }
+}
+
+/* The cover */
+.cover {
+  border-bottom: 1px solid var(--line);
+  background:
+    radial-gradient(46% 70% at 88% 0%, light-dark(rgb(196 90 111 / 0.15), rgb(157 58 79 / 0.32)), transparent),
+    radial-gradient(40% 60% at 0% 100%, light-dark(rgb(107 116 120 / 0.13), rgb(107 116 120 / 0.14)), transparent);
+}
+.cover-inner {
+  display: grid;
+  grid-template-columns: minmax(0, 1.55fr) minmax(0, 1fr);
+  gap: clamp(30px, 3.4vw, 48px) clamp(32px, 5vw, 84px);
+  max-width: calc(var(--wide) + 2 * var(--edge));
+  margin: auto;
+  padding: clamp(36px, 5vw, 68px) var(--edge) clamp(34px, 4vw, 60px);
+}
+.cover-text {
+  align-self: center;
+}
+.cover h1 {
+  max-width: 13ch;
+  font-size: clamp(2.5rem, 1.4rem + 3.5vw, 4.5rem);
+  letter-spacing: -0.045em;
+  line-height: 1;
+}
+.cover .lead {
+  max-width: 62ch;
+  margin-top: 24px;
+}
+.cover-about {
+  max-width: 72ch;
+  margin-top: 12px;
+  color: var(--faint);
+}
+.cover .actions {
+  margin-top: 28px;
+}
+.cover .quiet {
+  margin-left: 6px;
+}
+.tasks {
+  align-self: center;
+  padding: 20px 20px 10px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: var(--surface);
+  box-shadow: var(--lift);
+}
+.tasks h2 {
+  padding: 0 6px 8px;
+  font-size: 1.02rem;
+  letter-spacing: -0.01em;
+}
+.tasks li + li {
+  border-top: 1px solid var(--line);
+}
+.tasks a {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  min-height: 45px;
+  padding: 9px 6px;
+  color: var(--soft);
+  font-weight: 520;
+  line-height: 1.35;
+  transition:
+    color 0.2s,
+    padding 0.35s var(--ease);
+}
+.tasks a:hover {
+  padding-left: 11px;
+  color: var(--ruby);
+}
+.tasks .icon {
+  width: 17px;
+  color: var(--ruby);
+}
+.map {
+  grid-column: 1 / -1;
+}
+.map ol {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 12px;
+}
+.map :is(a.spot, div.spot) {
+  display: grid;
+  align-content: start;
+  gap: 3px;
+  height: 100%;
+  padding: 16px 18px 15px;
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  background: linear-gradient(170deg, var(--surface), light-dark(#fbfcfc, #101417));
+  line-height: 1.35;
+  transition:
+    translate 0.4s var(--ease),
+    box-shadow 0.4s;
+}
+.map a.spot:hover {
+  box-shadow: 0 18px 32px -24px var(--shade-deep);
+  translate: 0 -3px;
+}
+.map .spot > .icon {
+  width: 24px;
+  height: 24px;
+  margin-bottom: 9px;
+  color: var(--ruby);
+}
+.map strong {
+  font-size: 1.02rem;
+  font-weight: 620;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+.map small {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 0.84rem;
+  line-height: 1.45;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.map-number {
+  position: absolute;
+  top: 13px;
+  right: 17px;
+  color: light-dark(#a9b2b8, #4b555b);
+  font-size: 1.55rem;
+  font-weight: 640;
+  letter-spacing: -0.04em;
+  line-height: 1.2;
+}
+.map-agents .spot {
+  border-color: color-mix(in srgb, var(--ruby) 34%, var(--line));
+  background: linear-gradient(160deg, var(--wash), transparent 70%) var(--surface);
+}
+.map-agents p {
+  display: grid;
+  margin-top: 7px;
+}
+.map-agents p > * {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block: 4px;
+  color: var(--ruby);
+  font-size: 0.88rem;
+  font-weight: 580;
+  text-align: left;
+}
+.map-agents p > :hover {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.map-agents p .icon {
+  width: 16px;
+}
+
+/* Contents on the left, the text, and what is in this part on the right */
+.docs-body {
+  display: grid;
+  grid-template-columns: 238px minmax(0, 752px) 214px;
+  justify-content: space-between;
+  gap: clamp(26px, 3.2vw, 52px);
+  max-width: calc(var(--wide) + 2 * var(--edge));
+  margin: auto;
+  padding-inline: var(--edge);
+}
+.contents,
+.rail {
+  position: sticky;
+  top: var(--top);
+  max-height: calc(100dvh - var(--top));
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: none;
+}
+.contents {
+  margin-left: -12px;
+  padding: 30px 0 40px;
+}
+.search-field {
+  display: none;
+}
+.contents > ol > li > a {
+  position: relative;
+  display: flex;
+  gap: 8px;
+  padding: 7px 12px;
+  border-radius: 10px;
+  color: var(--soft);
+  font-size: 0.94rem;
+  font-weight: 560;
+  line-height: 1.4;
+  transition:
+    color 0.2s,
+    background 0.2s;
+}
+.contents .number {
+  flex: none;
+  width: 1.7em;
+  color: var(--faint);
+  font-size: 0.86em;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.63;
+}
+.contents a:hover {
+  color: var(--text);
+}
+.contents > ol > .now > a {
+  background: var(--wash);
+  color: var(--ruby);
+}
+.contents > ol > .now .number,
+.contents > ol > .read .number {
+  color: var(--ruby);
+}
+.fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows 0.45s var(--ease);
+}
+.fold > ol,
+.rail > ol {
+  position: relative;
+}
+.fold > ol {
+  min-height: 0;
+  margin-left: 21px;
+  overflow: hidden;
+  visibility: hidden;
+  transition: visibility 0.45s;
+}
+.now > .fold,
+:root:not(.js) .fold {
+  grid-template-rows: 1fr;
+}
+.now > .fold > ol,
+:root:not(.js) .fold > ol {
+  visibility: visible;
+}
+:is(.fold, .rail) > ol::before,
+:is(.fold, .rail) > ol::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  width: 2px;
+  border-radius: 2px;
+}
+:is(.fold, .rail) > ol::before {
+  inset-block: 4px;
+  background: var(--line);
+}
+:is(.fold, .rail) > ol::after {
+  top: 0;
+  height: var(--mark-height, 0);
+  background: linear-gradient(var(--ruby-a), var(--ruby-b));
+  translate: 0 var(--mark-top, 0);
+  transition:
+    translate 0.4s var(--ease),
+    height 0.4s var(--ease);
+}
+:is(.fold, .rail) li a {
+  display: block;
+  padding: 4px 8px 4px 17px;
+  color: var(--soft);
+  font-size: 0.88rem;
+  line-height: 1.42;
+  transition: color 0.2s;
+}
+:is(.fold, .rail) li a:hover {
+  color: var(--text);
+}
+:is(.fold, .rail) [aria-current] {
+  color: var(--ruby);
+  font-weight: 580;
+}
+.rail {
+  padding: 34px 0 40px;
+}
+.rail > p {
+  margin-bottom: 9px;
+  font-size: 0.88rem;
+  font-weight: 620;
+}
+.rail .h4 a {
+  padding-left: 30px;
+  color: var(--faint);
+  font-size: 0.84rem;
+}
+.rail .h4 [aria-current] {
+  color: var(--ruby);
+}
+.rail-tools {
+  display: grid;
+  gap: 2px;
+  margin-top: 18px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+.rail-tools > * {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding-block: 4px;
+  color: var(--faint);
+  font-size: 0.86rem;
+  font-weight: 540;
+  transition: color 0.2s;
+}
+.rail-tools > :is(:hover, .done) {
+  color: var(--ruby);
+}
+.rail-tools .icon {
+  width: 16px;
+}
+@media (min-width: 1181px) {
+  /* The list on the right shows the topics. */
+  .js .fold {
+    display: none;
+  }
+}
+
+/* A part opens like a chapter. */
+.part {
+  padding-block: 66px 40px;
+}
+.part + .part {
+  border-top: 1px solid var(--line);
+}
+.part-head {
+  position: relative;
+  isolation: isolate;
+  margin-bottom: 20px;
+}
+.part-head::after {
+  content: attr(data-number);
+  position: absolute;
+  right: -4px;
+  bottom: -6px;
+  z-index: -1;
+  background: linear-gradient(165deg, light-dark(#c3cad0, #3f484d), transparent 92%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  font-size: clamp(6.5rem, 13vw, 10.5rem);
+  font-weight: 760;
+  letter-spacing: -0.07em;
+  line-height: 0.8;
+}
+.part-number {
+  display: inline-flex;
+  align-items: center;
+  gap: 9px;
+  margin-bottom: 15px;
+  color: var(--ruby) !important;
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+.part-number .icon {
+  width: 34px;
+  height: 34px;
+  padding: 7px;
+  border-radius: 10px;
+  background: var(--metal);
+  color: #fff;
+}
+.part-head h2 {
+  max-width: 13ch;
+  scroll-margin-top: calc(var(--top) + 78px);
+  font-size: clamp(2.2rem, 1.5rem + 2.2vw, 3.3rem);
+  letter-spacing: -0.04em;
+  line-height: 1.02;
+}
+.part-head + p {
+  color: var(--soft);
+  font-size: 1.15rem;
+  line-height: 1.55;
+}
+html[data-page='docs'] {
+  scroll-padding-top: 0;
+}
+.prose :is(h3, h4) {
+  scroll-margin-top: calc(var(--top) + 26px);
+}
+.topic {
+  padding-top: 46px;
+}
+.topic > h3 {
+  margin-bottom: 13px;
+  font-size: 1.6rem;
+  letter-spacing: -0.028em;
+}
+.entry {
+  padding-top: 32px;
+}
+.entry > h4 {
+  margin-bottom: 10px;
+  font-size: 1.16rem;
+  letter-spacing: -0.015em;
+}
+
+/* Every command is a card. */
+.commands .topic > h3 {
+  scroll-margin-top: calc(var(--top) + 84px);
+  font-size: 1.75rem;
+}
+.commands .entry {
+  margin-top: 16px;
+  padding: 19px 22px 21px;
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  background: linear-gradient(170deg, var(--surface), light-dark(#fbfcfc, #101417));
+}
+.commands .entry > h4 {
+  scroll-margin-top: calc(var(--top) + 84px);
+  margin-bottom: 7px;
+  font: 640 1.06rem/1.4 var(--mono);
+  letter-spacing: -0.02em;
+}
+.commands .entry .table {
+  border-width: 1px 0 0;
+  border-radius: 0;
+  background: none;
+}
+/* What two columns are about is clear without a title. */
+.commands .entry .table[data-columns='2'] thead {
+  display: none;
+}
+.commands .entry .table thead th {
+  background: none;
+}
+.commands .entry .table :is(th, td) {
+  padding: 9px 12px 9px 0;
+}
+.commands .entry .table tbody tr:hover {
+  background: none;
+}
+.commands .entry .table tbody tr:hover td:first-child code {
+  background: var(--wash);
+  color: var(--ruby);
+}
+.docs-end {
+  margin-block: 30px 72px;
+}
+.docs-end p {
+  display: flex;
+  gap: 14px;
+  padding: 18px 22px;
+  border: 1px solid var(--line);
+  border-radius: 16px;
+  background: var(--surface);
+}
+.docs-end .icon {
+  width: 24px;
+  height: 24px;
+  color: var(--ruby);
+}
+.docs-end:hover .shackle {
+  transform: rotate(32deg);
+}
+.filter {
+  position: sticky;
+  top: calc(var(--top) + 12px);
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  scroll-margin-top: calc(var(--top) + 12px);
+  margin-top: 26px;
+  padding: 0 17px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  -webkit-backdrop-filter: blur(12px);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 16px 34px -22px var(--shade-deep);
+}
+.filter:focus-within {
+  border-color: var(--ruby);
+  box-shadow: 0 0 0 4px var(--wash);
+}
+.filter .icon {
+  color: var(--ruby);
+}
+.filter input {
+  flex: 1;
+  min-width: 0;
+  height: 48px;
+  border: 0;
+  background: none;
+  outline: none;
+}
+.filter output {
+  color: var(--faint);
+  font-size: 0.86rem;
+  white-space: nowrap;
+}
+.filtering .no-match {
+  display: none;
+}
+
+@media (max-width: 1180px) {
+  .docs-body {
+    grid-template-columns: 246px minmax(0, 768px);
+  }
+  .rail {
+    display: none;
+  }
+  .map ol {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+@media (max-width: 960px) {
+  .cover-inner {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .cover h1 {
+    max-width: 17ch;
+  }
+  .docs-body {
+    display: block;
+  }
+  .bar-inner {
+    gap: 8px;
+  }
+  .js .bar-groups {
+    display: none;
+  }
+  .js .bar-contents {
+    display: flex;
+    flex: 1;
+    align-items: center;
+    gap: 11px;
+    min-width: 0;
+    height: 100%;
+    font-size: 0.95rem;
+    font-weight: 580;
+    text-align: left;
+  }
+  .bar-contents span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .bar-contents .icon {
+    color: var(--ruby);
+  }
+  .bar-contents .icon:last-child {
+    width: 17px;
+    transition: rotate 0.35s var(--ease);
+  }
+  .bar-contents[aria-expanded='true'] .icon:last-child {
+    rotate: 180deg;
+  }
+  /* The contents cover the page below the bar. */
+  .js .contents-side {
+    position: fixed;
+    inset: calc(var(--head) + var(--top)) 0 0;
+    z-index: 39;
+    background: var(--bg);
+    opacity: 0;
+    visibility: hidden;
+    translate: 0 -12px;
+    transition:
+      opacity 0.25s,
+      translate 0.35s var(--ease),
+      visibility 0.25s;
+  }
+  .js.stuck .contents-side {
+    inset: var(--top) 0 0;
+  }
+  .js .contents-side.open {
+    opacity: 1;
+    visibility: visible;
+    translate: none;
+  }
+  .contents {
+    position: static;
+    max-height: 100%;
+    margin: 0;
+    padding: 18px calc(var(--edge) - 12px) 60px;
+  }
+  .js .search-field {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: calc(100% - 24px);
+    height: 46px;
+    margin: 0 12px 12px;
+    padding-inline: 14px 10px;
+    border: 1px solid var(--line-strong);
+    border-radius: 13px;
+    background: var(--surface);
+    color: var(--faint);
+  }
+  .search-field span {
+    margin-right: auto;
+  }
+  .contents > ol > li > a {
+    padding-block: 10px;
+    font-size: 1.04rem;
+  }
+  .fold li a {
+    padding-block: 8px;
+    font-size: 0.97rem;
+  }
+  .part {
+    padding-top: 48px;
+  }
+  .filter {
+    position: static;
+  }
+  .commands :is(h3, h4) {
+    scroll-margin-top: calc(var(--top) + 26px) !important;
+  }
+}
+@media (max-width: 640px) {
+  [data-page='docs'] {
+    --head: 58px;
+  }
+  .cover .button {
+    flex: 1 1 100%;
+  }
+  .cover .quiet {
+    margin: 0;
+  }
+  /* There is no room for a map. The names of the parts are enough. */
+  .map ol {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .map a.spot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 14px 8px 12px;
+    border-radius: 99px;
+  }
+  .map a.spot :is(.icon, small) {
+    display: none;
+  }
+  .map-number {
+    position: static;
+    color: var(--ruby);
+    font-size: 0.86rem;
+    letter-spacing: 0;
+  }
+  .map a.spot strong {
+    font-size: 0.94rem;
+    font-weight: 560;
+  }
+  .map-agents {
+    width: 100%;
+    margin-top: 6px;
+  }
+  .commands .entry {
+    padding: 16px 16px 6px;
+  }
+  .commands .entry .table tbody tr {
+    padding: 11px 0;
+  }
+  .commands .entry .table td {
+    padding: 1px 0;
+  }
+}
+
+/* A page that doesn't exist */
+.missing {
+  display: grid;
+  justify-items: center;
+  align-content: center;
+  gap: 20px;
+  min-height: 72vh;
+  padding: 60px var(--edge);
+  text-align: center;
+}
+.missing h1 {
+  font-size: clamp(2.2rem, 1.4rem + 3vw, 3.6rem);
+  letter-spacing: -0.04em;
+}
+.missing-code {
+  color: var(--cipher);
+  font: 650 clamp(1.4rem, 5.6vw, 3.4rem) / 1.2 var(--mono);
+  letter-spacing: 0.02em;
+}
+.missing .lead {
+  max-width: 48ch;
+}
+.missing .actions {
+  justify-content: center;
+}

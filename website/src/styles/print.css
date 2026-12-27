@@ -1,0 +1,92 @@
+/* On paper: everything is open, and nothing moves. */
+@media print {
+  :root {
+    color-scheme: light;
+    --bg: #fff;
+    --dark: 0;
+  }
+  body {
+    font-size: 10pt;
+  }
+  .skip,
+  .top,
+  .bottom,
+  .search-field,
+  .fold,
+  .rail,
+  .cover .actions,
+  .tasks,
+  .map,
+  .copy,
+  .filter,
+  .tab-list,
+  .composer,
+  .tui-keys,
+  .demo-add,
+  .demo-way,
+  .demo-who,
+  .demo-pause,
+  .segmented,
+  .barrier em,
+  .docs-end {
+    display: none !important;
+  }
+  .cover {
+    border: 0;
+    background: none;
+  }
+  .cover-inner,
+  .docs-body {
+    display: block;
+    padding: 0;
+  }
+  /* The contents fill the first page. */
+  .js .contents-side {
+    position: static;
+    margin-top: 24pt;
+    opacity: 1;
+    visibility: visible;
+    translate: none;
+  }
+  .contents {
+    position: static;
+    max-height: none;
+    margin: 0;
+    padding: 0;
+  }
+  .contents > ol {
+    columns: 2;
+  }
+  .contents > ol > li > a {
+    padding: 5px 0;
+    background: none !important;
+    color: var(--text) !important;
+  }
+  .js .tabs .tab-panel,
+  .js .tab-title {
+    display: block !important;
+    visibility: visible !important;
+  }
+  .demo-stage {
+    grid-template-columns: 1fr 1fr !important;
+    gap: 14px !important;
+  }
+  .part {
+    break-before: page;
+    padding-top: 0;
+  }
+  .code pre {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  :is(h2, h3, h4, .part-head) {
+    break-after: avoid;
+  }
+  :is(.code, .alert, .table tr, .demo, .keys, .quantum, .tui) {
+    break-inside: avoid;
+  }
+  * {
+    animation: none !important;
+    box-shadow: none !important;
+  }
+}
