@@ -16,6 +16,7 @@ SLV is implemented as a single Rust workspace at the repository root.
 - `charts/slv` — single Helm chart supporting `operator`, `job`, and `cronjob` modes.
 - `k8s/` — CRD and sample manifests.
 - `tests/parity` — static fixtures and Rust/PTY/shared-library smoke tests.
+- `tests/k8s` — the operator and the jobs in a real cluster.
 - `website/` — the website, with all documentation in `website/content/docs.md`.
 
 ## Development
@@ -49,6 +50,19 @@ scripts/local-dry-run.sh
 scripts/validate-installers.sh
 scripts/helm-dry-run.sh
 ```
+
+To try the operator, the jobs and the chart in a real cluster, you need Docker,
+kind, kubectl and Helm. The test makes a cluster of its own, never touches
+another one, and deletes it at the end. CI runs it for every change and before
+every release.
+
+```bash
+python3 tests/k8s/operator_e2e.py path/to/static/linux/slv
+```
+
+On macOS, build the Linux binary with `cargo zigbuild --target
+aarch64-unknown-linux-musl -p slv-app`, and add `--slv target/debug/slv` for the
+command that runs on your computer.
 
 The hidden experimental `slv web` REST API remains a deferred gap in
 `crates/slv-api`.

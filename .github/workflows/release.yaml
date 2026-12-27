@@ -313,25 +313,9 @@ jobs:
         run: |
           set -euo pipefail
           repository_lower="${GITHUB_REPOSITORY,,}"
-          mkdir -p charts/slv/templates
-          echo '{{- define "slv.crd" -}}' > charts/slv/templates/_crd.tpl
-          cat k8s/crd/slv.sh_slvs.yaml >> charts/slv/templates/_crd.tpl
-          echo '{{- end -}}' >> charts/slv/templates/_crd.tpl
-          sed -i "s/0\\.0\\.0/${VERSION}/g" charts/slv/Chart.yaml
-          python3 - "$repository_lower" <<'PY'
-          import sys
-          from pathlib import Path
-          repository = f"ghcr.io/{sys.argv[1]}"
-          path = Path("charts/slv/values.yaml")
-          text = path.read_text()
-          if 'imageRepository: ""' not in text:
-              raise SystemExit(f"imageRepository placeholder missing in {path}")
-          path.write_text(text.replace('imageRepository: ""', f'imageRepository: "{repository}"'))
-          PY
-          helm lint ./charts/slv >/dev/null
-          helm package ./charts/slv --version "${VERSION}" --destination .
+          chart="$(scripts/package-chart.sh "$VERSION" "ghcr.io/${repository_lower}" .)"
           helm registry login ghcr.io -u "${{ github.actor }}" -p "${{ secrets.GITHUB_TOKEN }}"
-          helm push "./slv-${VERSION}.tgz" "oci://ghcr.io/${repository_lower}/charts"
+          helm push "$chart" "oci://ghcr.io/${repository_lower}/charts"
       - name: Helm chart dry run
         if: github.event_name != 'push'
         env:
