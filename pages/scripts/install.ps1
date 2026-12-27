@@ -18,7 +18,16 @@ $BinDir = if ($SLVInstall) {
 
 $SLVZip = "$BinDir\slv.zip"
 $SLVExe = "$BinDir\slv.exe"
-$Target = 'windows_amd64'
+# A 32-bit process only finds the real processor in the first one.
+$Processor = "${env:PROCESSOR_ARCHITEW6432}"
+if (!$Processor) {
+  $Processor = "${env:PROCESSOR_ARCHITECTURE}"
+}
+$Target = switch ($Processor) {
+  'ARM64' { 'windows_arm64' }
+  { $_ -in 'AMD64', '' } { 'windows_amd64' }
+  default { throw "There is no SLV for ${Processor}" }
+}
 
 $SlvRepo = if ($env:SLV_REPO) { $env:SLV_REPO } else { '__SLV_REPOSITORY__' }
 if ($SlvRepo -like '*__SLV_*') {
@@ -26,11 +35,12 @@ if ($SlvRepo -like '*__SLV_*') {
   exit 1
 }
 
-$DownloadUrl = if (!$Version) {
-  "https://github.com/${SlvRepo}/releases/latest/download/slv_${Target}.zip"
+$Release = if (!$Version) {
+  "https://github.com/${SlvRepo}/releases/latest/download"
 } else {
-  "https://github.com/${SlvRepo}/releases/download/${Version}/slv_${Target}.zip"
+  "https://github.com/${SlvRepo}/releases/download/${Version}"
 }
+$DownloadUrl = "${Release}/slv_${Target}.zip"
 
 if (!(Test-Path $BinDir)) {
   New-Item $BinDir -ItemType Directory | Out-Null
@@ -39,6 +49,19 @@ if (!(Test-Path $BinDir)) {
 curl.exe --fail -Lo $SLVZip $DownloadUrl
 if ($LASTEXITCODE -ne 0) {
   throw "Could not download ${DownloadUrl}"
+}
+
+$Checksums = "$BinDir\slv_checksums.txt"
+curl.exe --fail --silent -Lo $Checksums "${Release}/slv_checksums.txt"
+$Expected = if ($LASTEXITCODE -eq 0) {
+  Get-Content $Checksums | Where-Object { $_.EndsWith("  slv_${Target}.zip") } | ForEach-Object { $_.Split(' ')[0] }
+}
+Remove-Item $Checksums -ErrorAction SilentlyContinue
+if (!$Expected) {
+  Write-Warning 'The checksum of the download could not be verified'
+} elseif ((Get-FileHash -Algorithm SHA256 $SLVZip).Hash -ne $Expected) {
+  Remove-Item $SLVZip
+  throw 'The download is damaged, because its checksum is wrong. Please try again'
 }
 
 tar.exe xf $SLVZip -C $BinDir
