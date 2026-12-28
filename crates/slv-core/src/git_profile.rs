@@ -226,7 +226,7 @@ fn setup_impl(
     builder.fetch_options(fetch_options);
     let branch = config.get(CONFIG_BRANCH_KEY).cloned().unwrap_or_default();
     if !branch.is_empty() {
-        builder.branch(&branch);
+        builder.branch(&branch).map_err(map_git_error)?;
     }
     builder.clone(&url, Path::new(dir)).map_err(map_git_error)?;
     Ok(())
@@ -436,7 +436,7 @@ mod tests {
         // Seed an initial commit directly in a bootstrap clone.
         let seed_path = work.join("seed");
         let mut init_opts = git2::RepositoryInitOptions::new();
-        init_opts.initial_head("main");
+        init_opts.initial_head("main").unwrap();
         let seed_repo = Repository::init_opts(&seed_path, &init_opts).unwrap();
         fs::write(seed_path.join("seed.txt"), "seed").unwrap();
         let mut index = seed_repo.index().unwrap();

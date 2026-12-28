@@ -19,9 +19,6 @@ yanked = "deny"
 ignore = [
   # chrono: Nobody maintains it any more, but nothing is wrong with it.
   "RUSTSEC-2026-0543",
-  # git2: Only for programs that look at the differences between files, and SLV doesn't. Version 0.22
-  # solves it.
-  "RUSTSEC-2026-0706",
 ]
 
 [licenses]
