@@ -65,38 +65,6 @@
   text-align: center;
 }
 
-/* Two ribbons of ruby and titanium come together, and a light runs over them. */
-.emblem {
-  position: relative;
-  width: var(--size);
-}
-.emblem::before {
-  content: '';
-  position: absolute;
-  inset: -62%;
-  z-index: -1;
-  --halo: light-dark(rgb(196 90 111 / 0.27), rgb(176 66 89 / 0.5));
-  background: radial-gradient(closest-side, var(--halo), color-mix(in srgb, var(--halo) 46%, transparent) 38%, color-mix(in srgb, var(--halo) 13%, transparent) 70%, transparent);
-}
-.emblem > div {
-  position: relative;
-  transition: transform 0.5s var(--ease);
-}
-.emblem .logo {
-  display: block;
-  width: 100%;
-  filter: drop-shadow(0 26px 30px light-dark(rgb(60 24 34 / 0.3), rgb(0 0 0 / 0.7)));
-}
-.emblem > div::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(112deg, transparent 38%, rgb(255 255 255 / 0.78) 50%, transparent 62%) 160% 0 / 260% 100% no-repeat;
-  -webkit-mask: var(--shape) center / contain no-repeat;
-  mask: var(--shape) center / contain no-repeat;
-  opacity: 0;
-  pointer-events: none;
-}
 /* Gets smaller faster than the window, so that a low one has room for everything. */
 .hero .emblem {
   --size: clamp(56px, 24svh - 78px, 158px);
@@ -368,30 +336,6 @@
       animation-timeline: view(var(--top) 0px);
       animation-range: exit 35% exit 80%;
     }
-  }
-}
-@keyframes glow {
-  from {
-    opacity: 0;
-    scale: 0.5;
-  }
-  45% {
-    opacity: 1;
-    scale: 1.14;
-  }
-}
-@keyframes gleam {
-  0% {
-    background-position-x: 160%;
-    opacity: 0;
-  }
-  25%,
-  70% {
-    opacity: 1;
-  }
-  100% {
-    background-position-x: -60%;
-    opacity: 0;
   }
 }
 @keyframes wheel {
@@ -1245,21 +1189,6 @@
   margin-top: auto;
   padding-top: 15px;
 }
-/* A light that follows the pointer along the edge. */
-.spot {
-  position: relative;
-}
-.spot::before {
-  content: '';
-  position: absolute;
-  inset: -1px;
-  padding: 1px;
-  border-radius: inherit;
-  background: radial-gradient(230px circle at var(--px, -400px) var(--py, -400px), var(--glow), transparent 72%);
-  -webkit-mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
-  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
-  pointer-events: none;
-}
 .swap,
 .diff {
   overflow: hidden;
@@ -1600,18 +1529,6 @@
         animation-range: entry 10% cover 42%;
       }
     }
-  }
-}
-@keyframes assemble-ruby {
-  from {
-    transform: translate(-46px, -52px);
-    opacity: 0;
-  }
-}
-@keyframes assemble-titanium {
-  from {
-    transform: translate(46px, -52px);
-    opacity: 0;
   }
 }
 

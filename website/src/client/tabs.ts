@@ -36,9 +36,9 @@ export function walk(event: KeyboardEvent, tabs: HTMLElement[]): HTMLElement | u
   return tabs.at(next % tabs.length);
 }
 
-export function setUpTabs(): void {
+export function setUpTabs(inside: ParentNode = document): void {
   const preferred = PREFERRED[currentSystem()];
-  for (const group of all('[data-tabs]')) {
+  for (const group of all('[data-tabs]', inside)) {
     const list = group.querySelector<HTMLElement>('[role=tablist]')!;
     const tabs = all('[role=tab]', list);
     list.addEventListener('click', ({ target }) => {

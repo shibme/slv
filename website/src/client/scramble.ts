@@ -7,14 +7,21 @@ const smallLetter = (): string => pick('aacefijklrstvyz7');
 
 const running = new WeakMap<HTMLElement, number>();
 
+/** Shows a text at once, also while the element still dissolves into another one. */
+export function settle(element: HTMLElement, text: string): void {
+  cancelAnimationFrame(running.get(element) ?? 0);
+  element.textContent = text;
+}
+
 /** Lets a text dissolve into another one, letter by letter, the way encrypted values look. */
 export function scramble(element: HTMLElement, text: string, duration = 620, letter = randomLetter): void {
-  cancelAnimationFrame(running.get(element) ?? 0);
   const before = element.textContent ?? '';
-  if (calm.matches || before === text) {
-    element.textContent = text;
+  // Nothing moves while the page is hidden.
+  if (calm.matches || document.hidden || before === text) {
+    settle(element, text);
     return;
   }
+  cancelAnimationFrame(running.get(element) ?? 0);
   const start = performance.now();
   let drawn = 0;
   const draw = (now: number): void => {

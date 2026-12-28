@@ -1,9 +1,9 @@
 import { copy } from './copy.ts';
-import { all, calm, eachFrame, one, slide, wave } from './dom.ts';
+import { all, calm, one, slide, wave } from './dom.ts';
 import { decrypt, scramble } from './scramble.ts';
+import { followPointer } from './spot.ts';
 import { setUpTabs } from './tabs.ts';
-
-const root = document.documentElement;
+import { switchTheme } from './theme.ts';
 
 /** Interactive pieces. Their code is loaded shortly before somebody gets to them. */
 const PIECES: Record<string, () => Promise<{ default: (element: HTMLElement) => void }>> = {
@@ -59,35 +59,6 @@ if (parts.length) {
   for (const section of all('main > section')) middle.observe(section);
 }
 
-/* Light and dark. Without a choice, the site follows the system. */
-const prefersDark = matchMedia('(prefers-color-scheme: dark)');
-const isDark = (): boolean => (root.dataset.theme ? root.dataset.theme === 'dark' : prefersDark.matches);
-
-function switchTheme(button: HTMLElement): void {
-  const theme = isDark() ? 'light' : 'dark';
-  try {
-    if ((theme === 'dark') === prefersDark.matches) localStorage.removeItem('slv-theme');
-    else localStorage.setItem('slv-theme', theme);
-  } catch {
-    // Some browsers don't let pages remember anything. The choice is good for this page then.
-  }
-  const apply = (): void => void (root.dataset.theme = theme);
-  if (!document.startViewTransition || calm.matches) {
-    apply();
-    return;
-  }
-  const { left, top, width, height } = button.getBoundingClientRect();
-  const [x, y] = [left + width / 2, top + height / 2];
-  root.style.setProperty('--reveal-x', `${x}px`);
-  root.style.setProperty('--reveal-y', `${y}px`);
-  root.style.setProperty('--reveal-r', `${Math.hypot(Math.max(x, innerWidth - x), Math.max(y, innerHeight - y))}px`);
-  root.classList.add('switching');
-  const change = document.startViewTransition(apply);
-  // If somebody presses the button again, the next change replaces this one.
-  change.ready.catch(() => undefined);
-  void change.finished.finally(() => root.classList.remove('switching'));
-}
-
 const openSearch = async (address: string): Promise<void> => (await import('./palette.ts')).openPalette(address);
 
 document.addEventListener('click', ({ target }) => {
@@ -107,27 +78,7 @@ document.addEventListener('keydown', (event) => {
   }
 });
 
-/* A light that follows the pointer along the edges of cards */
-const spots = all('.spot');
-if (spots.length && matchMedia('(hover: hover)').matches) {
-  const pointer = { x: 0, y: 0 };
-  const shine = eachFrame(() => {
-    for (const spot of spots) {
-      const { left, top, right, bottom } = spot.getBoundingClientRect();
-      if (pointer.x < left - 260 || pointer.x > right + 260 || pointer.y < top - 260 || pointer.y > bottom + 260) continue;
-      spot.style.setProperty('--px', `${pointer.x - left}px`);
-      spot.style.setProperty('--py', `${pointer.y - top}px`);
-    }
-  });
-  document.addEventListener(
-    'pointermove',
-    ({ clientX, clientY }) => {
-      Object.assign(pointer, { x: clientX, y: clientY });
-      shine();
-    },
-    { passive: true },
-  );
-}
+followPointer();
 
 /* The large logo turns a little towards the pointer. */
 for (const emblem of calm.matches ? [] : all('[data-shine]')) {
