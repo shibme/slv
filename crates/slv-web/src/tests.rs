@@ -37,7 +37,8 @@ fn start_with(idle: Duration) -> Slv {
     let listener = server::listen(Some(0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let (handle, terminal) = Handle::new();
-    let folder = std::env::temp_dir();
+    // Other tests write vaults into the temporary folder, and the page would hear of them.
+    let folder = "/does/not/exist".into();
     let shared = Shared::new(folder, port, idle, handle);
     let listener = tokio::net::TcpListener::from_std(listener).unwrap();
     tokio::spawn(server::serve(listener, Arc::clone(&shared)));
