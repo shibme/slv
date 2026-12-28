@@ -91,9 +91,9 @@ npm run check && npm run build && npm test
   Markdown at `/docs.md`, and feeds the search. The build fails on broken links.
 - `content/llms.md` is the guide for AI agents, served at `/llms.txt`.
 - `data/tui.json` holds recorded screens of `slv tui` for the interactive demo.
-  `data/record.py` records them again when the interface has changed. The version in
-  the recording doesn't matter: `pages.yaml` asks the latest release for its own, and
-  the demo shows that.
+  CI opens every page of it with each build. If one looks different, that fails, and
+  `data/record.py` has to record them again. The version in the recording doesn't
+  matter: `pages.yaml` asks the latest release for its own, and the demo shows that.
 - `src/pages` and `src/widgets.ts` make the HTML, `src/client` runs in the browser.
 - `src/styles/base.css` names the colors, each with a value for light and for dark.
   A test makes sure that no part of the page is fixed to one of them.

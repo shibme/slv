@@ -7,12 +7,18 @@ a container, with an `slv` for Linux (takes about ten minutes):
     docker run --rm -v "$PWD:/repo" -v "$PWD/slv:/usr/local/bin/slv" debian sh -c '
         apt-get update -q && apt-get install -yq git python3 python3-pyte &&
         python3 /repo/website/data/record.py /repo/website/data/tui.json'
+
+With `--check` in front of the file, it only opens every page once, and says
+whether it still looks as it was recorded. CI does that with every build. The
+version in the recording doesn't matter, because the website shows the one of
+the latest release.
 """
 
 import fcntl
 import json
 import os
 import pty
+import re
 import select
 import shutil
 import struct
@@ -22,6 +28,7 @@ import termios
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import zip_longest
 from multiprocessing import Pool, Queue
 from pathlib import Path
 
@@ -40,6 +47,8 @@ ENTER, TAB, ESCAPE = "\r", "\t", "\x1b"
 KEYS = ["1", "2", "3", "4", "5", "j", "k", "m", "x", "l", ENTER, TAB, ESCAPE]
 # Not a key: what happens if nobody presses one. A secret on the screen hides again.
 WAIT, HIDES_AFTER = "wait", 10.6
+# How long a page needs to appear after a key. A busy computer gets more time.
+PAUSE, LONGER = 0.35, [1, 3]
 
 # Every page, and the keys that lead to it from the start.
 VAULT = "1\t\r"
@@ -166,15 +175,15 @@ def with_real_name(row):
     return row[:at] + [(letter, *cell[1:]) for letter, cell in zip(APP.name, row[at:])] + row[at + len(APP.name):]
 
 
-def play(path, wait=0):
+def play(path, wait=0, pause=PAUSE):
     """Starts the program with the same data as before and types a path."""
     shutil.rmtree(copy, ignore_errors=True)
     shutil.copytree(SAVED, copy)
-    keys, opened, locked = [("", 0.35, "Main Menu")], False, False
+    keys, opened, locked = [("", pause, "Main Menu")], False, False
     for index, key in enumerate(path):
         # This takes a while, because the password has to be turned into a key.
         opens = (key == ENTER and not opened and TAB in path[:index]) or (key == "l" and locked)
-        keys.append((key, 0.35, "[UNLOCKED]") if opens else (key, 0.35))
+        keys.append((key, pause, "[UNLOCKED]") if opens else (key, pause))
         opened, locked = opened or opens, (key == "l" and opened) != locked
     if wait:
         keys.append(("", wait))
@@ -255,14 +264,71 @@ def find(screens, result, name, key):
     return next((other for other in alike if STATES[other] == STATES[name] + key), alike[0] if alike else None)
 
 
-def main(target):
-    prepare()
+def workers():
     numbers = Queue()
     for number in range(WORKERS):
         numbers.put(10 + number)
+    return Pool(WORKERS, take_copy, [numbers])
+
+
+# The top of every page. How wide its columns are depends on the version.
+TOP = 8
+ABOUT = re.compile(r"((SLV |Rust )?Version|Built At|Release|Git Commit|Platform)\s*")
+# Keys, the ends of keys that are cut off, and times
+RANDOM = re.compile(r"SLV_[A-Z]{3}_[A-Z2-7]*…?|[A-Z2-7]{12,}…?|[A-Z2-7]+…|\d{4}-\d\d-\d\dT[\d:]{8}\+\d\d:\d\d")
+
+
+def steady(rows, looks):
+    """What a page always looks like: every row as [(look, text), ...], without what is new each time."""
+    page = []
+    for number, row in enumerate(rows):
+        runs, label = [], ""
+        for look, text in row:
+            text, label = "" if ABOUT.fullmatch(label) else text, text
+            # Further down, a text that moves is a change as well.
+            text = RANDOM.sub("*", text) if number < TOP else RANDOM.sub(lambda found: "*" * len(found.group()), text)
+            runs.append((looks[look], " ".join(text.split()) if number < TOP else text))
+        page.append(runs)
+    return page
+
+
+def check(target):
+    """Compares the pages of the program with those of a recording."""
+    recording = json.loads(Path(target).read_text())
+    looks = [tuple(look) for look in recording["styles"]]
+    recorded = {name: steady([recording["rows"][row] for row in rows], looks) for name, rows in recording["screens"].items()}
+    prepare()
+    pages, different = {}, list(STATES)
+    with workers() as pool:
+        for pause in [PAUSE, *LONGER]:
+            for name, cells in zip(different, pool.starmap(play, [(STATES[name], 0, pause) for name in different])):
+                styles = {}
+                rows = [compact(row, styles) for row in cells or []]
+                pages[name] = steady(rows, list(styles))
+            different = [name for name in different if pages[name] != recorded.get(name)]
+    different += [name for name in recorded if name not in STATES]
+    if not different:
+        print(f"All {len(STATES)} pages look as they were recorded.")
+        return 0
+    print(f"{len(different)} of {len(STATES)} pages look different now: {', '.join(different)}")
+    for name in different[:3]:
+        print(f"\n{name}")
+        lines = [["".join(text for _, text in row) for row in rows] for rows in (recorded.get(name, []), pages.get(name, []))]
+        for number, (before, now) in enumerate(zip_longest(*lines, fillvalue="(nothing)")):
+            if before != now:
+                print(f"  recorded: {before}\n  now:      {now}")
+            elif recorded[name][number] != pages[name][number]:
+                print(f"  other colors: {now}")
+    print("\nRecord the demo again. The start of website/data/record.py says how.")
+    return 1
+
+
+def record(target):
+    """Records every page, and where each key leads from there."""
+    prepare()
     attempts = [(name, key) for name in STATES for key in KEYS] + [(name, WAIT) for name in STATES if name.endswith("-shown")]
     moves = {name: {} for name in STATES}
-    with Pool(WORKERS, take_copy, [numbers]) as pool:
+    with workers() as pool:
         screens = dict(zip(STATES, pool.imap(play, STATES.values())))
         for done, ((name, key), cells) in enumerate(zip(attempts, pool.imap(attempt, attempts)), 1):
             if (to := find(screens, cells, name, key)) != name:
@@ -283,4 +349,7 @@ def main(target):
     Path(target).write_text("{\n" + ",\n".join(f'"{name}":{part}' for name, part in parts.items()) + "\n}\n")
 
 
-main(sys.argv[1])
+if __name__ == "__main__":
+    if sys.argv[1] == "--check":
+        raise SystemExit(check(sys.argv[2]))
+    record(sys.argv[1])
