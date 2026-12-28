@@ -22,6 +22,8 @@ test('the site of a fork only names the fork', () => {
     assert.match(read('index.html'), /<link rel="canonical" href="https:\/\/example\.github\.io\/fork\/">/);
     assert.match(read('docs/index.html'), /<link rel="alternate" type="text\/markdown" title="Guide for AI agents" href="\/fork\/llms\.txt">/);
     assert.doesNotMatch(read('docs.md'), /<!--/, 'marks for the site are of no use for agents');
+    assert.match(read('docs/quick-start/index.html'), /content="0; url=\/fork\/docs\/#your-first-vault"/, 'old addresses still lead somewhere');
+    assert.ok(!files.some((name) => name.startsWith('slv')), 'the old Go module only belongs to slv.sh');
   } finally {
     rmSync(folder, { recursive: true });
   }

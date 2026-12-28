@@ -64,16 +64,35 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Pull Helm charts
         run: |
-          chart="ghcr.io/${GITHUB_REPOSITORY,,}/charts/slv"
+          # Always from the registry of this repository. `slv` has taken the place of the other two. They get
+          # no new versions, but whoever has installed one of them still needs it.
           mkdir -p pages/charts
-          if ! versions=$(oras repo tags "$chart" | sort -Vu) || [ -z "$versions" ]; then
-            echo "::warning::No published version of the chart found"
-          fi
-          for version in $versions; do
-            helm pull "oci://$chart" --version "$version" -d pages/charts ||
-              echo "::warning::Could not pull version $version of the chart; skipping"
+          for name in slv slv-operator slv-job; do
+            chart="ghcr.io/${GITHUB_REPOSITORY,,}/charts/$name"
+            if ! versions=$(oras repo tags "$chart" | sort -Vu) || [ -z "$versions" ]; then
+              echo "::notice::This repository has no chart $chart"
+              continue
+            fi
+            for version in $versions; do
+              helm pull "oci://$chart" --version "$version" -d pages/charts ||
+                echo "::warning::Could not pull version $version of $chart; skipping"
+            done
           done
           helm repo index pages/charts --url "${{ steps.pages.outputs.base_url }}/charts"
+        shell: bash
+      - name: Add the files for Kubernetes
+        run: |
+          # Whoever has followed the documentation of version 0.25 applies them from this site.
+          mkdir -p pages/k8s/samples/deploy
+          cp k8s/crd/slv.sh_slvs.yaml pages/k8s/crd.yaml
+          cp k8s/samples/pets.slv.yaml pages/k8s/samples/
+          chart=$(find pages/charts -name 'slv-[0-9]*.tgz' | sort -V | tail -n 1)
+          if [ -z "$chart" ]; then
+            echo "::warning::Without a chart, there are no files for the operator and the job"
+            exit 0
+          fi
+          helm template slv "$chart" --namespace slv > pages/k8s/samples/deploy/operator.yaml
+          helm template slv "$chart" --namespace slv --set mode=job > pages/k8s/samples/deploy/job.yaml
         shell: bash
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v5

@@ -29,6 +29,8 @@ export const site = {
   github: `https://github.com/${repository}`,
   origin,
   base,
+  /** True for the address that the content is written for, and not for the site of a fork. */
+  isOriginal: origin + base === `${ORIGINAL.url}/`,
   /** A path on this site, for links in pages: `/docs/` or `/slv/docs/`. */
   path: (path = ''): string => base + path.replace(/^\//, ''),
   /** The full address of a page, for search engines and agents. */

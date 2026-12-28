@@ -15,6 +15,7 @@ SLV is implemented as a single Rust workspace at the repository root.
   what scripts rely on: options, output, exit codes, and what happens to files.
 - `charts/slv` — single Helm chart supporting `operator`, `job`, and `cronjob` modes.
 - `k8s/crd` — the definition of the resource `SLV`. `scripts/package-chart.sh` puts it into the chart.
+- `k8s/samples` — an example that the documentation up to version 0.25 has used. The website still has it.
 - `action/` — the GitHub Action. `action.yaml` runs `action/dist`, which `npm run all` makes from
   `action/index.js`.
 - `pages/scripts` — the install scripts, which the website serves.

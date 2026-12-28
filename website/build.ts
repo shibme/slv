@@ -4,6 +4,7 @@ import { basename, dirname, join, parse, resolve } from 'node:path';
 import { build as bundle } from 'esbuild';
 import { layout, type Assets, type Page } from './src/layout.ts';
 import { cleanMarkdown, parseDocument } from './src/markdown.ts';
+import { movedPages } from './src/moved.ts';
 import { docsPage, searchIndex } from './src/pages/docs.ts';
 import { homePage } from './src/pages/home.ts';
 import { missingPage } from './src/pages/missing.ts';
@@ -94,7 +95,7 @@ const assets: Assets = {
 write('docs.md', cleanMarkdown(markdown));
 write('llms.txt', content('llms.md'));
 const pages: Page[] = [homePage(document, screens, screensAddress), docsPage(document), missingPage()];
-const markup = new Map(pages.map((page) => [page.path, layout(page, assets)]));
+const markup = new Map([...pages.map((page): [string, string] => [page.path, layout(page, assets)]), ...movedPages()]);
 for (const [path, text] of markup) write(path === '' || path.endsWith('/') ? `${path}index.html` : path, text);
 
 write(
