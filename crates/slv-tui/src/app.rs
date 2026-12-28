@@ -789,6 +789,11 @@ impl App {
         }));
     }
 
+    /// True while a question waits for a yes or a no.
+    pub fn is_asking(&self) -> bool {
+        matches!(self.overlay, Some(Overlay::Confirm(_)))
+    }
+
     pub fn show_confirm(
         &mut self,
         title: &str,
@@ -1727,7 +1732,7 @@ impl App {
                 }
             }
             Overlay::Confirm(confirm) => match key.code {
-                KeyCode::Esc => {
+                KeyCode::Esc | KeyCode::Char('n' | 'N') => {
                     let cancel = confirm.on_cancel.take();
                     self.overlay = None;
                     if let Some(cb) = cancel {
@@ -1747,9 +1752,6 @@ impl App {
                         return;
                     };
                     (confirm.on_confirm)(self);
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') => {
-                    self.overlay = None;
                 }
                 KeyCode::Enter => {
                     let action_index = confirm.selected;

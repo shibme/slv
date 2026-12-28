@@ -101,9 +101,13 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
         } else {
             Duration::from_millis(50)
         };
+        let was_asked = app.is_asking();
         let mut ready = event::poll(timeout).map_err(|error| error.to_string())?;
         while ready {
             match event::read().map_err(|error| error.to_string())? {
+                // Nobody can answer a question that isn't on the screen yet. What still arrives is
+                // the rest of a pasted text, from a terminal that doesn't mark it.
+                _ if app.is_asking() && !was_asked => {}
                 Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
                 Event::Paste(text) => app.paste(&text),
                 _ => {}
@@ -782,6 +786,64 @@ mod tests {
         app.env_focus = app::EnvFocus::Search;
         app.paste("ci\r");
         assert_eq!(app.env_query, "ci");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn press(app: &mut App, codes: &[KeyCode]) {
+        for code in codes {
+            app.handle_key(key(*code));
+        }
+    }
+
+    #[test]
+    fn a_new_value_is_only_readable_if_somebody_agrees() {
+        let (mut app, dir, secret_key) = app_with_secrets("agree");
+        let file = || fs::read_to_string(dir.join("app.slv.yaml")).unwrap();
+        press(&mut app, &[KeyCode::Char('a')]);
+        app.paste("alice");
+        press(&mut app, &[KeyCode::BackTab]);
+        app.paste("login");
+        // This takes away the mark for the encryption.
+        press(&mut app, &[KeyCode::Tab, KeyCode::Tab, KeyCode::Char(' ')]);
+        app.handle_key(ctrl('s'));
+        let question = draw_text(&app, 120, 40);
+        assert!(question.contains("Save without encryption?"), "{question}");
+        assert!(question.contains("the value of 'login'"), "{question}");
+        // Whatever isn't a yes leads back to the form, and nothing is lost.
+        for no in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('n')] {
+            assert!(app.is_asking() && !file().contains("login"), "{no:?}");
+            press(&mut app, &[no]);
+            assert!(matches!(app.overlay, Some(app::Overlay::Form(_))), "{no:?}");
+            app.handle_key(ctrl('s'));
+        }
+        // There, the mark is one key away.
+        press(&mut app, &[KeyCode::Esc, KeyCode::Char(' ')]);
+        app.handle_key(ctrl('s'));
+        assert!(app.overlay.is_none() && !file().contains("alice"));
+        assert_eq!(stored_value(&dir, &secret_key, "login"), "alice");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_secret_only_becomes_readable_if_somebody_agrees() {
+        let (mut app, dir, _) = app_with_secrets("give-away");
+        let file = || fs::read_to_string(dir.join("app.slv.yaml")).unwrap();
+        // Everybody knows this value already, so there is nothing to ask.
+        app.vault_item_selected = 3;
+        press(&mut app, &[KeyCode::Char('e'), KeyCode::Char('b')]);
+        app.handle_key(ctrl('s'));
+        assert!(app.overlay.is_none() && file().contains("region: eu-central-1b"));
+
+        let (mut app, dir, _) = app_with_secrets("give-away");
+        app.vault_item_selected = 1;
+        press(
+            &mut app,
+            &[KeyCode::Char('e'), KeyCode::Tab, KeyCode::Char(' ')],
+        );
+        app.handle_key(ctrl('s'));
+        assert!(app.is_asking() && !file().contains(SECRET));
+        press(&mut app, &[KeyCode::Char('y')]);
+        assert!(app.overlay.is_none() && file().contains(SECRET));
         let _ = fs::remove_dir_all(&dir);
     }
 

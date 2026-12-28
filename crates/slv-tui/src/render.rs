@@ -3034,14 +3034,10 @@ fn draw_overlay(buf: &mut Buffer, area: Rect, full_area: Rect, app: &App) {
             );
         }
         Some(Overlay::Confirm(confirm)) => {
-            let title = if confirm.danger {
-                " Confirm Destructive Action "
-            } else {
-                " Confirm "
-            };
+            let title = format!(" {} ", confirm.title);
             let border = if confirm.danger { p.error } else { p.warning };
             let title_color = if confirm.danger { p.error } else { p.warning };
-            draw_confirm_modal(buf, full_area, p, title, confirm, border, title_color);
+            draw_confirm_modal(buf, full_area, p, &title, confirm, border, title_color);
         }
         Some(Overlay::Form(form)) => draw_form_modal(buf, area, p, form, app.is_revealed()),
         Some(Overlay::Text(modal)) => draw_text_modal(buf, area, p, modal, app.is_revealed()),

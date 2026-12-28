@@ -1,6 +1,9 @@
 //! Modal form submissions and vault new/edit page actions.
 
-use crate::app::{App, CONCEALED, FormField, FormKind, Overlay, expand_path, format_env_details};
+use crate::app::{
+    App, CONCEALED, ConfirmModal, FormField, FormKind, FormModal, Overlay, expand_path,
+    format_env_details,
+};
 use base64::Engine;
 use slv_core::config;
 use slv_core::crypto::{PublicKey, SecretKey};
@@ -72,7 +75,48 @@ impl App {
         let Some(Overlay::Form(form)) = self.overlay.take() else {
             return;
         };
-        self.handle_form_submit(form.kind, form.title, form.fields);
+        if self.makes_readable(&form) {
+            self.ask_before_plaintext(form);
+        } else {
+            self.handle_form_submit(form.kind, form.title, form.fields);
+        }
+    }
+
+    /// Whether everybody could read a value after this, although nobody could before.
+    fn makes_readable(&self, form: &FormModal) -> bool {
+        let (name, is_encrypted) = (value(&form.fields, 0), checked(&form.fields, 2));
+        let is_complete = match form.kind {
+            FormKind::AddSecret => !name.is_empty() && !raw_value(&form.fields, 1).is_empty(),
+            // Without a new value, the current one stays.
+            FormKind::EditSecret => true,
+            _ => false,
+        };
+        let is_readable = self.vault.as_ref().is_some_and(|(_, _, items)| {
+            let mut items = items.iter();
+            items.any(|(other, item)| *other == name && item.is_plaintext())
+        });
+        is_complete && !is_encrypted && !is_readable
+    }
+
+    /// Nobody should give away a secret by accident, such as with a pasted text that ends up in the
+    /// wrong field. Without a yes, it's back to the form, with everything that was typed.
+    fn ask_before_plaintext(&mut self, form: FormModal) {
+        let mut again = form.clone();
+        again.focus = 2;
+        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+            title: "Save without encryption?".to_string(),
+            message: format!(
+                "Everyone who gets this file could read the value of '{}'.",
+                value(&form.fields, 0)
+            ),
+            buttons: vec!["Back".to_string(), "Save as plain text".to_string()],
+            selected: 0,
+            danger: true,
+            on_confirm: Box::new(move |app| {
+                app.handle_form_submit(form.kind, form.title, form.fields);
+            }),
+            on_cancel: Some(Box::new(move |app| app.show_form(again))),
+        }));
     }
 
     fn handle_form_submit(&mut self, kind: FormKind, title: String, fields: Vec<FormField>) {

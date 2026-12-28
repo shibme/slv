@@ -218,6 +218,49 @@ def check_pasted_secret(base: pathlib.Path, env: dict[str, str]) -> str:
     return "" if stored.rstrip("\n") == "alice\tpass word\n\n\nbob\t1" else f"this isn't what was pasted: {stored!r}"
 
 
+def check_question_before_plaintext(base: pathlib.Path, env: dict[str, str]) -> str:
+    """Not every terminal marks a pasted text. A tab in it leads to the next field then, but no secret may become
+    readable that way."""
+    work = base / "unmarked"
+    work.mkdir()
+    public_key, secret_key = new_environment("reader", work, env)
+    vault = ["-v", "app.slv.yaml"]
+    cli(["vault", "new", *vault, "--ecc", "-k", public_key], work, env)
+    env = {**env, "SLV_ENV_SECRET_KEY": secret_key}
+    proc, master, raw = start(work, env)
+
+    def press(keys: bytes, seconds: float = 0.3) -> str:
+        os.write(master, keys)
+        pump(master, raw, seconds)
+        return screen_text(bytes(raw))
+
+    try:
+        pump(master, raw, 0.8)
+        press(b" ")  # skip splash
+        press(b"1")
+        press(b"\t")
+        press(b"\r\t\t")
+        press(b"a")
+        press(b"\x1b[Z")  # the field before is the name
+        press(b"login\t")
+        # This gets to the button that saves. What comes after it is no answer to the question.
+        text = press(b"alice\tsecret\r\t\t\ry\ty\ry", 0.8)
+        if "Save without encryption?" not in text:
+            return f"nobody was asked:\n{text}\n{(work / 'app.slv.yaml').read_text()}"
+        text = press(b"\r")
+        if "Add New Item" not in text or "login" not in text:
+            return f"the form is gone:\n{text}"
+        press(b" ")  # the mark for the encryption
+        press(b"\x13", 0.8)
+        press(b"\x03")
+        if proc.wait(timeout=3) != 0:
+            return f"TUI exited with {proc.returncode}"
+    finally:
+        stop(proc, master)
+    content = (work / "app.slv.yaml").read_text()
+    return "" if "login: SLV_" in content and "alice" not in content else f"the secret isn't encrypted:\n{content}"
+
+
 def start(cwd: pathlib.Path, env: dict[str, str]) -> tuple[subprocess.Popen, int, bytearray]:
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
@@ -338,7 +381,12 @@ def main() -> int:
                 return 1
         finally:
             stop(proc, master)
-        checks = (check_secrets_on_screen, check_pasted_secret, check_root_environment)
+        checks = (
+            check_secrets_on_screen,
+            check_pasted_secret,
+            check_question_before_plaintext,
+            check_root_environment,
+        )
         problem = next(filter(None, (check(base, env) for check in checks)), "")
         if problem:
             print(problem, file=sys.stderr)
