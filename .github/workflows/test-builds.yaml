@@ -60,7 +60,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
           components: rustfmt, clippy
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
@@ -108,7 +108,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -162,7 +162,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
           targets: ${{ matrix.target }}
       - name: Set up macOS cross compiler
         if: matrix.os == 'darwin'
@@ -289,7 +289,7 @@ jobs:
       - name: Set up Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: 1.100.1
+          toolchain: 1.101.0
           targets: ${{ matrix.target }}
       - name: Set up macOS cross compiler
         if: matrix.os == 'darwin'
