@@ -145,7 +145,7 @@ Check that it works:
 slv version
 ```
 
-SLV is a single file without dependencies. It runs on macOS (11 or later on Apple silicon, 10.12 or later on Intel), on Linux (64-bit x86 and ARM, 32-bit ARMv7) and on Windows (64-bit x86 and ARM). Every release has a list of checksums, `slv_checksums.txt`. The install scripts compare the download with it. If you download a file yourself, do the same.
+SLV is a single file without dependencies. It runs on macOS (11 or later on Apple silicon, 10.14 or later on Intel), on Linux (64-bit x86 and ARM, 32-bit ARMv7) and on Windows (64-bit x86 and ARM). Every release has a list of checksums, `slv_checksums.txt`. The install scripts compare the download with it. If you download a file yourself, do the same.
 
 This document describes the latest version. Where an older one behaves differently, it says so.
 
