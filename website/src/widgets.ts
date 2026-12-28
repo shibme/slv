@@ -41,7 +41,7 @@ export const accessDemo = (autoplay = false): Html => html`<figure class="demo o
 <div class="demo-stage">
 <form class="demo-add">
 <p class="demo-title">${icon('pencil')}Anyone can add</p>
-<p class="demo-text">The key for writing is in the file. Adding takes no account and no permission.</p>
+<p class="demo-text">The key for writing is in the file. Who may save the change is up to your repository.</p>
 <label class="hidden-label" for="demo-value">A secret to add</label>
 <input id="demo-value" name="value" type="text" placeholder="Type a secret" maxlength="24" autocomplete="off" spellcheck="false">
 <button type="submit" class="button primary">Encrypt and add</button>

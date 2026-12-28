@@ -9,6 +9,7 @@ This is the whole documentation in one document: the ideas behind SLV, every com
 | Try SLV on your computer | [Your first vault](#your-first-vault) |
 | Click instead of type | [Web interface](#web-interface) |
 | Share secrets with your team | [Profiles](#profiles) |
+| Let people add secrets that they can't read | [Write without access](#write-without-access) |
 | Use secrets in a pipeline or a container | [Pipelines and containers](#pipelines-and-containers) |
 | Get secrets into a cluster | [Kubernetes](#kubernetes) |
 | Know how safe it is | [Security](#security) |
@@ -40,6 +41,36 @@ To add a secret, SLV only needs the public key that is written in the vault. Tha
 
 <!-- widget: access -->
 
+### Write without access
+
+You don't need access to a vault to put a secret into it. A developer can add the password of a new database to the production vault, and a supplier can send you a key in a pull request. Neither of them can read what else is in there. Once their own secret is encrypted, they can't even read that one again.
+
+There are three questions about every secret, and something else decides about each of them:
+
+| | Who can | What decides |
+|---|---|---|
+| Encrypt it | Everyone | Nothing. The public key is in the file |
+| Save it in the vault | Whoever may change the file | The place where the file is stored |
+| Read it | Only the readers of the vault | The secret key of a reader |
+
+SLV has no list of people who may write. It leaves that to the place where you keep the file, with the rules that you already have there:
+
+| Where the vault is | What decides who may change it |
+|---|---|
+| Git | Write access to the repository, protected branches and reviews |
+| Kubernetes | The roles of the cluster (RBAC), for the resource `slvs.slv.sh` |
+| A folder on a computer or a server | The owner and the permissions of the file |
+| A web server | Whoever may put files there. SLV only reads from it |
+
+On GitHub, for example, you can choose who has to agree to every change of a vault. Turn on "Require review from Code Owners" for the branch, and name them in `.github/CODEOWNERS`:
+
+```
+*.slv.yaml  @example/security
+```
+
+> [!WARNING]
+> Whoever may change the file can also replace or remove a secret, although they can't read it. They could even exchange the key of the vault, so that they can read what is added later. So protect this place as well as your code. [What SLV protects against](#what-slv-protects-against) says more about it.
+
 ### Principles
 
 These decisions shape everything in SLV:
@@ -58,7 +89,7 @@ These decisions shape everything in SLV:
 - **It does not change passwords where they are used.** Change the password in the database or at the provider first, then put the new value into the vault.
 - **It does not hide names.** Everyone who sees the file can read the names of the secrets, the public keys of the readers, and when each value was encrypted.
 - **It does not log who reads a secret.** Reading happens on the reader's own machine.
-- **It does not prove who wrote a value.** Protected branches and reviews do that. See [What SLV protects against](#what-slv-protects-against).
+- **It does not decide who may change a vault,** and it doesn't prove who wrote a value. That is up to the place where the file is stored, for example with protected branches and reviews. See [Write without access](#write-without-access).
 - **It can't take back what somebody has already read.** When someone leaves, remove their access and change the secrets. See [Somebody leaves](#somebody-leaves).
 
 ### How SLV compares
@@ -501,6 +532,8 @@ slv vault put -v shop.slv.yaml -n LOG_LEVEL --value info --plaintext
 ```
 
 Everyone can read such a value without a key, in the file or with `slv vault get -v shop.slv.yaml -n LOG_LEVEL`.
+
+In the [terminal interface](#terminal-interface), take away the mark next to `Encrypted`. SLV asks before it saves a value that everyone could read.
 
 ### Read secrets
 

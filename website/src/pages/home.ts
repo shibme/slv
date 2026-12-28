@@ -5,7 +5,7 @@ import type { Page } from '../layout.ts';
 import { codeBlock, flatten, flow, tabs, type Document } from '../markdown.ts';
 import type { Screens } from '../screens.ts';
 import { site } from '../site.ts';
-import { accessDemo, keysDemo, quantumDemo, terminalDemo } from '../widgets.ts';
+import { accessDemo, cipher, keysDemo, quantumDemo, terminalDemo } from '../widgets.ts';
 
 interface Step {
   name: string;
@@ -104,6 +104,29 @@ const story = (): Html => html`<div class="story-main">
 </div>
 </div>`;
 
+const rules = (items: [symbol: IconName, text: string][]): Html => html`<ul class="rules">${items.map(([symbol, text]) => html`<li>${icon(symbol)}${text}</li>`)}</ul>`;
+
+/** Who decides about a change, depending on where a vault is. */
+const KEEPERS = [
+  { title: 'Git', body: rules([['branch', 'Write access to the repository'], ['shield', 'Protected branches'], ['people', 'Reviews and code owners']]) },
+  { title: 'Kubernetes', body: rules([['people', 'The roles of the cluster'], ['cube', 'Rights for each namespace'], ['branch', 'Git, with Argo CD or Flux']]) },
+  { title: 'Files', body: rules([['person', 'The owner of the file'], ['people', 'The group of the file'], ['gear', 'The permissions of both']]) },
+];
+
+/** The way of a secret through a vault. Something else decides about every step. */
+const rights = (): Html => {
+  const [value, sealed] = ['pay-4fQ2m9LkVx7T', cipher('STRIPE_KEY', 30)];
+  const step = (kind: string, text: string, question: string, answer: string, reason: string, more: Html): Html => html`<li class="panel ${kind}"><p class="rights-value" aria-hidden="true"><span>STRIPE_KEY</span><code>${text}</code></p>
+<h3><small>${question}</small> ${answer}</h3>
+<p>${reason}</p>
+<div>${more}</div></li>`;
+  return html`<ol class="rights">
+${step('plain', value, 'Who can encrypt a secret?', 'Everyone', 'The key for that is in the vault itself, and it can’t read anything.', rules([['check', 'No account'], ['check', 'No password'], ['check', 'No key of your own']]))}
+${step('now', sealed, 'Who can save it?', 'Whoever may change the file', 'The place where you keep the vault decides, with the rules that you already have there.', tabs('rights', KEEPERS, 'Where is the vault?'))}
+${step('plain', value, 'Who can read it?', 'Only the readers', 'That takes the secret key of a reader. The place where the vault is stored has none.', rules([['person', 'You, with your own key'], ['branch', 'ci, the pipeline'], ['cube', 'prod, the cluster']]))}
+</ol>`;
+};
+
 interface Place {
   title: string;
   hint: string;
@@ -184,6 +207,10 @@ const QUESTIONS: [question: string, answer: Html][] = [
     html`Yes. Each value is encrypted, and only the readers of the vault have a key for it. What everybody can see are the names of the secrets, who the readers are, and when a value was changed. <a href="${site.path('docs/#security')}">Security</a> explains the details and the limits.`,
   ],
   [
+    'If anyone can add a secret, can anyone change my vault?',
+    html`No. Anyone can encrypt a value for it, but that only counts once it is in the file. Who may change the file is decided where it is stored: in Git by write access, protected branches and reviews, in Kubernetes by the roles of the cluster. See <a href="${site.path('docs/#write-without-access')}">Write without access</a>.`,
+  ],
+  [
     'What happens when somebody leaves the team?',
     html`Remove their access with one command. The vault gets a new key, and they can’t read any new version of it. They may remember old values, and old versions in Git stay readable for them, so change those secrets too. See <a href="${site.path('docs/#somebody-leaves')}">Somebody leaves</a>.`,
   ],
@@ -198,6 +225,10 @@ const QUESTIONS: [question: string, answer: Html][] = [
   [
     'Why not simply use a .env file?',
     html`A .env file is not encrypted, so it can’t be in Git. It gets sent around, and soon everyone has a different one. A vault can be in Git, everyone has the same version, and only its readers can open it. You can <a href="${site.path('docs/#move-from-a-env-file')}">import a .env file</a> with one command.`,
+  ],
+  [
+    'Is SLV zero-knowledge?',
+    html`In the sense that password managers use the word, yes: GitHub, or any other place where you store a vault, can’t read the values. But the word has no fixed meaning, so it is better to know exactly what that place can do. It sees the names of the secrets, who the readers are, and when something was changed. Whoever controls it could also exchange the key of a vault, to read what is added later. <a href="${site.path('docs/#what-slv-protects-against')}">What SLV protects against</a> says how to prevent that.`,
   ],
   ['What does it cost?', html`Nothing. SLV is free and open source under the MIT license.`],
 ];
@@ -247,6 +278,11 @@ ${actions}
 <div class="track"><div class="track-line" aria-hidden="true"><i></i><span>${icon('file')}</span></div><ol>${STEPS.map(({ name }, index) => html`<li><button type="button" data-go="${index + 1}"${index === 0 && raw(' aria-current="step"')}>${name}</button></li>`)}</ol></div>
 ${story()}
 </div>
+</section>
+
+<section class="band" id="write">
+<header class="head split"><h2>Write without access</h2><p>Nobody needs access to a vault to add a secret. The rules that you already have for your code decide who may change the file. ${more('How that works', 'write-without-access')}</p></header>
+${rights()}
 </section>
 
 <section class="band" id="where">

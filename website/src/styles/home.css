@@ -956,6 +956,133 @@
   }
 }
 
+/* Write without access: the way of a secret, and who decides about each step */
+.rights {
+  display: grid;
+  gap: 20px;
+}
+.rights > li {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: 14px;
+}
+.rights .now {
+  border-color: color-mix(in srgb, var(--ruby) 36%, transparent);
+  background: linear-gradient(160deg, var(--wash), transparent 60%) var(--surface);
+}
+.rights-value {
+  position: relative;
+  display: grid;
+  gap: 2px;
+  margin-bottom: 8px;
+  padding: 11px 15px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--window);
+  font: 0.86rem/1.5 var(--mono);
+  white-space: nowrap;
+}
+.rights-value span {
+  color: var(--faint);
+  font-size: 0.76rem;
+}
+.rights-value code {
+  overflow: hidden;
+  color: var(--open);
+  text-overflow: ellipsis;
+}
+.rights .now .rights-value code {
+  color: var(--cipher);
+}
+.rights h3 small {
+  display: block;
+  margin-bottom: 7px;
+  color: var(--ruby);
+  font-size: 0.95rem;
+  font-weight: 580;
+  letter-spacing: 0;
+}
+.rights > li > p:not(.rights-value) {
+  color: var(--soft);
+}
+.rules {
+  display: grid;
+  gap: 9px;
+  margin-top: 4px;
+}
+.rules li {
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  font-weight: 540;
+  line-height: 1.4;
+}
+.rules .icon {
+  width: 19px;
+  color: var(--ruby);
+}
+.rights .tab-list {
+  display: inline-flex;
+  gap: 2px;
+  max-width: 100%;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 11px;
+  background: var(--sunken);
+}
+.rights .tab-list button {
+  z-index: 1;
+  padding: 5px 12px;
+  font-size: 0.86rem;
+  line-height: 1.4;
+}
+.rights .tab-list [aria-selected='true'] {
+  color: var(--text);
+}
+.rights .slide::after {
+  inset: 3px auto 3px 0;
+  height: auto;
+  border-radius: 8px;
+  background: light-dark(#fff, #2a3136);
+  box-shadow: 0 1px 3px var(--shade);
+}
+.rights .tab-panel {
+  padding-top: 13px;
+}
+@media (min-width: 901px) {
+  /* The parts of all three steps line up. */
+  .rights {
+    --gap: 20px;
+    grid-template: auto auto auto 1fr / repeat(3, minmax(0, 1fr));
+    gap: 0 var(--gap);
+  }
+  .rights > li {
+    grid-row: span 4;
+    grid-template-rows: subgrid;
+    row-gap: 14px;
+  }
+  .js .rights > li > div {
+    align-self: end;
+  }
+  /* The same secret moves on to the next step. */
+  .rights li + li .rights-value::before {
+    content: '';
+    position: absolute;
+    top: calc(50% - 2px);
+    right: calc(100% + 8px);
+    width: calc(var(--gap) + 2 * var(--pad) - 14px);
+    height: 4px;
+    background: radial-gradient(circle, var(--ruby) 1.5px, transparent 1.8px) 0 50% / 11px 4px repeat-x;
+  }
+}
+@media (min-width: 901px) and (prefers-reduced-motion: no-preference) {
+  .rights li + li .rights-value::before {
+    animation: travel 0.9s linear infinite;
+  }
+}
+
 /* Where it runs */
 .places .tab-list {
   scrollbar-width: none;
@@ -1104,7 +1231,8 @@
 
 /* Security */
 .panel {
-  padding: clamp(20px, 2.7vw, 36px);
+  --pad: clamp(20px, 2.7vw, 36px);
+  padding: var(--pad);
 }
 .pair {
   display: grid;

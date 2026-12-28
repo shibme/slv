@@ -1,6 +1,6 @@
 # SLV (Secure Local Vault)
 
-> SLV is a free command line tool that keeps passwords, API keys and other secrets in encrypted YAML files, called vaults, that are committed next to the code. Anyone can add a secret, because that only takes the public key in the file. Only chosen environments can read them. An environment is the identity of a person, a pipeline, a server or a Kubernetes cluster. There is no server and no account.
+> SLV is a free command line tool that keeps passwords, API keys and other secrets in encrypted YAML files, called vaults, that are committed next to the code. Anyone can add a secret, because that only takes the public key in the file. Who may save it is up to the place where the file is stored, such as the Git repository. Only chosen environments can read them. An environment is the identity of a person, a pipeline, a server or a Kubernetes cluster. There is no server and no account.
 
 This is a guide for AI agents that work with SLV. It describes the latest version. The complete documentation is one Markdown file: <https://slv.sh/docs.md>. Read it when this guide is not enough.
 

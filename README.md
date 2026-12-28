@@ -19,6 +19,7 @@ SLV (Secure Local Vault) is a free and open-source tool that revolutionizes secr
 
 ## ✨ Key Features
 
+- **Write without access** - Add a secret to a vault that you can't read. Your repository decides who may save the change
 - **Post-quantum by default** - New environments and vaults use hybrid X25519 + ML-KEM-1024; opt out with `--ecc`
 - **Zero-configuration setup** - Get started in minutes
 - **Cross-platform support** - Works on macOS, Linux, and Windows
