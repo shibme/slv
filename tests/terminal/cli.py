@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import functools
 import http.server
@@ -14,6 +15,7 @@ import pathlib
 import pty
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -84,6 +86,61 @@ def check_unanswered_questions(work: pathlib.Path, env: dict[str, str], secret_k
         cwd=work, env=env, input="new value", check=True, capture_output=True, text=True, timeout=30,
     )
     assert run_isolated(["vault", "get", *vault], work, reader).stdout.strip() == "new value"
+
+
+def paste(text: str, args: list[str], cwd: pathlib.Path, env: dict[str, str]) -> str:
+    """Pastes a text as a secret, like a terminal does. Returns everything that was visible."""
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        os.execve(BIN, [str(BIN), *args], env)
+
+    def write(keys: bytes) -> None:
+        with contextlib.suppress(OSError):
+            while keys:
+                keys = keys[os.write(master, keys):]
+
+    shown, keys = b"", text.replace("\n", "\r").encode()
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        if not select.select([master], [], [], 0.1)[0]:
+            continue
+        try:
+            chunk = os.read(master, 65536)
+        except OSError:  # That's how Linux says that nobody is there any more.
+            break
+        if not chunk:
+            break
+        shown += chunk
+        if keys and b"to submit." in shown:
+            if b"\x1b[?2004h" in shown:
+                keys = b"\x1b[200~" + keys + b"\x1b[201~"
+            threading.Thread(target=write, args=(keys + b"\r\r\r",), daemon=True).start()
+            keys = b""
+    else:
+        os.kill(pid, signal.SIGKILL)
+    os.waitpid(pid, 0)
+    os.close(master)
+    return shown.decode("utf-8", "replace")
+
+
+def check_pasted_texts(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
+    """A pasted text has to be in the vault as it is, and it must never be visible."""
+    texts = {
+        # Two empty lines end the input, but not in the middle of what was pasted.
+        "with_empty_lines": ("xterm", "secret 1\n\n\nsecret\t2"),
+        "long": ("xterm", "\n".join(f"{number} {'secret' * 10}" for number in range(200))),
+        # A terminal that doesn't say what was pasted
+        "long_in_a_simple_terminal": ("dumb", "\n".join(f"{number}\t{'secret' * 10}" for number in range(200))),
+    }
+    reader = {**env, "SLV_ENV_SECRET_KEY": secret_key}
+    for name, (term, text) in texts.items():
+        shown = paste(text, ["vault", "put", "-v", "pty.slv.yaml", "-n", name], work, {**env, "TERM": term})
+        shown, _, done = shown.partition("to submit.")[2].partition("Successfully")
+        assert done, f"{name}: SLV doesn't come to an end: {shown[-300:]!r}"
+        assert "secret" not in shown, f"{name}: a part of the secret is visible: {shown[-300:]!r}"
+        got = run_isolated(["vault", "get", "-v", "pty.slv.yaml", "-n", name], work, reader).stdout
+        assert got.removesuffix("\n") == text, f"{name}: {len(got)} characters instead of {len(text)}: {got[:300]!r}"
 
 
 def check_without_data_directory(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
@@ -245,6 +302,7 @@ def main() -> int:
             print(f"value changed after declining overwrite: {got!r}", file=sys.stderr)
             return 1
         check_unanswered_questions(work, env, sk)
+        check_pasted_texts(work, env, sk)
         check_without_data_directory(work, env, sk)
         check_root_environment(base, env)
     print("questions of slv: ok")

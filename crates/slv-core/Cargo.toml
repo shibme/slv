@@ -40,6 +40,9 @@ xipher = "2.0.0"
 [dev-dependencies]
 tempfile = "3"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process", "termios"] }
+
 [target.'cfg(target_os = "windows")'.dependencies]
 keyring-core = "1"
 windows-native-keyring-store = { version = "1", default-features = false }

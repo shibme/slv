@@ -106,14 +106,26 @@ pub fn get_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
 
 /// Asks for a text of several lines that stays invisible. Two empty lines end it.
 pub fn get_multi_line_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
-    if !prompt.is_empty() {
-        println!("{prompt}");
-    }
-    println!("Press enter/return twice after finishing your input to submit.");
+    read_hidden_lines(|| {
+        if !prompt.is_empty() {
+            println!("{prompt}");
+        }
+        println!("Press enter/return twice after finishing your input to submit.");
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(unix)]
+use crate::hidden_text::read as read_hidden_lines;
+
+/// Windows shows nothing that arrives between two lines, so they can come one by one.
+#[cfg(not(unix))]
+fn read_hidden_lines(prompt: impl FnOnce()) -> io::Result<Vec<u8>> {
+    prompt();
     let mut input = Vec::new();
     let mut empty_lines = 0usize;
     loop {
-        let line = rpassword::read_password().map_err(|e| e.to_string())?;
+        let line = rpassword::read_password()?;
         let line_bytes = line.into_bytes();
         if line_bytes.is_empty() {
             empty_lines += 1;

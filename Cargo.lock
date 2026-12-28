@@ -4602,6 +4602,7 @@ dependencies = [
  "reqwest",
  "rpassword",
  "rsa",
+ "rustix",
  "serde",
  "serde_json",
  "serde_yaml",
