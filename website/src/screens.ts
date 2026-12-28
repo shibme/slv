@@ -7,7 +7,7 @@ import { localize } from './site.ts';
 interface Recording {
   first: string;
   styles: [color: string, background: string, bold: boolean][];
-  rows: [style: number, text: string][][];
+  rows: Row[];
   screens: Record<string, number[]>;
   moves: Record<string, Record<string, string>>;
 }
@@ -49,18 +49,33 @@ const isVivid = (color: string): boolean => {
   return Math.max(red, green, blue) - Math.min(red, green, blue) > 40;
 };
 
-/** Replaces the address of the repository. The row keeps its width, the way the program does it. */
-const localizeRow = (row: [number, string][]): [number, string][] =>
-  row.map(([style, text]) => {
-    const local = localize(text).trimEnd();
-    return [style, local.length > text.length ? `${local.slice(0, text.length - 1)}…` : local.padEnd(text.length)];
-  });
+type Row = [style: number, text: string][];
 
-export function loadScreens(): Screens {
+/** Puts a text in the place of another one. The row keeps its width, the way the program does it. */
+const fit = (text: string, width: number): string => (text.length > width ? `${text.slice(0, width - 1)}…` : text.padEnd(width));
+
+/** Replaces the address of the repository. */
+const localizeRow = (row: Row): Row => row.map(([style, text]) => [style, fit(localize(text).trimEnd(), text.length)]);
+
+/** The recording is older than the release. So what the demo says about the program comes from the release itself. */
+function updateRow(row: Row, about: string): Row {
+  return row.map(([style, text], index) => {
+    const label = row[index - 1]?.[1].trim() ?? '';
+    if (!/^((SLV |Rust )?Version|Built At|Release|Git Commit|Platform)$/.test(label)) return [style, text];
+    const value = about.match(new RegExp(`^${label === 'Version' ? 'SLV Version' : label} *: (.+)$`, 'm'))?.[1];
+    if (!value) return [style, text];
+    // Without the "v" in front of the version, and the commit of Rust behind its version
+    const short = value.replace(/^v(?=\d)| \(.*/g, '').trimEnd();
+    return [style, fit(text.startsWith(': ') ? `: ${short}` : short, text.length)];
+  });
+}
+
+/** `about` is what `slv version` prints in the latest release. Without it, the demo shows what was recorded. */
+export function loadScreens(about = process.env.SLV_ABOUT ?? ''): Screens {
   const recording = JSON.parse(readFileSync(join(import.meta.dirname, '../data/tui.json'), 'utf8')) as Recording;
   return {
     first: recording.first,
-    rows: recording.rows.map((row) => localizeRow(row).map(drawRun).join('')),
+    rows: recording.rows.map((row) => localizeRow(updateRow(row, about)).map(drawRun).join('')),
     screens: recording.screens,
     moves: recording.moves,
     styles: recording.styles.map(([color, background, bold], index) => `.s${index}{--c:${background && isVivid(background) ? `#${color}` : inBoth(color)}${background ? `;background:${isVivid(background) ? `#${background}` : inBoth(background)}` : ''}${bold ? ';font-weight:700' : ''}}`).join(''),

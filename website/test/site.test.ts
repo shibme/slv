@@ -52,6 +52,30 @@ test('every key below the terminal does something', () => {
   for (const ways of Object.values(moves)) for (const next of Object.values(ways)) assert.ok(next === null || screens[next], `There is no screen "${next}"`);
 });
 
+test('the demo shows the release that the site belongs to', () => {
+  const about = `SLV (Secure Local Vault) : Securely store, share, and access secrets alongside the codebase.
+SLV Version  : v98.7.65
+Built At     : 01 Feb 2031 03:04:05 AM +00:00
+Release      : https://github.com/example/slv/releases/tag/v98.7.65
+Git Commit   : ${'0123456789'.repeat(4)}
+Web          : https://slv.sh
+Platform     : windows/arm64
+Rust Version : 2.34.5 (abcdef012 2031-01-02)`;
+  const [recorded, released] = [loadScreens(''), loadScreens(about)];
+  const page = ({ rows, screens }: typeof recorded, name: string): string => screens[name]!.map((row) => rows[row]!.replace(/<[^>]+>/g, ' ')).join(' ').replace(/\s+/g, ' ');
+  const [, old = ''] = page(recorded, 'menu').match(/SLV Version : (\S+)/) ?? [];
+  assert.match(old, /^\d+\.\d+\.\d+$/);
+  for (const name of Object.keys(released.screens)) {
+    assert.ok(page(released, name).includes(' SLV Version : 98.7.65 '), name);
+    assert.ok(!page(released, name).includes(old), `${name} still shows ${old}`);
+  }
+  const facts = ['Version 98.7.65', 'Built At 01 Feb 2031 03:04:05 AM +00:00', 'Release https://github.com/example/slv/releases/tag/v98.7. …', 'Platform windows/arm64', 'Rust Version 2.34.5'];
+  for (const fact of facts) assert.ok(page(released, 'system').includes(` ${fact} `), fact);
+  // Every row is as wide as before, or the frames would break.
+  const width = (row: string): number => [...row.matchAll(/<i[^>]*>/g)].reduce((sum, [part]) => sum + Number(part.match(/--n:(\d+)/)?.[1] ?? 1), 0);
+  assert.deepEqual(released.rows.map(width), recorded.rows.map(width));
+});
+
 test('the command builder quotes values and falls back to examples', () => {
   const task = TASKS.find(({ id }) => id === 'add')!;
   const values = { ...defaults(task), vault: "Alice's shop.slv.yaml", name: '' };

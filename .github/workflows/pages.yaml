@@ -32,6 +32,18 @@ jobs:
       - name: Configure Pages
         id: pages
         uses: actions/configure-pages@v6
+      - name: Ask the latest release for its version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The demo of the terminal interface shows it, along with the date and the commit.
+          cd "$RUNNER_TEMP"
+          if gh release download --repo "$GITHUB_REPOSITORY" --pattern slv_linux_amd64.zip &&
+            unzip -q slv_linux_amd64.zip slv && about="$(./slv version)"; then
+            printf 'SLV_ABOUT<<END\n%s\nEND\n' "$about" >> "$GITHUB_ENV"
+          else
+            echo "::warning::The program of the latest release can't be read, so the demo shows the version that was recorded"
+          fi
       - name: Build website
         env:
           SLV_SITE_URL: ${{ steps.pages.outputs.origin }}
