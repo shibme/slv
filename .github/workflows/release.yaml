@@ -16,11 +16,33 @@ permissions:
 
 jobs:
 
+  website:
+    name: Find the Website
+    runs-on: ubuntu-latest
+    permissions:
+      pages: read
+    outputs:
+      address: ${{ steps.address.outputs.address }}
+    steps:
+      - name: Ask GitHub for its address
+        id: address
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # The guide in `slv web` leads there, for example to the charts of this repository.
+          if address="$(gh api "repos/$GITHUB_REPOSITORY/pages" --jq .html_url)"; then
+            echo "address=$address" | tee -a "$GITHUB_OUTPUT"
+          else
+            echo "::warning::This repository has no website, so the guide leads to https://slv.sh"
+          fi
+
   build-targets:
     name: Build Release Targets
+    needs: website
     uses: ./.github/workflows/test-builds.yaml
     with:
       version: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+      website: ${{ needs.website.outputs.address }}
     permissions:
       contents: read
 

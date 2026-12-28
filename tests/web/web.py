@@ -658,6 +658,19 @@ def keyboard(browser: Browser, home: Home) -> None:
         expect(page.locator(".terminal-wait")).to_have_count(0)
 
 
+def check_guide_names(page: Page, home: Home) -> None:
+    """The guide in the release of a fork has to lead to the fork."""
+    release = re.search(r"https://github\.com/([^/\s]+/[^/\s]+)/releases/", home.slv("version"))
+    repository = release[1] if release else "amagioss/slv"
+    page.locator(".guide-nav button", has_text="Get started").click()
+    expect(page.locator(".guide-article h2").first).to_have_text("Get started")
+    # Some of them are in tabs that nobody has opened yet, or behind links.
+    text = page.locator(".guide-article").evaluate("part => part.innerHTML")
+    for name in (f"https://github.com/{repository}/releases", f"ghcr.io/{repository.lower()}", "/scripts/install.sh"):
+        assert name in text, f"the guide of {repository} doesn't name {name}"
+    assert repository == "amagioss/slv" or "amagioss" not in text, f"the guide of {repository} leads to the original"
+
+
 def focused(page: Page) -> str:
     """What the keys belong to"""
     return page.evaluate("(({ activeElement: it }) => it.dataset.path || it.ariaLabel || it.name || it.textContent.trim())(document)")
@@ -896,6 +909,8 @@ def keys(browser: Browser, home: Home) -> None:
         expect(title).to_have_text(first)
         press("Escape")
         expect(page.locator("main[data-view=vaults]")).to_be_visible()
+        press("4")
+        check_guide_names(page, home)
 
 
 def check_names(page: Page, view: str) -> None:

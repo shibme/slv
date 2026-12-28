@@ -42,8 +42,9 @@ cargo build --workspace
 ```
 
 Build metadata is injected at compile time through environment variables
-(`SLV_VERSION`, `SLV_COMMIT_DATE`, `SLV_FULL_COMMIT`, `SLV_RELEASE_URL`);
-unstamped builds default to version `777.77.77`.
+(`SLV_VERSION`, `SLV_COMMIT_DATE`, `SLV_FULL_COMMIT`, `SLV_RELEASE_URL`, `SLV_REPOSITORY`, `SLV_WEBSITE`);
+unstamped builds default to version `777.77.77`. The last two are for the guide in `slv web`: in the release
+of a fork, its commands and links lead to the fork.
 
 In a terminal, and from C:
 

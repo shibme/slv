@@ -6,6 +6,8 @@ fn main() {
         ("SLV_COMMIT_DATE", ""),
         ("SLV_FULL_COMMIT", ""),
         ("SLV_RELEASE_URL", ""),
+        ("SLV_REPOSITORY", "amagioss/slv"),
+        ("SLV_WEBSITE", "https://slv.sh"),
     ];
 
     println!("cargo:rerun-if-changed=build.rs");
@@ -20,7 +22,8 @@ fn main() {
     println!("cargo:rustc-env=SLV_RUST_VERSION={rustc_version}");
     for (name, default) in vars {
         println!("cargo:rerun-if-env-changed={name}");
-        let value = env::var(name).unwrap_or_else(|_| default.to_string());
+        let value = env::var(name).ok().filter(|value| !value.is_empty());
+        let value = value.unwrap_or_else(|| default.to_string());
         println!("cargo:rustc-env={name}={value}");
     }
 }

@@ -46,6 +46,11 @@ on:
         required: false
         type: string
         default: '777.77.77'
+      website:
+        description: 'Website of this repository, for the guide in the web interface'
+        required: false
+        type: string
+        default: ''
 
 jobs:
 
@@ -222,6 +227,7 @@ jobs:
         env:
           SLV_VERSION: "${{ inputs.version || '777.77.77' }}"
           SLV_TARGETS: "${{ matrix.os }}:${{ matrix.arch }}:${{ matrix.target }}"
+          SLV_WEBSITE: ${{ inputs.website }}
           SLV_SKIP_SHARED: "1"
           SLV_NFPM: ${{ matrix.os == 'linux' && '1' || '0' }}
           SLV_DIST_DIR: ${{ github.workspace }}/target/release-dist

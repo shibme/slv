@@ -152,7 +152,7 @@ fn run(shared: &Shared, action: &str, with: Value) -> Outcome {
     match action {
         "state" => system::state(shared),
         "active" => Ok(json!({ "left": shared.time_left().as_secs() })),
-        "guide" => serde_json::from_slice(&page::guide()).map_err(|e| e.to_string().into()),
+        "guide" => serde_json::from_str(&page::guide()).map_err(|e| e.to_string().into()),
         "end" => {
             shared.end(crate::shared::End::Finished);
             Ok(Value::Null)

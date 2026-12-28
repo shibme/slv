@@ -31,6 +31,10 @@ pub const FULL_COMMIT: &str = env!("SLV_FULL_COMMIT");
 pub const RELEASE_URL: &str = env!("SLV_RELEASE_URL");
 /// Website URL printed in version output.
 pub const WEBSITE: &str = "https://slv.sh";
+/// The repository that this build comes from. Forks publish releases of their own.
+pub const REPOSITORY: &str = env!("SLV_REPOSITORY");
+/// The website of that repository, with its install scripts and its Helm charts.
+pub const REPOSITORY_WEBSITE: &str = env!("SLV_WEBSITE");
 /// Environment variable overriding the app data directory.
 pub const ENVAR_SLV_APP_DATA_DIR: &str = "SLV_APP_DATA_DIR";
 

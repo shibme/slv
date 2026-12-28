@@ -11,6 +11,7 @@
 #   SLV_COMMIT_DATE  Commit date metadata (default: current UTC date)
 #   SLV_FULL_COMMIT  Full commit SHA metadata (default: git HEAD or empty)
 #   SLV_RELEASE_URL  Release URL metadata (default: derived from version)
+#   SLV_WEBSITE      Website of the repository, for the guide in `slv web` (default: https://slv.sh)
 #   SLV_TARGETS      Comma-separated os:arch:cargo-triple entries. Defaults to host.
 #   SLV_DIST_DIR     Output directory (default: target/release-dist)
 #   SLV_SKIP_APP     Set to 1 to skip app binaries.
@@ -33,6 +34,11 @@ export SLV_VERSION="$VERSION"
 export SLV_COMMIT_DATE="${SLV_COMMIT_DATE:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}"
 export SLV_FULL_COMMIT="${SLV_FULL_COMMIT:-$(git -C "$ROOT" rev-parse HEAD 2>/dev/null || true)}"
 export SLV_RELEASE_URL="${SLV_RELEASE_URL:-${REPOSITORY:+https://github.com/$REPOSITORY/releases/tag/v$VERSION}}"
+export SLV_REPOSITORY="$REPOSITORY"
+# People install SLV from this address, so it always starts with https.
+SLV_WEBSITE="${SLV_WEBSITE:-}"
+SLV_WEBSITE="${SLV_WEBSITE%/}"
+export SLV_WEBSITE="${SLV_WEBSITE:+https://${SLV_WEBSITE#*://}}"
 
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$ROOT=/slv"
 export CARGO_PROFILE_RELEASE_STRIP="${CARGO_PROFILE_RELEASE_STRIP:-symbols}"

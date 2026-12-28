@@ -1,5 +1,7 @@
 //! The files of the page, which are part of the program.
 
+use slv_core::config;
+
 /// Each with its name, compressed with gzip.
 static FILES: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/page.rs"));
 
@@ -43,12 +45,32 @@ pub fn find(path: &str) -> Option<File> {
     })
 }
 
-/// The documentation of this version.
-pub fn guide() -> Vec<u8> {
+/// The documentation of this version. Its commands and links lead to where this build comes from.
+pub fn guide() -> String {
+    localize(
+        &written_guide(),
+        config::REPOSITORY,
+        config::REPOSITORY_WEBSITE,
+    )
+}
+
+/// The documentation with the names of the original repository.
+pub fn written_guide() -> String {
     use std::io::Read;
     let content = content_of("guide.json").expect("the guide");
-    let mut text = Vec::new();
+    let mut text = String::new();
     let mut reader = flate2::read::GzDecoder::new(content);
-    reader.read_to_end(&mut text).expect("a complete guide");
+    reader.read_to_string(&mut text).expect("a complete guide");
     text
+}
+
+/// The website of a fork has the same rule, in `website/src/site.ts`.
+pub fn localize(text: &str, repository: &str, website: &str) -> String {
+    let owner = repository.split('/').next().unwrap_or_default();
+    let image = format!("ghcr.io/{}", repository.to_lowercase());
+    text.replace("ghcr.io/amagioss/slv", &image)
+        // The name of a Homebrew tap
+        .replace("amagioss/slv/slv", &format!("{owner}/slv/slv"))
+        .replace("amagioss/slv", repository)
+        .replace("https://slv.sh", website)
 }

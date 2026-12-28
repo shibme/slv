@@ -2,6 +2,7 @@
 
 use crate::api;
 use crate::channel::{Channel, page::Page};
+use crate::page;
 use crate::server;
 use crate::shared::{End, Shared};
 use crate::terminal::{Handle, Message as ToTerminal, Question};
@@ -937,4 +938,31 @@ fn a_new_secret_key_is_only_shown_when_somebody_asks() {
             );
         },
     );
+}
+
+/// Whoever follows the guide in the release of a fork has to end up at the fork.
+#[test]
+fn the_guide_leads_to_where_the_program_comes_from() {
+    let written = page::written_guide();
+    let same = page::localize(&written, "amagioss/slv", "https://slv.sh");
+    assert!(same == written, "nothing changes for the original");
+
+    let guide = page::localize(&written, "Example/Fork", "https://example.com/fork");
+    for name in ["amagioss", "https://slv.sh"] {
+        assert!(!guide.contains(name), "{name} is still there");
+    }
+    for name in [
+        "https://example.com/fork/charts",
+        "https://example.com/fork/scripts/install.sh",
+        "https://github.com/Example/Fork/releases",
+        "Example/Fork@v0",
+        // A Homebrew tap has a name of its own, and images are in lower case.
+        "Example/slv/slv",
+        "ghcr.io/example/fork:latest",
+        // Kubernetes knows the resource by this name, wherever SLV comes from.
+        "slvs.slv.sh",
+    ] {
+        assert!(guide.contains(name), "{name} is missing");
+    }
+    assert!(serde_json::from_str::<Value>(&guide).unwrap()["sections"].is_array());
 }
