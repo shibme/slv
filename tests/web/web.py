@@ -6,7 +6,7 @@
 
 It needs Playwright and its browsers:
 
-    python3 -m pip install playwright==1.66.0
+    python3 -m pip install playwright==1.66.1
     python3 -m playwright install --with-deps chromium firefox webkit
 """
 from __future__ import annotations

@@ -133,7 +133,7 @@ The tests in the crate cover the rules, and all ways around them that we could t
 real program with real browsers. They need [Playwright](https://playwright.dev/python/):
 
 ```bash
-python3 -m pip install playwright==1.66.0
+python3 -m pip install playwright==1.66.1
 python3 -m playwright install --with-deps chromium firefox webkit
 python3 tests/web/web.py target/debug/slv                 # everything, about five minutes
 python3 tests/web/web.py target/debug/slv webkit team     # one browser, one test
