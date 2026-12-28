@@ -200,6 +200,11 @@ pub fn with_session<R>(f: impl FnOnce(&mut Session) -> R) -> Result<R, SessionEr
     Ok(f(session))
 }
 
+/// Forgets the key. Whoever needs it next gets it again from where it comes from.
+pub fn forget() {
+    *SESSION.lock().expect("session lock") = None;
+}
+
 pub fn get_secret_key() -> Result<SecretKey, SessionError> {
     with_session(|session| session.secret_key.clone())
         .and_then(|key| key.ok_or(SessionError::NotConfigured))

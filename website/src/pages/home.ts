@@ -1,6 +1,6 @@
 import { highlight } from '../highlight.ts';
 import { html, plain, raw, type Html } from '../html.ts';
-import { icon, logo, type IconName } from '../icons.ts';
+import { icon, lock, logo, type IconName } from '../icons.ts';
 import type { Page } from '../layout.ts';
 import { codeBlock, flatten, flow, tabs, type Document } from '../markdown.ts';
 import type { Screens } from '../screens.ts';
@@ -267,6 +267,8 @@ ${story()}
 <section class="band" id="terminal">
 <header class="head split"><h2>Prefer menus? Try them right here</h2><p>These are the real screens of <code>slv tui</code>. Click into the window and use your keyboard, or press the keys below it.</p></header>
 ${terminalDemo(screens, screensAddress)}
+<div class="panel browser-panel"><div><h3>Or use your browser</h3><p><code>slv web</code> opens a page for your vaults, with this documentation built in. It runs on your computer, and no other one can connect. Both sides show the same ID, and you confirm it in the terminal. From then on, everything between them is encrypted.</p><p>${more('Web interface', 'web-interface')}</p></div>
+<div class="browser-pair" aria-hidden="true"><div class="window"><div class="window-bar"><i></i><i></i><i></i><span>127.0.0.1</span></div><p><small>Does your terminal show the same ID?</small><b>NV5K-EXS9</b></p></div><span class="browser-lock">${lock()}</span><div class="window"><div class="window-bar"><i></i><i></i><i></i><span>slv web</span></div><p class="browser-terminal"><small>A browser wants to connect</small><b>NV5K-EXS9</b><small><kbd>Enter</kbd> yes</small></p></div></div></div>
 </section>
 
 <section class="band" id="security">
@@ -344,7 +346,7 @@ ${actions}
         programmingLanguage: 'Rust',
         downloadUrl: `${site.github}/releases`,
         softwareHelp: { '@type': 'CreativeWork', url: site.url('docs/') },
-        featureList: ['Encrypted vault files in Git', 'Post-quantum encryption with X25519 and ML-KEM-1024', 'Adding secrets without read access', 'GitHub Action', 'Kubernetes operator', 'AWS KMS, Google Cloud KMS and Azure Key Vault', 'Terminal interface', 'C library'],
+        featureList: ['Encrypted vault files in Git', 'Post-quantum encryption with X25519 and ML-KEM-1024', 'Adding secrets without read access', 'GitHub Action', 'Kubernetes operator', 'AWS KMS, Google Cloud KMS and Azure Key Vault', 'Web interface', 'Terminal interface', 'C library'],
       },
       {
         '@type': 'FAQPage',

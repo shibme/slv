@@ -971,19 +971,18 @@
   margin-inline: auto;
 }
 .tui .window:focus-within {
+  --leave: 1;
   border-color: var(--ruby);
   box-shadow:
     0 0 0 4px var(--wash),
     var(--lift);
 }
-/* The program uses the Tab key itself, so say how to get out. */
+/* The program uses the Tab key itself, so say how to get out. The window tells whether somebody is in it: a selector with
+   ":focus-within" in front of another element lets Safari look at the whole page whenever the focus moves. */
 .tui-leave {
   margin-left: auto;
-  opacity: 0;
+  opacity: var(--leave, 0);
   transition: opacity 0.25s;
-}
-.tui .window:focus-within .tui-leave {
-  opacity: 1;
 }
 .screen {
   overflow-x: auto;

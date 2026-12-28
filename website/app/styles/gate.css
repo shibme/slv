@@ -1,0 +1,218 @@
+/* Before somebody is in: a wall of encrypted letters, and the way through it. */
+.gate {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 24px;
+  background:
+    radial-gradient(60% 55% at 50% 38%, light-dark(rgb(196 90 111 / 0.13), rgb(157 58 79 / 0.26)), transparent),
+    var(--bg);
+  isolation: isolate;
+}
+.gate-field {
+  position: fixed;
+  inset: 0;
+  z-index: -1;
+  width: 100%;
+  height: 100%;
+  -webkit-mask: radial-gradient(min(38rem, 86vw) min(29rem, 62vh) at 50% 50%, rgb(0 0 0 / 0.05) 58%, #000);
+  mask: radial-gradient(min(38rem, 86vw) min(29rem, 62vh) at 50% 50%, rgb(0 0 0 / 0.05) 58%, #000);
+}
+.gate-first {
+  display: grid;
+  justify-items: center;
+  gap: 34px;
+  width: min(640px, 100%);
+  text-align: center;
+}
+.gate .emblem {
+  --size: 104px;
+  --shape: url(/slv.svg);
+}
+.gate[data-state='compare'] .emblem {
+  --size: 64px;
+}
+.gate .emblem .logo {
+  width: 100%;
+}
+.gate-card {
+  display: grid;
+  justify-items: center;
+  gap: 18px;
+  width: 100%;
+}
+.gate-card h1 {
+  font-size: clamp(1.7rem, 1.2rem + 2vw, 2.5rem);
+}
+.gate-text {
+  max-width: 46ch;
+  color: var(--soft);
+  font-size: 1.06rem;
+}
+.gate-note {
+  color: var(--faint);
+  font-size: 0.9rem;
+}
+.gate-step {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--soft);
+  font-weight: 540;
+}
+.gate .cli-code {
+  min-width: 260px;
+  text-align: left;
+}
+.dots {
+  display: inline-flex;
+  gap: 5px;
+}
+.dots i {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--ruby);
+  animation: blink 1.1s infinite both;
+}
+.dots i:nth-child(2) {
+  animation-delay: 0.16s;
+}
+.dots i:nth-child(3) {
+  animation-delay: 0.32s;
+}
+@keyframes blink {
+  0%,
+  70%,
+  100% {
+    opacity: 0.25;
+    scale: 0.8;
+  }
+  30% {
+    opacity: 1;
+    scale: 1;
+  }
+}
+/* The same letters stand in the terminal. */
+.session-id {
+  position: relative;
+  padding: 20px 34px 21px;
+  border: 1px solid transparent;
+  border-radius: 20px;
+  background:
+    linear-gradient(var(--window), var(--window)) padding-box,
+    linear-gradient(155deg, var(--metal-a), var(--metal-b) 36%, var(--metal-c) 52%, light-dark(#c3cad0, #0c0f11)) border-box;
+  box-shadow:
+    inset 0 1px 0 var(--shine),
+    0 1px 3px var(--shade),
+    0 34px 60px -38px var(--shade-deep);
+  color: var(--ruby);
+  font: 650 clamp(2.1rem, 1.4rem + 3.4vw, 3.5rem) / 1.1 var(--mono);
+  letter-spacing: 0.045em;
+  white-space: nowrap;
+}
+.session-id.small {
+  padding: 9px 16px 10px;
+  border-radius: 12px;
+  font-size: 1.5rem;
+}
+.gate-map {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--soft);
+  font-size: 0.88rem;
+  font-weight: 560;
+}
+.gate-map span {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+.gate-map i {
+  width: clamp(24px, 6vw, 58px);
+  height: 4px;
+  background: radial-gradient(circle, var(--ruby) 1.5px, transparent 1.8px) 0 50% / 11px 4px repeat-x;
+}
+.gate-map b,
+.gate-lock {
+  position: relative;
+  display: grid;
+  place-items: center;
+  width: 46px;
+  height: 46px;
+  border: 1px solid transparent;
+  border-radius: 50%;
+  background:
+    linear-gradient(var(--surface), var(--surface)) padding-box,
+    linear-gradient(150deg, var(--metal-a), var(--metal-b) 45%, light-dark(#b9c1c7, #0c0f11)) border-box;
+  box-shadow:
+    inset 0 1px 0 var(--shine),
+    0 8px 18px -8px var(--shade-deep);
+  color: var(--ruby);
+  transition: color 0.4s;
+}
+.gate[data-state='open'] :is(.gate-map b, .session-id) {
+  color: var(--open);
+}
+.gate[data-state='open'] .shackle {
+  transform: rotate(32deg);
+}
+.gate[data-state='open'] .gate-map i {
+  background-image: radial-gradient(circle, var(--open) 1.5px, transparent 1.8px);
+}
+.gate[data-state='open'] .gate-map b::before {
+  content: '';
+  position: absolute;
+  inset: -1px;
+  border: 2px solid currentColor;
+  border-radius: 50%;
+  animation: ring 0.8s var(--ease) both;
+}
+.gate[data-state='open'] :is(.gate-text, .gate-note) {
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+.without {
+  padding: 40vh 24px;
+  text-align: center;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .gate .ruby {
+    animation: assemble-ruby 1s var(--ease) both;
+  }
+  .gate .titanium {
+    animation: assemble-titanium 1s var(--ease) both;
+  }
+  .gate .emblem::before {
+    animation: glow 1.5s var(--ease) both 0.35s;
+  }
+  .gate .emblem > div::after {
+    animation: gleam 1.15s cubic-bezier(0.4, 0, 0.3, 1) both 0.75s;
+  }
+  .gate[data-state='connecting'] .emblem > div::after {
+    animation-iteration-count: infinite;
+    animation-duration: 1.9s;
+  }
+  .gate-map i {
+    animation: travel 0.9s linear infinite;
+  }
+  .gate-map i + b + i {
+    animation-direction: reverse;
+  }
+  .gate-card > * {
+    animation: rise 0.55s var(--ease) both;
+  }
+  .gate-card > :nth-child(2) {
+    animation-delay: 0.06s;
+  }
+  .gate-card > :nth-child(3) {
+    animation-delay: 0.12s;
+  }
+  .gate-card > :nth-child(n + 4) {
+    animation-delay: 0.2s;
+  }
+}

@@ -14,4 +14,5 @@ base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 slv-core = { version = "0.0.0-dev", path = "../slv-core" }
 slv-tui = { version = "0.0.0-dev", path = "../slv-tui" }
+slv-web = { version = "0.0.0-dev", path = "../slv-web" }
 unicode-width = "0.2"

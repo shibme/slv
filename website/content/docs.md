@@ -7,6 +7,7 @@ This is the whole documentation in one document: the ideas behind SLV, every com
 | You want to | Go to |
 |---|---|
 | Try SLV on your computer | [Your first vault](#your-first-vault) |
+| Click instead of type | [Web interface](#web-interface) |
 | Share secrets with your team | [Profiles](#profiles) |
 | Use secrets in a pipeline or a container | [Pipelines and containers](#pipelines-and-containers) |
 | Get secrets into a cluster | [Kubernetes](#kubernetes) |
@@ -242,7 +243,7 @@ git commit -m "Add the shop's secrets"
 ```
 
 > [!TIP]
-> Prefer menus? `slv tui` does all of this in a [terminal interface](#terminal-interface).
+> Prefer to click? `slv web` does all of this [in your browser](#web-interface), and `slv tui` [in your terminal](#terminal-interface).
 
 ### Let somebody else read it
 
@@ -719,6 +720,119 @@ Use `https://`. With `http://`, somebody on the way could put their own key behi
 
 Tokens, SSH keys and headers are encrypted before SLV writes them to disk. The key for that is in the keychain of your system. If there is none, as on many servers, SLV keeps the key in its own folder. Only your user can read it there, but nothing else protects it: whoever has a copy of the folder, for example from a backup, has the tokens too. Use `--read-only` and a token that can only read on such machines.
 
+## Web interface
+
+`slv web` shows vaults, environments and profiles in your browser. SLV does the work on your own computer, only for you. Nothing is uploaded, and no other computer can connect.
+
+<!-- flow: terminal: slv web | link: A link that works once | laptop: Your browser | check: You confirm in the terminal -->
+
+### Open the web interface
+
+**1. Start it in the folder with your vaults.** You see the vaults in this folder and in all folders below, and nothing else from your computer.
+
+```bash
+cd ~/code/shop
+slv web
+```
+
+**2. Compare the ID.** SLV opens your browser. The page and the terminal both show the ID of this session, for example `NV5K-EXS9`.
+
+**3. Confirm in the terminal.** If the two are the same, press `Enter` there. Until then, the page gets nothing, not even the names of your vaults.
+
+> [!TIP]
+> With `slv web --no-open`, SLV only shows the link. Open it in any browser on this computer. `c` copies it.
+
+### What you can do in it
+
+| Page | What it is for |
+|---|---|
+| Vaults | Create, rename and delete vaults. Add, change, show, copy and remove secrets. Import and export many at once, keep secrets out of configuration files, take over a Kubernetes secret, give and take away access |
+| Environments | See everybody in your profile and find them by name or tag. Create an environment for yourself or for a machine, also with a cloud key. Add those of your colleagues |
+| Profiles | Set up profiles, update them, and choose the one that SLV uses |
+| Guide | This document, for exactly the version that you use. `?` opens it next to your work, and it needs no network |
+
+Every task also shows the command that does the same, to learn it or to put it into a script. To run a program or your shell with secrets, the page only gives you the command: it never starts programs itself.
+
+When a file changes, for example because of `git pull`, the page shows it a moment later. It never overwrites a change that you haven't seen.
+
+### Move between vaults
+
+As soon as there are two vaults, their folders are at the side of the page. From there, one click leads from every vault to every other. An open green lock marks those that you can read.
+
+- **A click on a folder** shows only the vaults in it and below. A new vault goes into this folder, unless you choose another one.
+- **The small arrow** folds a folder up. The list has no folders without vaults.
+- **The button next to the title** puts the list away, if you need the room. SLV remembers that. In a narrow window, or when you have put it away, `Folders` above the title opens it.
+
+If you have typed a value and leave without adding it, the page asks first, so you don't lose it by accident.
+
+### Passwords stay in the terminal
+
+A page never asks for your password. If SLV needs one, for example to open your environment, the terminal asks for it while the page waits. It also asks there before it replaces your environment, removes a profile, or deletes everything that it keeps on this computer.
+
+The terminal shows who is connected and what happens in the page: which secrets were shown, copied, added or removed.
+
+### Secrets on the page
+
+Type a name and a value at the top of the file, and press `Enter`. SLV encrypts the value and writes it into the vault. If there is a secret with this name, it gets the new value. To add many at once, drop a `.env`, JSON or YAML file anywhere on the page: you see the names first, and then you decide.
+
+Values are hidden until you ask for one. They hide again after ten seconds, when you go to another page, and when you switch to another tab. What you type into the field for a value is hidden as well, until you press the eye.
+
+When you copy a value, SLV puts it into the clipboard itself, so it doesn't get into the browser at all. On Linux, it uses `wl-copy`, `xclip` or `xsel` for that. Without one of them, the page does it.
+
+### When a session ends
+
+| What happens | What it means |
+|---|---|
+| You reload the page, or close it | The key of the session was only in the memory of the page. Press `Enter` in the terminal for a new link. To read everything again, use the refresh button at the top instead. |
+| Nobody uses the page for 15 minutes | SLV forgets your key. The page warns you a minute before. With `--timeout 1h`, you have more time. |
+| Somebody opens the link a second time | One of the two wasn't you. SLV closes the connection at once. |
+| You press `n` in the terminal | You get a new link, and the page that was connected loses its connection. Only one can have it at a time. |
+| You press `Ctrl+C` in the terminal | SLV ends and forgets everything. |
+
+### Keys in the web interface
+
+Everything works without a mouse. `Tab` goes from one part of the page to the next, and the arrow keys move inside of a list. Most keys are the same as in the [terminal interface](#keys), and as soon as you use one, a line at the bottom shows what is possible right there.
+
+| Key | What it does |
+|---|---|
+| `↑` `↓` `←` `→` or `j` `k` | Move between vaults, secrets, readers, environments, profiles and folders |
+| `Enter` | Open what is selected. Shows a secret, and activates a profile |
+| `x` | Show the selected secret, or hide it again |
+| `c` | Copy the selected value, without showing it |
+| `a` `e` `d` | Add, change, remove. For a reader, `d` takes away the access. It always asks first |
+| `m` | Everything else that is possible with the vault |
+| `n` | New vault, environment or profile |
+| `s` | Update the selected profile |
+| `f` | Filter the list |
+| `t` | To the folders, and back again. `←` `→` fold and unfold them |
+| `1` to `4` | Go to vaults, environments, profiles or the guide |
+| `/` or `Ctrl+K` | Search vaults, secrets, environments, tasks and the guide |
+| `r` | Refresh |
+| `?` | Open or close the guide. In the guide, `←` `→` lead to the previous and the next part |
+| `Ctrl+Enter` | Press the main button of a dialog |
+| `Esc` | Back: out of a field, a dialog or a vault |
+
+### From another computer
+
+If you work on another computer with SSH, start `slv web` there. It shows the link, along with the command that connects the two. Run that on your own computer, for example this one, and then open the link in your browser:
+
+```bash
+ssh -L 52814:127.0.0.1:52814 build.example.com
+```
+
+In this case, a value that you copy goes through the page, because SLV can't reach your clipboard from there.
+
+### How the connection is protected
+
+- **Only this computer.** SLV listens on `127.0.0.1`, which nobody can reach from the network. A website that you visit can't connect either: SLV only answers to its own page. It also takes a new port every time, so nothing that others have left behind in your browser can get in between.
+- **A new key for every session.** The link has a random key with 256 bits in it. The key is behind the `#`, a part of the address that browsers never send. It works once, and the page takes it out of the address at once. With it, both sides agree on new keys that exist only in memory, and encrypt every message with AES-256-GCM.
+- **The ID shows who is there.** Both sides calculate it from what they have agreed on. If something was in between, the two would be different.
+- **No other user.** On macOS and Linux, SLV checks that the browser belongs to you, and refuses everybody else. The terminal also shows which program it is.
+- **Nothing stays behind.** The page leaves nothing in the browser, not even a cookie. The names of your vaults are never in the address, so they don't get into the history. SLV itself keeps what you have chosen: light or dark, and whether the guide and the folders are open.
+
+> [!WARNING]
+> An extension of your browser that may read all pages can read this one, too. For important secrets, use a private window or a browser without such extensions.
+
 ## Terminal interface
 
 `slv tui` shows vaults, environments and profiles in your terminal. It does almost everything that the commands do, and it is a good way to learn SLV.
@@ -1193,6 +1307,7 @@ An environment has one secret key, and a public key of each kind that belongs to
 | The secret key of an environment leaks | Every vault that it can read is open, also in old versions. Remove it and change the secrets. |
 | A program is compromised that runs with secrets | It has the values that it was given. Use small vaults, one for each program. |
 | Somebody records encrypted files for a future quantum computer | They can't open them, if all keys are post-quantum. |
+| Somebody gets the link of `slv web` | It works once, only on your computer, and only for a page that you confirm in the terminal. See [How the connection is protected](#how-the-connection-is-protected). |
 
 ### Good habits
 
@@ -1549,6 +1664,16 @@ Connect to a profile on a web server.
 | `slv profile sync` | Update the copy of the active profile now | `pull` |
 | `slv profile rm --name <name>` | Remove the copy of a profile that is not active | `remove`, `delete`, `del` |
 
+### slv web
+
+Open the [web interface](#web-interface) for the vaults in this folder and below, only on this computer.
+
+| Option | Meaning |
+|---|---|
+| `-p`, `--port` | Use this port. Without it, SLV takes a new one every time, which is [safer](#how-the-connection-is-protected) |
+| `--no-open` | Only show the link, and don't open a browser |
+| `--timeout` | End the connection after this time without use, between `10s` and `24h`. Default: `15m` |
+
 ### Other commands
 
 | Command | What it does |
@@ -1625,6 +1750,7 @@ The operator also has the options `--leader-elect`, `--metrics-bind-address` (`:
 | `profiles/<name>/data/` | The copy of the profile |
 | `keystore/` | Replaces the keychain if there is none |
 | `tui-recent.json` | Vaults that you opened last in the terminal interface |
+| `web.json` | What you have chosen in the web interface: light or dark, and whether the guide and the folders are open |
 
 Only your user can open the folder and read these files. If the folder was there before SLV, its permissions stay as they are.
 
@@ -1725,6 +1851,8 @@ Post-quantum keys are too long for a normal YAML name. SLV then writes `? SLV_EP
 | `… no root certificates …`, `… UnknownIssuer` | The system doesn't know whom to trust. Install the package `ca-certificates`, or copy the certificates [from the SLV image](#containers). |
 | `invalid AWS KMS ARN` | Use the ARN of a key, not of an alias. |
 | `invalid Azure Key Vault URL: …` | The address must be `https://<name>.vault.azure.net/`, with the slash. |
+| `… needs a terminal, because it asks there …` | `slv web` lets no browser in without you. Start it in a terminal, not in the background or from a script. |
+| `port … can't be used: …` | Another program uses it. Choose another one behind `--port`, or leave it out. |
 | `SLV has no folder for its files …` | The variable `HOME` is not set. Set it, or `SLV_APP_DATA_DIR`. |
 | `mapping values are not allowed …`, `could not find expected ':'` | SLV 0.26.0 to 0.27.0 wrote a broken `environments.yaml` when a profile had post-quantum keys. Update SLV and [repair the file](#repair-a-broken-profile). |
 
@@ -1760,11 +1888,12 @@ SLV is written in Rust. One program contains everything, and the variable `SLV_M
 | `slv-core` | Everything that matters: encryption, vaults, environments, profiles, keychain, cloud keys |
 | `slv-cli` | The commands |
 | `slv-tui` | The terminal interface |
+| `slv-web` | The web interface: the server for the page, the encrypted connection, and what the terminal shows meanwhile |
 | `slv-k8s` | Operator, job, check on apply and certificates |
 | `slv-sharedlib` | The C library |
 | `slv-app` | Puts it all together in `slv` |
 
-<!-- flow: terminal: Commands and menus, operator, library | gear: slv-core | lock: xipher | file: Vaults -->
+<!-- flow: terminal: Commands, pages, operator, library | gear: slv-core | lock: xipher | file: Vaults -->
 
 All ways to use SLV go through `slv-core`, so they behave the same and read the same files. When it opens a vault, this happens:
 
@@ -1790,15 +1919,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-To try the commands and the terminal interface as a person would:
+To try the commands, the terminal interface and the web interface as a person would:
 
 ```bash
 python3 tests/terminal/cli.py target/debug/slv
 python3 tests/terminal/tui.py target/debug/slv
 python3 tests/terminal/completion.py target/debug/slv
+python3 tests/web/web.py target/debug/slv
 ```
 
-Use `SLV_APP_DATA_DIR` when you try things out, so that your own environment and profiles stay as they are. This website is in the folder `website`. `npm install` and `npm start` show it on your computer.
+Use `SLV_APP_DATA_DIR` when you try things out, so that your own environment and profiles stay as they are. This website is in the folder `website`. `npm install` and `npm start` show it on your computer. The page of the web interface is made there as well, with `npm run app`. The result is a part of the repository, so you don't need Node.js to build SLV.
 
 ### Contribute
 

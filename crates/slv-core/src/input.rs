@@ -1,6 +1,7 @@
 //! Hidden/visible input, password policy, and confirmation prompts.
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::sync::{Arc, Mutex};
 
 pub const PWD_SPECIAL_CHARSET: &str = "!@#$%^&*_-+=?:;,.|\\/[](){}<>";
 pub const PWD_DEFAULT_MIN_LENGTH: u8 = 10;
@@ -71,8 +72,31 @@ impl PasswordPolicy {
     }
 }
 
+/// Asks the user in another way than with a line in the terminal, for programs that have a screen of
+/// their own there.
+pub trait Asker: Send + Sync {
+    /// A text that stays invisible, or nothing if the user doesn't want to answer.
+    fn hidden(&self, question: &str) -> Option<Vec<u8>>;
+    fn confirm(&self, question: &str) -> bool;
+}
+
+static ASKER: Mutex<Option<Arc<dyn Asker>>> = Mutex::new(None);
+
+/// From now on, every question goes there, whichever part of SLV has it.
+pub fn set_asker(asker: Option<Arc<dyn Asker>>) {
+    *ASKER.lock().expect("asker lock") = asker;
+}
+
+fn asker() -> Option<Arc<dyn Asker>> {
+    ASKER.lock().expect("asker lock").clone()
+}
+
 /// Asks for a text that stays invisible.
 pub fn get_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
+    if let Some(asker) = asker() {
+        let answer = asker.hidden(prompt.trim_end().trim_end_matches(':'));
+        return answer.ok_or_else(|| "nothing was entered".to_string());
+    }
     print!("{prompt}");
     let _ = io::stdout().flush();
     let password = rpassword::read_password().map_err(|e| e.to_string())?;
@@ -140,13 +164,16 @@ pub fn read_buffer_from_stdin(prompt: &str) -> Vec<u8> {
 
 /// Asks a question. Only `allow_for` means yes, in upper or lower case.
 pub fn get_confirmation(prompt: &str, allow_for: &str) -> Result<bool, String> {
+    if let Some(asker) = asker() {
+        return Ok(asker.confirm(prompt.trim_end().trim_end_matches("(y/n):").trim_end()));
+    }
     let input = get_visible_input(prompt)?;
     Ok(input.eq_ignore_ascii_case(allow_for))
 }
 
 /// True if a person can answer.
 pub fn is_interactive() -> bool {
-    io::stdin().is_terminal()
+    asker().is_some() || io::stdin().is_terminal()
 }
 
 /// Asks for a new password, and once more to be sure.

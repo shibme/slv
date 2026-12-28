@@ -1,0 +1,273 @@
+/* All vaults of the folder */
+.vault-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(330px, 100%), 1fr));
+  gap: 16px;
+}
+.vault-item {
+  display: grid;
+}
+.vault-card {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 15px;
+  width: 100%;
+  padding: 18px 18px 15px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: linear-gradient(170deg, var(--surface), light-dark(#fbfcfc, #101417));
+  text-align: left;
+  transition:
+    translate 0.4s var(--ease),
+    box-shadow 0.4s;
+}
+.vault-card:hover {
+  box-shadow: 0 26px 44px -32px var(--shade-deep);
+  translate: 0 -3px;
+}
+.vault-card:focus-visible {
+  outline-offset: 2px;
+  border-radius: 20px;
+}
+.vault-top {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+.vault-lock {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: linear-gradient(150deg, var(--metal-a), var(--metal-b));
+  box-shadow:
+    inset 0 1px 0 var(--shine),
+    0 8px 16px -12px var(--shade);
+  color: var(--faint);
+}
+.open > .vault-top .vault-lock {
+  color: var(--open);
+}
+.vault-card.open:hover .shackle {
+  transform: rotate(32deg);
+}
+.vault-name {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.vault-name strong {
+  overflow: hidden;
+  font-size: 1.1rem;
+  font-weight: 640;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vault-name small {
+  overflow: hidden;
+  color: var(--faint);
+  font: 0.77rem/1.4 var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vault-lines {
+  display: grid;
+  align-content: start;
+  gap: 5px;
+  min-height: 118px;
+  padding: 11px 13px;
+  border: 1px solid var(--line);
+  border-radius: 13px;
+  background: var(--code);
+  font: 0.76rem/1.5 var(--mono);
+}
+.vault-lines > span:not(.vault-more) {
+  display: grid;
+  grid-template-columns: minmax(0, 8.8rem) minmax(0, 1fr);
+  gap: 12px;
+}
+.vault-lines b {
+  overflow: hidden;
+  color: var(--soft);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.vault-lines i {
+  overflow: hidden;
+  color: var(--cipher);
+  font-style: normal;
+  opacity: 0.75;
+  white-space: nowrap;
+  -webkit-mask: linear-gradient(90deg, #000 30%, transparent);
+  mask: linear-gradient(90deg, #000 30%, transparent);
+}
+.vault-more {
+  color: var(--faint);
+  font-family: var(--sans);
+}
+.vault-problem {
+  display: grid;
+  align-content: start;
+  color: var(--soft);
+  font-size: 0.9rem;
+  overflow-wrap: anywhere;
+}
+.vault-problem strong {
+  color: var(--ruby);
+  font-weight: 600;
+}
+.vault-card.broken {
+  border-style: dashed;
+  background: none;
+  box-shadow: none;
+  translate: none;
+}
+.vault-end {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  color: var(--faint);
+  font-size: 0.82rem;
+}
+.vault-end .explain {
+  font-size: 0.86rem;
+}
+.vault-end > span:first-child {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.vault-end .icon {
+  width: 16px;
+}
+.vault-end time {
+  margin-left: auto;
+}
+.grid-empty {
+  padding: 48px 0;
+  color: var(--faint);
+  text-align: center;
+}
+
+.advice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 18px;
+  margin-bottom: 20px;
+  padding: 16px 18px;
+  border: 1px solid color-mix(in srgb, var(--steel) 30%, transparent);
+  border-radius: 18px;
+  background: linear-gradient(90deg, color-mix(in srgb, var(--steel) 10%, transparent), transparent 70%) var(--surface);
+}
+.advice > .icon {
+  width: 26px;
+  height: 26px;
+  color: var(--steel);
+}
+.advice > div {
+  flex: 1 1 320px;
+}
+.advice strong {
+  font-weight: 620;
+}
+.advice p {
+  color: var(--soft);
+  font-size: 0.93rem;
+}
+.advice .button {
+  min-height: 42px;
+}
+
+/* The first steps */
+.tour-head {
+  max-width: 62ch;
+  margin-bottom: 34px;
+}
+.tour-head h1 {
+  font-size: clamp(2.1rem, 1.5rem + 2.4vw, 3.3rem);
+  letter-spacing: -0.04em;
+}
+.tour-head .lead {
+  margin: 16px 0 14px;
+}
+.tour-steps {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(250px, 100%), 1fr));
+  gap: 14px;
+}
+.tour-steps li {
+  display: grid;
+  align-content: start;
+  gap: 8px;
+  padding: 22px;
+  border: 1px solid var(--line);
+  border-radius: 20px;
+  background: linear-gradient(170deg, var(--surface), light-dark(#fbfcfc, #101417));
+}
+.tour-steps h2 {
+  margin-top: 8px;
+  font-size: 1.14rem;
+}
+.tour-steps p {
+  color: var(--soft);
+  font-size: 0.94rem;
+}
+.tour-steps .button {
+  justify-self: start;
+  min-height: 42px;
+  margin-top: 8px;
+}
+.tour-steps .next :is(h2, p) {
+  opacity: 0.72;
+}
+.tour-number {
+  display: grid;
+  place-items: center;
+  width: 40px;
+  height: 40px;
+  border: 1px solid color-mix(in srgb, var(--ruby) 45%, transparent);
+  border-radius: 13px;
+  background: var(--wash);
+  color: var(--ruby);
+  font: 650 1rem/1 var(--mono);
+}
+.now > .tour-number {
+  border: 0;
+  background: var(--metal);
+  box-shadow: inset 0 1px 0 rgb(255 255 255 / 0.3);
+  color: #fff;
+}
+.done > .tour-number {
+  border-color: color-mix(in srgb, var(--open) 45%, transparent);
+  background: var(--open-wash);
+  color: var(--open);
+}
+.tour-idea {
+  margin-top: clamp(44px, 6vw, 72px);
+}
+.tour-idea .demo {
+  max-width: none;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .tour-steps li {
+    animation: rise 0.6s var(--ease) both;
+  }
+  .tour-steps li:nth-child(2) {
+    animation-delay: 0.07s;
+  }
+  .tour-steps li:nth-child(3) {
+    animation-delay: 0.14s;
+  }
+  .tour-steps li:nth-child(4) {
+    animation-delay: 0.21s;
+  }
+}

@@ -275,7 +275,7 @@ def test_terminal(name: str, env: dict[str, str], work: pathlib.Path) -> list[st
                 problems.append(f"{name}: Tab has run a part of {typed!r}")
                 (work / "pwned").unlink()
         for typed, wanted, unwanted in [
-            ("slv ", ["vault", "env", "profile", "tui"], ["__complete", "web", "values.yaml"]),
+            ("slv ", ["vault", "env", "profile", "tui", "web"], ["__complete", "values.yaml"]),
             ("slv vault get -v app.slv.yaml -n ", ["db_password", "db_user", "region"], ["values.yaml"]),
             ("slv env ls -s ", ["alice", "bob", "Carol"], ["evil", "hidden", "two"]),
         ]:
@@ -342,7 +342,7 @@ def test_powershell(env: dict[str, str], work: pathlib.Path, passing: str) -> li
     if (work / "pwned").exists():
         problems.append("pwsh: Tab has run a part of the line")
     commands, secrets, environments = (texts for texts, _ in answers[len(unique) :])
-    if "vault" not in commands or "web" in commands or secrets != ["db_password", "db_user", "region"]:
+    if not {"vault", "web"} <= set(commands) or "__complete" in commands or secrets != ["db_password", "db_user", "region"]:
         problems.append(f"pwsh: {commands} {secrets}")
     quoted = ["'" + name.replace("'", "''") + "'" for name in ("Carol Smith", "Dan's laptop", QUOTES, COMMANDS)]
     if environments != [*quoted[:2], "Jörg", "alice", "bob", *quoted[2:], "team:ci"]:

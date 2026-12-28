@@ -4,12 +4,14 @@ on:
   push:
     paths:
       - 'website/**'
+      - 'crates/slv-web/page/**'
       - '.github/workflows/test-website.yaml'
     branches:
       - main
   pull_request:
     paths:
       - 'website/**'
+      - 'crates/slv-web/page/**'
       - '.github/workflows/test-website.yaml'
   workflow_dispatch:
 

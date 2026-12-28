@@ -38,6 +38,21 @@ pub(crate) fn has_login(address: &str) -> bool {
     url.is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
 }
 
+/// An address as others may see it.
+pub(crate) fn without_login(address: &str) -> String {
+    let Ok(mut url) = Url::parse(address).map_err(drop) else {
+        return address.to_string();
+    };
+    if !has_login(address) {
+        return address.to_string();
+    }
+    let _ = url.set_password(None);
+    if matches!(url.scheme(), "http" | "https") {
+        let _ = url.set_username("");
+    }
+    url.to_string()
+}
+
 /// The server of an address, without anything that could be secret.
 pub(crate) fn server_of(address: &str) -> String {
     match Url::parse(address) {
@@ -242,6 +257,29 @@ mod tests {
         assert!(!same("https://a.example/", "http://a.example/"));
         assert!(!same("https://a.example/", "https://a.example:8443/"));
         assert!(!same("https://a.example/", "https://b.a.example/"));
+    }
+
+    #[test]
+    fn an_address_is_shown_without_what_is_secret_in_it() {
+        for (address, shown) in [
+            (
+                "https://alice:token@example.com/x.git",
+                "https://example.com/x.git",
+            ),
+            (
+                "https://token@example.com/x.git",
+                "https://example.com/x.git",
+            ),
+            ("https://example.com/x.git", "https://example.com/x.git"),
+            (
+                "ssh://git:secret@example.com/x.git",
+                "ssh://git@example.com/x.git",
+            ),
+            ("git@example.com:team/x.git", "git@example.com:team/x.git"),
+            ("/srv/profiles", "/srv/profiles"),
+        ] {
+            assert_eq!(without_login(address), shown);
+        }
     }
 
     #[test]

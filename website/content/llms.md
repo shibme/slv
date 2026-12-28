@@ -23,6 +23,7 @@ SLV asks questions on the terminal. An agent usually has none, so choose command
 - `slv env new self` needs a password that a person types. Ask the user to run it.
 - An environment with a password can only be used without a terminal if `SLV_ENV_SECRET_PASSWORD` is set.
 - `slv env rm` and `slv system reset` want a typed answer and fail without one. Ask the user to run them.
+- `slv web` (a page in the browser) and `slv tui` (menus in the terminal) are for people. Suggest `slv web` to users who don't like the command line. They start it in the folder with their vaults.
 
 Errors go to the error output with exit code 1. Warnings go there as well, but the command goes on. `slv vault run` ends with the exit code of the program. `slv vault rm` reports success even if the name doesn't exist.
 

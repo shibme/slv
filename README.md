@@ -26,6 +26,7 @@ SLV (Secure Local Vault) is a free and open-source tool that revolutionizes secr
 - **CI/CD integration** - GitHub Actions, Jenkins, and more
 - **Environment variable injection** - Seamless integration with existing workflows
 - **Git-friendly** - Encrypted vault files can be safely committed
+- **Three ways to use it** - Commands, a terminal interface (`slv tui`), and a web interface that only your computer can open (`slv web`)
 - **Team collaboration** - Share secrets securely across team members
 
 ## 🤝 Contributing

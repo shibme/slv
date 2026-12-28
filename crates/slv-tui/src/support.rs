@@ -11,7 +11,8 @@ use std::process::{Command, Stdio};
 pub mod clipboard {
     use super::*;
 
-    fn run_copy_cmd(text: &str) -> bool {
+    /// With a program of this system. Returns whether it has worked.
+    pub fn write_with_program(text: &str) -> bool {
         let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
             &[("pbcopy", &[])]
         } else if cfg!(target_os = "windows") {
@@ -57,23 +58,22 @@ pub mod clipboard {
             .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
-    pub fn write(text: &str) {
-        if run_copy_cmd(text) {
-            return;
-        }
-        emit_osc52(text);
+    /// Returns whether there is a way to the clipboard. Not every terminal says if it has worked.
+    pub fn write(text: &str) -> bool {
+        write_with_program(text) || emit_osc52(text)
     }
 
-    pub fn emit_osc52(text: &str) {
+    /// Asks the terminal to do it. That also works over SSH.
+    pub fn emit_osc52(text: &str) -> bool {
         if !io::stderr().is_terminal() {
-            return;
+            return false;
         }
         let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
         let mut seq = format!("\x1b]52;c;{encoded}\x07");
         if std::env::var("TMUX").is_ok_and(|v| !v.is_empty()) {
             seq = format!("\x1bPtmux;\x1b{seq}\x1b\\");
         }
-        let _ = write!(io::stderr(), "{seq}");
+        write!(io::stderr(), "{seq}").is_ok()
     }
 
     pub fn read() -> Option<String> {

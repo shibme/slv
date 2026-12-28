@@ -1,0 +1,778 @@
+/* One vault: its readers, its key, and the file */
+.vault-map {
+  position: relative;
+  display: grid;
+  grid-template-columns: 268px 128px minmax(0, 1fr);
+  align-items: start;
+  container-type: inline-size;
+  container-name: map;
+}
+.vault-page {
+  container-type: inline-size;
+  container-name: vault;
+}
+.wires {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  fill: none;
+  pointer-events: none;
+}
+.wires path {
+  stroke: var(--line-strong);
+  stroke-width: 1.5;
+}
+.wires .flow-dots {
+  stroke: var(--open);
+  stroke-width: 3;
+  stroke-dasharray: 0.1 11;
+  stroke-linecap: round;
+  opacity: 0;
+}
+.wires .now path:first-child {
+  stroke: color-mix(in srgb, var(--open) 45%, transparent);
+}
+.wires .now .flow-dots {
+  opacity: 1;
+}
+/* A new reader gets the key, so the dots move to them. */
+.wires .fresh path:first-child {
+  stroke: color-mix(in srgb, var(--ruby) 60%, transparent);
+}
+.wires .fresh .flow-dots {
+  --back: -1;
+  stroke: var(--ruby);
+  opacity: 1;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wires .flow-dots {
+    animation: stream 0.8s linear infinite;
+  }
+}
+.readers h2 {
+  margin-bottom: 11px;
+  color: var(--soft);
+  font-size: 0.9rem;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.reader-list {
+  display: grid;
+}
+.reader {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  min-height: 58px;
+  margin-bottom: 8px;
+  padding: 8px 8px 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 15px;
+  background: var(--surface);
+  transition: border-color 0.25s;
+}
+.reader:hover {
+  border-color: var(--line-strong);
+}
+.reader-icon {
+  display: grid;
+  color: var(--faint);
+}
+.vault-page.open .reader.me {
+  border-color: color-mix(in srgb, var(--open) 50%, transparent);
+  background: color-mix(in srgb, var(--open) 7%, var(--surface));
+}
+.vault-page.open .me .reader-icon {
+  color: var(--open);
+}
+.reader-text {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+}
+.reader-text strong,
+.reader-text small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.reader-text strong {
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+.reader-text small {
+  color: var(--faint);
+  font-size: 0.79rem;
+}
+.reader .tool {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  opacity: 0;
+}
+.reader .tool .icon {
+  width: 16px;
+}
+.reader:is(:hover, :focus-visible) .tool,
+.reader .tool:focus-visible {
+  opacity: 1;
+}
+.reader:focus-visible {
+  outline-offset: 2px;
+  border-radius: 15px;
+}
+.reader-add {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 50px;
+  padding: 8px 13px;
+  border: 1px dashed var(--line-strong);
+  border-radius: 15px;
+  color: var(--soft);
+  font-size: 0.93rem;
+  font-weight: 560;
+  transition:
+    border-color 0.2s,
+    color 0.2s;
+}
+.reader-add:not(:disabled):hover {
+  border-color: var(--ruby);
+  color: var(--ruby);
+}
+.reader-add:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+.reader-add .icon {
+  width: 18px;
+}
+.vault-key {
+  position: relative;
+  display: grid;
+  justify-items: center;
+  gap: 9px;
+  margin-top: 40px;
+  text-align: center;
+}
+.vault-key span {
+  display: grid;
+  place-items: center;
+  width: 58px;
+  height: 58px;
+  border-radius: 50%;
+  background: var(--metal);
+  box-shadow:
+    inset 0 2px 1px rgb(255 255 255 / 0.34),
+    inset 0 -3px 5px rgb(0 0 0 / 0.24),
+    0 0 0 6px var(--bg),
+    0 18px 28px -14px #752a3b;
+  color: #fff;
+}
+.vault-key .icon {
+  width: 26px;
+  height: 26px;
+}
+.vault-key strong {
+  max-width: 9ch;
+  color: var(--faint);
+  font-size: 0.76rem;
+  font-weight: 560;
+  line-height: 1.3;
+}
+.vault-key.renewed span {
+  animation: renew 0.9s var(--spring);
+}
+
+.vault-file {
+  overflow: visible;
+  border: 1px solid transparent;
+  border-radius: 20px;
+  background:
+    linear-gradient(var(--window), var(--window)) padding-box,
+    linear-gradient(155deg, var(--metal-a), var(--metal-b) 36%, var(--metal-c) 52%, light-dark(#c3cad0, #0c0f11)) border-box;
+  box-shadow:
+    inset 0 1px 0 var(--shine),
+    0 1px 3px var(--shade),
+    0 44px 72px -46px var(--shade-deep);
+}
+.vault-file > .window-bar {
+  min-height: 46px;
+  padding-inline: 18px;
+  border-radius: 19px 19px 0 0;
+  color: var(--text);
+  font: 560 0.89rem/1 var(--mono);
+}
+.vault-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  margin-left: auto !important;
+  color: var(--faint);
+  font: 580 0.82rem/1 var(--sans);
+}
+.vault-page .vault-state .icon {
+  width: 17px;
+  color: inherit;
+}
+.vault-page.open .vault-state {
+  color: var(--open);
+}
+.vault-page.open .vault-state .shackle {
+  transform: rotate(32deg);
+}
+.key-line {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  overflow: hidden;
+  padding: 10px 18px;
+  border-bottom: 1px solid var(--line);
+  background: var(--wash);
+  color: var(--ruby);
+  font-size: 0.82rem;
+  font-weight: 580;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+.key-line .icon {
+  width: 15px;
+  height: 15px;
+}
+.key-line code {
+  flex: 1;
+  overflow: hidden;
+  color: inherit;
+  font-size: 0.77rem;
+  font-weight: 400;
+  opacity: 0.75;
+  -webkit-mask: linear-gradient(90deg, #000 60%, transparent);
+  mask: linear-gradient(90deg, #000 60%, transparent);
+}
+
+.add-form {
+  display: grid;
+  grid-template-columns: minmax(0, var(--name, 13rem)) minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 10px;
+  padding: 14px 18px 10px;
+  border-bottom: 1px solid var(--line);
+}
+.add-form .field.full {
+  grid-column: auto;
+  margin: 0;
+}
+
+.add-name,
+.secret-box {
+  border: 1px solid var(--line-strong);
+  border-radius: 12px;
+  background: var(--field);
+  transition: border-color 0.2s;
+}
+.add-name {
+  width: 100%;
+  height: 44px;
+  padding: 0 13px;
+  font: 0.88rem/1 var(--mono);
+}
+.add-name::placeholder,
+.secret-box textarea::placeholder {
+  overflow: hidden;
+  color: var(--faint);
+  opacity: 1;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.add-name:focus,
+.secret-box:focus-within {
+  border-color: var(--ruby);
+  outline: 3px solid var(--wash);
+}
+.add-form .button {
+  min-height: 44px;
+}
+.add-form.replaces .button.primary {
+  filter: saturate(0.85) hue-rotate(28deg);
+}
+.add-more {
+  display: flex;
+  flex-wrap: wrap;
+  grid-column: 1 / -1;
+  align-items: center;
+  gap: 4px 18px;
+  min-height: 26px;
+  color: var(--faint);
+  font-size: 0.85rem;
+}
+.plain-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+}
+.plain-check input {
+  width: 15px;
+  height: 15px;
+}
+.add-note.wrong {
+  font-weight: 560;
+}
+.replaces .add-note {
+  color: var(--amber);
+}
+.add-more .more {
+  font-size: inherit;
+}
+
+/* What somebody types here is only readable when they want that. */
+.secret-box {
+  display: flex;
+  align-items: flex-start;
+}
+.secret-box textarea {
+  flex: 1;
+  min-width: 0;
+  min-height: 42px;
+  padding: 11px 4px 9px 13px;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: 0.88rem/1.45 var(--mono);
+  outline: none;
+  resize: none;
+  scrollbar-width: thin;
+}
+.secret-box textarea:not(.readable, :placeholder-shown) {
+  -webkit-text-security: disc;
+}
+.secret-tools {
+  display: flex;
+  padding: 4px 4px 0 0;
+}
+.secret-tools .tool {
+  width: 33px;
+  height: 34px;
+  border-radius: 9px;
+}
+.secret-tools .icon {
+  width: 17px;
+}
+[aria-pressed='false'] > .icon + .icon:last-child,
+[aria-pressed='true'] > .icon:has(+ .icon:last-child) {
+  display: none;
+}
+
+.secret-list {
+  min-height: 8px;
+}
+.secret {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, var(--name, 13rem)) minmax(0, 1fr) 7.4rem auto;
+  align-items: center;
+  gap: 14px;
+  min-height: 50px;
+  padding: 4px 10px 4px 18px;
+  transition: background 0.2s;
+}
+.secret + .secret {
+  border-top: 1px solid var(--line);
+}
+.secret:hover {
+  background: light-dark(rgb(157 58 79 / 0.03), rgb(255 255 255 / 0.022));
+}
+.secret:focus-visible {
+  outline-offset: -2px;
+  border-radius: 11px;
+  background: var(--wash);
+}
+.secret-name {
+  overflow: hidden;
+  font: 540 0.88rem/1.5 var(--mono);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.secret-value {
+  min-width: 0;
+  overflow: hidden;
+}
+.secret-value code {
+  display: block;
+  overflow: hidden;
+  color: var(--cipher);
+  font-size: 0.82rem;
+  white-space: nowrap;
+  -webkit-mask: linear-gradient(90deg, #000 78%, transparent);
+  mask: linear-gradient(90deg, #000 78%, transparent);
+  transition: color 0.35s;
+}
+.secret:is(.plain, .shown) .secret-value code {
+  -webkit-mask: none;
+  mask: none;
+  text-overflow: ellipsis;
+}
+.secret.plain .secret-value code {
+  color: var(--soft);
+}
+/* Whoever wants to see a value wants to see all of it. */
+.secret.shown .secret-value code {
+  padding-block: 6px;
+  color: var(--open);
+  user-select: all;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.secret.shown {
+  background: var(--open-wash);
+}
+.secret.long .secret-value code {
+  max-height: 260px;
+  overflow: auto;
+}
+.secret-when {
+  color: var(--faint);
+  font-size: 0.82rem;
+  text-align: right;
+  white-space: nowrap;
+}
+.secret-actions {
+  display: flex;
+}
+.secret-actions .tool {
+  position: relative;
+  width: 36px;
+  height: 36px;
+  opacity: 0.72;
+}
+.secret:hover .tool:not(:disabled),
+.secret .tool:focus-visible {
+  opacity: 1;
+}
+.secret .tool:disabled {
+  opacity: 0.25;
+}
+.secret-actions .icon {
+  width: 18px;
+}
+.secret-actions .tool > .icon {
+  grid-area: 1 / 1;
+}
+[data-do='secret-copy'] .icon,
+.preview-tools [data-copy] .icon {
+  grid-area: 1 / 1;
+  transition:
+    scale 0.3s var(--spring),
+    opacity 0.2s;
+}
+:is([data-do='secret-copy'], [data-copy]):not(.done) .icon:last-child,
+:is([data-do='secret-copy'], [data-copy]).done .icon:first-child {
+  scale: 0.4;
+  opacity: 0;
+}
+:is([data-do='secret-copy'], [data-copy]).done {
+  color: var(--open);
+}
+/* Shows how long a value stays readable. */
+.ring {
+  position: absolute;
+  inset: 0;
+  fill: none;
+  rotate: -90deg;
+  pointer-events: none;
+}
+.ring circle {
+  stroke: var(--open);
+  stroke-width: 2.4;
+  stroke-dasharray: 1;
+  stroke-dashoffset: 1;
+  stroke-linecap: round;
+  opacity: 0;
+}
+.shown .ring circle {
+  opacity: 1;
+  animation: run-down var(--shown-for, 10s) linear;
+}
+.shown .eye {
+  color: var(--open);
+}
+@keyframes run-down {
+  from {
+    stroke-dashoffset: 0;
+  }
+  to {
+    stroke-dashoffset: 1;
+  }
+}
+.secret.fresh::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(90deg, transparent, var(--wash) 30%, var(--wash) 70%, transparent);
+  animation: glance 1.6s both;
+  pointer-events: none;
+}
+.flying {
+  position: fixed;
+  left: 0;
+  top: 0;
+  z-index: 95;
+  max-width: 300px;
+  overflow: hidden;
+  padding: 6px 13px;
+  border-radius: 9px;
+  background: var(--metal);
+  color: #fff;
+  font: 0.82rem/1.4 var(--mono);
+  white-space: nowrap;
+  box-shadow: 0 14px 26px -12px #752a3b;
+  pointer-events: none;
+}
+.secret-none {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 34px 24px;
+  color: var(--faint);
+  font-size: 0.94rem;
+  text-align: center;
+}
+.vault-foot {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 11px 18px 12px;
+  border-top: 1px solid var(--line);
+  border-radius: 0 0 19px 19px;
+  background: linear-gradient(var(--bar-b), var(--bar-a));
+  color: var(--soft);
+  font-size: 0.83rem;
+  font-weight: 540;
+}
+
+/* After somebody has made a vault: what they usually do next */
+.next-steps {
+  margin-top: 30px;
+}
+.next-steps h2 {
+  margin-bottom: 12px;
+  font-size: 1.12rem;
+}
+.next-steps ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(270px, 100%), 1fr));
+  gap: 12px;
+}
+.next-steps li {
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  gap: 4px 0;
+  padding: 16px 18px;
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  background: linear-gradient(170deg, var(--surface), light-dark(#fbfcfc, #101417));
+}
+.next-steps strong {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-weight: 620;
+}
+.next-steps strong .icon {
+  color: var(--ruby);
+}
+.next-steps p {
+  color: var(--soft);
+  font-size: 0.92rem;
+}
+.next-steps .more {
+  justify-self: start;
+  margin-top: 6px;
+  font-size: 0.93rem;
+}
+.next-steps .cli-code {
+  margin-top: 8px;
+}
+.next-steps .cli-code pre {
+  padding: 9px 48px 9px 12px;
+  font-size: 0.8rem;
+}
+.next-steps .cli-code .copy {
+  top: 3px;
+  right: 3px;
+  border: 0;
+  background: none;
+}
+
+.drop-here {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: color-mix(in srgb, var(--bg) 84%, transparent);
+  opacity: 0;
+  visibility: hidden;
+  transition:
+    opacity 0.2s,
+    visibility 0.2s;
+  pointer-events: none;
+}
+.drop-here > div {
+  display: grid;
+  justify-items: center;
+  gap: 6px;
+  padding: 46px 62px;
+  border: 2px dashed var(--ruby);
+  border-radius: 28px;
+  background: var(--surface);
+  scale: 0.95;
+  transition: scale 0.35s var(--spring);
+}
+.drop-here .icon {
+  width: 34px;
+  height: 34px;
+  color: var(--ruby);
+}
+.drop-here strong {
+  font-size: 1.2rem;
+}
+.drop-here span {
+  color: var(--faint);
+}
+.dropping .drop-here {
+  opacity: 1;
+  visibility: visible;
+}
+.dropping .drop-here > div {
+  scale: 1;
+}
+
+.menu {
+  position: relative;
+}
+.menu summary {
+  width: 44px;
+  padding: 0;
+  list-style: none;
+  cursor: pointer;
+}
+.menu summary::-webkit-details-marker {
+  display: none;
+}
+.menu-list {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 30;
+  width: 322px;
+  padding: 7px;
+  border: 1px solid var(--line-strong);
+  border-radius: 17px;
+  background: var(--surface);
+  box-shadow: 0 34px 70px -28px light-dark(rgb(30 38 46 / 0.5), #000);
+  animation: pop 0.28s var(--spring);
+}
+.menu-list button {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 11px;
+  border-radius: 11px;
+  text-align: left;
+  transition: background 0.15s;
+}
+.menu-list button:is(:hover, :focus-visible) {
+  background: var(--wash);
+}
+.menu-list .icon {
+  color: var(--ruby);
+}
+.menu-list span {
+  display: grid;
+}
+.menu-list strong {
+  font-size: 0.94rem;
+  font-weight: 580;
+  line-height: 1.35;
+}
+.menu-list small {
+  color: var(--faint);
+  font-size: 0.8rem;
+}
+.menu-list .danger strong {
+  color: var(--ruby);
+}
+
+/* Next to the folders, everything is a little closer, and a value that somebody sees gets the room of the time. */
+@container vault (max-width: 1180px) {
+  .vault-map {
+    grid-template-columns: 236px 108px minmax(0, 1fr);
+  }
+  .add-form,
+  .secret {
+    --name: 11rem;
+  }
+  .secret.shown .secret-value {
+    grid-column: 2 / 4;
+  }
+  .secret.shown .secret-when {
+    display: none;
+  }
+}
+/* Without room for the lines, the readers stand below the file. */
+@container vault (max-width: 999px) {
+  .vault-map {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wires,
+  .vault-key {
+    display: none;
+  }
+  .readers {
+    order: 2;
+    margin-top: 26px;
+  }
+  .reader-list {
+    grid-template-columns: repeat(auto-fill, minmax(min(250px, 100%), 1fr));
+    column-gap: 10px;
+  }
+  .reader .tool {
+    opacity: 0.7;
+  }
+}
+@container vault (max-width: 720px) {
+  .add-form {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .secret {
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 2px 10px;
+    padding-block: 9px;
+  }
+  .secret-value,
+  .secret.shown .secret-value {
+    grid-area: 2 / 1;
+  }
+  .secret-when {
+    display: none;
+  }
+  .secret-actions {
+    grid-area: 1 / 2 / span 2;
+  }
+}
+@media (hover: none) {
+  .reader .tool,
+  .secret .tool:not(:disabled) {
+    opacity: 0.85;
+  }
+}

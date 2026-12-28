@@ -122,7 +122,7 @@ fn reference_regex(vault: &str) -> Regex {
     Regex::new(&pattern).expect("valid reference regex")
 }
 
-pub(crate) fn is_vault_file_name(name: &str) -> bool {
+pub fn is_vault_file_name(name: &str) -> bool {
     VAULT_FILE_NAME_ENDINGS
         .iter()
         .any(|end| name.ends_with(end))
@@ -547,6 +547,11 @@ impl Vault {
         self.change(|vault| vault.put_without_commit(name, value, encrypt))
     }
 
+    /// The names in a file that [`Self::import`] would add or replace.
+    pub fn names_in_import(&self, import_data: &[u8]) -> Result<Vec<String>, VaultError> {
+        Ok(self.read_import(import_data)?.into_keys().collect())
+    }
+
     /// Returns how many values there were.
     pub fn import(
         &mut self,
@@ -560,11 +565,30 @@ impl Vault {
                 "the name {name} already exists"
             )));
         }
+        self.put_all(&values, encrypt)
+    }
+
+    /// Leaves out what the vault has already. Returns how many values were new.
+    pub fn import_missing(
+        &mut self,
+        import_data: &[u8],
+        encrypt: bool,
+    ) -> Result<usize, VaultError> {
+        let mut values = self.read_import(import_data)?;
+        values.retain(|name, _| !self.item_exists(name));
+        self.put_all(&values, encrypt)
+    }
+
+    fn put_all(
+        &mut self,
+        values: &BTreeMap<String, Vec<u8>>,
+        encrypt: bool,
+    ) -> Result<usize, VaultError> {
         if values.is_empty() {
             return Ok(0);
         }
         self.change(|vault| {
-            for (name, value) in &values {
+            for (name, value) in values {
                 vault.put_without_commit(name, value, encrypt)?;
             }
             Ok(values.len())
@@ -1796,6 +1820,9 @@ mod tests {
             let error = vault.import(data, false, true).unwrap_err().to_string();
             assert!(error.contains(expected), "{error}");
         }
+        assert_eq!(vault.import_missing(b"MOTTO: y\nA: 1\n", true), Ok(1));
+        assert_eq!(vault.get_value("MOTTO").unwrap(), b"hello: world");
+        assert_eq!(vault.import_missing(b"MOTTO: y\nA: 1\n", true), Ok(0));
         assert_eq!(vault.import(b"MOTTO: x\nA: 1\n", true, true), Ok(2));
         assert_eq!(values_of(&vault).len(), 2);
     }

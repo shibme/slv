@@ -98,6 +98,18 @@ enum Commands {
     /// Open the terminal interface
     #[command(visible_aliases = ["ui", "interactive", "menu", "dashboard"])]
     Tui,
+    /// Open the web interface for the vaults in this folder, only on this computer
+    Web {
+        /// Use this port. Without it, SLV takes a new one every time
+        #[arg(short = 'p', long = "port", value_name = "PORT")]
+        port: Option<u16>,
+        /// Only show the link, and don't open a browser
+        #[arg(long = "no-open")]
+        no_open: bool,
+        /// End the connection after this time without use
+        #[arg(long = "timeout", value_name = "TIME", default_value = "15m", value_parser = parse_timeout)]
+        timeout: Duration,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -919,6 +931,15 @@ fn parse_bool(text: &str) -> Result<bool, String> {
     }
 }
 
+fn parse_timeout(text: &str) -> Result<Duration, String> {
+    let timeout = profiles::parse_duration(text)?;
+    let a_day = Duration::from_secs(24 * 60 * 60);
+    match (Duration::from_secs(10)..=a_day).contains(&timeout) {
+        true => Ok(timeout),
+        false => Err("use a time between 10s and 24h, such as 30m".to_string()),
+    }
+}
+
 /// Reads the options in every way that scripts use from the first versions on: `--force=true` is
 /// `--force`, and an option that comes twice has its last value.
 fn with_all_styles(command: clap::Command) -> clap::Command {
@@ -994,6 +1015,15 @@ fn run_inner(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Tui => slv_tui::run().map_err(|e| e.to_string()),
+        Commands::Web {
+            port,
+            no_open,
+            timeout,
+        } => slv_web::run(slv_web::Options {
+            port,
+            opens_browser: !no_open,
+            idle: timeout,
+        }),
         Commands::System { command } => match command {
             SystemCommands::Reset { yes } => {
                 let self_env = Environment::get_self();

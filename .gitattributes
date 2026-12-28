@@ -1,0 +1,2 @@
+# Built with `npm run app` in the folder `website`. A test compares it with its source, byte by byte.
+crates/slv-web/page/** linguist-generated -text

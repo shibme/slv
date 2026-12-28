@@ -125,25 +125,34 @@ impl PublicKey {
         self.key_type
     }
 
+    const CLASSIC: u8 = 0;
+    const QUANTUM_SAFE: u8 = 2;
+
     /// The classic key. The quantum-safe one of the same environment starts with it.
     fn classic_part(&self) -> Option<Vec<u8>> {
-        const CLASSIC: u8 = 0;
-        const QUANTUM_SAFE: u8 = 2;
         let bytes = self.pub_key.bytes().ok()?;
         match bytes.get(1..3)? {
-            [0, CLASSIC | QUANTUM_SAFE] => bytes.get(3..35).map(<[u8]>::to_vec),
+            [0, Self::CLASSIC | Self::QUANTUM_SAFE] => bytes.get(3..35).map(<[u8]>::to_vec),
             _ => None,
         }
     }
 
+    /// What both keys of an environment have in common, and no key of another one.
+    pub fn owner(&self) -> Option<Vec<u8>> {
+        let own = self.classic_part().or_else(|| self.to_bytes().ok())?;
+        Some([&[self.key_type.as_byte()], &own[..]].concat())
+    }
+
     /// True if both keys belong to the same environment, which has one of each kind.
     pub fn has_same_owner(&self, other: &PublicKey) -> bool {
-        let is_same_part = || {
-            let own = self.classic_part();
-            own.is_some() && own == other.classic_part()
-        };
-        self.key_type == other.key_type
-            && (self.to_bytes().is_ok_and(|own| other.to_bytes() == Ok(own)) || is_same_part())
+        let owner = self.owner();
+        owner.is_some() && owner == other.owner()
+    }
+
+    pub fn is_quantum_safe(&self) -> bool {
+        self.pub_key
+            .bytes()
+            .is_ok_and(|bytes| bytes.get(1..3) == Some(&[0, Self::QUANTUM_SAFE]))
     }
 
     pub fn to_slv_string(&self) -> Result<String, CryptoError> {
@@ -593,6 +602,11 @@ mod tests {
             [false, true].map(|quantum_safe| secret.public_key(quantum_safe).unwrap())
         };
         let own = keys(KeyType::Environment);
+        assert_eq!(own[0].owner(), own[1].owner());
+        assert_eq!(
+            [&own[0], &own[1]].map(PublicKey::is_quantum_safe),
+            [false, true]
+        );
         for a in &own {
             assert!(own.iter().all(|b| a.has_same_owner(b)));
             let read_again = PublicKey::from_string(&a.to_slv_string().unwrap()).unwrap();

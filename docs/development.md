@@ -7,6 +7,8 @@ SLV is implemented as a single Rust workspace at the repository root.
 - `crates/slv-core` — formats, crypto, vaults, environments, profiles, keystore, session, cloud KMS.
 - `crates/slv-cli` — the commands, their output, and what Tab suggests.
 - `crates/slv-tui` — interactive TUI.
+- `crates/slv-web` — the web interface: the server on `127.0.0.1`, the encrypted connection, what the page can
+  ask for (`src/api`), and the terminal next to it. `page/` holds the built page, see [below](#web-interface).
 - `crates/slv-k8s` — Kubernetes operator, job, webhook, and certificate rotation.
 - `crates/slv-sharedlib` — native C ABI `cdylib`.
 - `crates/slv-app` — single `slv` binary with `SLV_MODE` dispatch. Its tests run this binary and check
@@ -18,9 +20,11 @@ SLV is implemented as a single Rust workspace at the repository root.
 - `pages/scripts` — the install scripts, which the website serves.
 - `tests/fixtures` — vaults, keys and profiles of older versions, which have to stay readable.
 - `tests/terminal` — uses `slv` like a person in a terminal: questions, the TUI, and Tab in all shells.
+- `tests/web` — uses `slv web` like a person with a browser, and with the terminal next to it.
 - `tests/c-library` — a C program that uses the shared library.
 - `tests/k8s` — the operator and the jobs in a real cluster.
-- `website/` — the website, with all documentation in `website/content/docs.md`.
+- `website/` — the website, with all documentation in `website/content/docs.md`, and in `website/app` the
+  source of the page of the web interface.
 
 Ideas that wait for somebody to build them are in [backlog.md](backlog.md).
 
@@ -101,6 +105,36 @@ cargo test -p slv-cli documentation
 
 The content names the original repository and site. Builds of a fork replace them
 with their own, taken from `GITHUB_REPOSITORY`, `SLV_SITE_URL` and `SLV_BASE_URL`.
+
+## Web interface
+
+`slv web` hands out a page, and everything else goes through one encrypted WebSocket between the two.
+
+- The page is written in TypeScript without a framework, in `website/app`. It uses the colors, icons and
+  pieces of the website (`website/src`), so both look the same. The guide in it is `docs.md` of the same
+  commit.
+- `npm run app` in `website` builds it into `crates/slv-web/page`. This folder is part of the repository, so
+  that nobody needs Node.js to build SLV. **Run it after every change in `website/app`, in `docs.md`, or in
+  what the page takes from `website/src`.** `npm test` compares the two and fails if you forget it.
+- Everything works with the keyboard. A list is one stop for Tab (`data-area`), the arrow keys move between its
+  entries (`data-item`), and a button names the key that presses it (`hotkey` in `parts.ts`). `areas.ts` and
+  `keyboard.ts` do the rest, also the line at the bottom that shows the keys.
+- The connection is `Noise_NNpsk0_25519_AESGCM_SHA256`. In Rust, the crate `snow` does this. The page only
+  uses the cryptography of the browser (`website/app/src/noise.ts`). Both are checked with the same vector,
+  `website/test/noise.json`.
+- The page never gets more than it shows. Passwords are only asked in the terminal, and so is everything
+  that a page alone must not decide. Whatever comes from files or from others gets into the page as text:
+  only `html` makes elements, and browsers refuse everything else (Trusted Types).
+
+The tests in the crate cover the rules, and all ways around them that we could think of. The others use the
+real program with real browsers. They need [Playwright](https://playwright.dev/python/):
+
+```bash
+python3 -m pip install playwright==1.66.0
+python3 -m playwright install --with-deps chromium firefox webkit
+python3 tests/web/web.py target/debug/slv                 # everything, about five minutes
+python3 tests/web/web.py target/debug/slv webkit team     # one browser, one test
+```
 
 ## macOS builds
 

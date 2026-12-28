@@ -1,0 +1,21 @@
+/* The web interface. Colors, letters, windows and code come from the website, so that both always look the same. */
+@import '../../src/styles/base.css';
+@import '../../src/styles/content.css';
+@import '../../src/styles/widgets.css';
+@import '../../src/styles/pieces.css';
+@import '../../src/styles/palette.css';
+@import './gate.css';
+@import './shell.css';
+@import './tree.css';
+@import './vaults.css';
+@import './vault.css';
+@import './sheets.css';
+@import './people.css';
+@import './guide.css';
+
+@font-face {
+  font-family: Mona;
+  src: url(/mona-sans.woff2) format('woff2');
+  font-weight: 200 900;
+  font-display: swap;
+}

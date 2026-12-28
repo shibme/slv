@@ -493,14 +493,10 @@ mod tests {
 
     #[test]
     fn hidden_names_stay_hidden() {
-        for line in [
-            "__",
-            "vault put -v x --sec",
-            "vault put -v x --secret=",
-            "web",
-        ] {
+        for line in ["__", "vault put -v x --sec", "vault put -v x --secret="] {
             assert_eq!(after(line).0, Vec::<String>::new(), "{line}");
         }
+        assert_eq!(after("we").0, ["web"]);
     }
 
     #[test]

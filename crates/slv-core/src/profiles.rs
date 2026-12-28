@@ -720,6 +720,20 @@ pub struct Profile {
     data_dir: PathBuf,
 }
 
+/// What is known about a profile without asking its server.
+#[derive(Clone, Debug)]
+pub struct ProfileDetails {
+    /// `git` or `http`
+    pub remote_type: String,
+    /// Without a password that could be in it
+    pub address: String,
+    pub branch: String,
+    pub read_only: bool,
+    pub has_credentials: bool,
+    pub synced_at: DateTime<Utc>,
+    pub sync_interval: Duration,
+}
+
 impl Profile {
     pub fn name(&self) -> &str {
         &self.name
@@ -727,6 +741,20 @@ impl Profile {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn details(&self) -> Result<ProfileDetails, ProfileError> {
+        let config = self.get_config()?;
+        let remote = Remote::new(&config.remote_type, &config.config);
+        Ok(ProfileDetails {
+            address: download::without_login(remote.address),
+            branch: config.config.get("branch").cloned().unwrap_or_default(),
+            has_credentials: remote.has_credentials,
+            remote_type: config.remote_type.clone(),
+            read_only: config.read_only,
+            synced_at: config.synced_at,
+            sync_interval: config.sync_interval,
+        })
     }
 
     fn config_file(&self) -> String {
@@ -894,6 +922,11 @@ impl Profile {
     pub fn list_known_envs(&self) -> Result<Vec<Environment>, ProfileError> {
         let manifest = self.read_env_manifest()?;
         Ok(manifest.list_envs().into_iter().cloned().collect())
+    }
+
+    /// The root environment of the copy, in the same way.
+    pub fn get_known_root(&self) -> Result<Option<Environment>, ProfileError> {
+        Ok(self.read_env_manifest()?.get_root().cloned())
     }
 
     pub fn get_env(&self, id: &str) -> Result<Option<Environment>, ProfileError> {

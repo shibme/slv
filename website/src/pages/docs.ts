@@ -10,6 +10,7 @@ const PART_ICONS: Record<string, IconName> = {
   environments: 'person',
   vaults: 'file',
   profiles: 'people',
+  'web-interface': 'laptop',
   'terminal-interface': 'terminal',
   'pipelines-and-containers': 'branch',
   kubernetes: 'cube',
@@ -25,7 +26,7 @@ const PART_ICONS: Record<string, IconName> = {
 const GROUPS: [title: string, ...parts: string[]][] = [
   ['The idea', 'the-idea'],
   ['Get started', 'get-started'],
-  ['Everyday use', 'environments', 'vaults', 'profiles', 'terminal-interface'],
+  ['Everyday use', 'environments', 'vaults', 'profiles', 'web-interface', 'terminal-interface'],
   ['Automation', 'pipelines-and-containers', 'kubernetes', 'use-slv-from-your-own-programs'],
   ['Security', 'security'],
   ['Recipes', 'recipes'],

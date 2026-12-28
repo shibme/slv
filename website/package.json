@@ -3,6 +3,7 @@
   "private": true,
   "type": "module",
   "scripts": {
+    "app": "node app/build.ts",
     "build": "node build.ts",
     "start": "node serve.ts",
     "check": "tsc",

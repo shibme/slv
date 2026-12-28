@@ -299,14 +299,25 @@ fn bind_with_password(
     Ok(reference)
 }
 
+fn sealed_key(reference: &BTreeMap<String, Vec<u8>>) -> Result<&Vec<u8>, ProviderError> {
+    let sealed = reference.get(SEALED_SECRET_KEY_REF_NAME);
+    let sealed = sealed.filter(|value| !value.is_empty());
+    sealed.ok_or(ProviderError::InvalidSealedSecretKeyRef)
+}
+
+fn open_sealed_key(sealed: &[u8], password: &[u8]) -> Result<Vec<u8>, ProviderError> {
+    let xipher_key = xipher::SecretKey::new_for_password(password)
+        .map_err(|e| ProviderError::Message(e.to_string()))?;
+    xipher_key
+        .decrypt(sealed)
+        .map_err(|_| ProviderError::InvalidPassword)
+}
+
 fn unbind_with_password_ref(
     reference: &BTreeMap<String, Vec<u8>>,
     password_override: Option<&str>,
 ) -> Result<Vec<u8>, ProviderError> {
-    let sealed = reference
-        .get(SEALED_SECRET_KEY_REF_NAME)
-        .filter(|value| !value.is_empty())
-        .ok_or(ProviderError::InvalidSealedSecretKeyRef)?;
+    let sealed = sealed_key(reference)?;
     let mut password: Option<Vec<u8>> = None;
     let mut set_password_to_keystore = false;
     if let Some(password_str) = password_override {
@@ -330,11 +341,7 @@ fn unbind_with_password_ref(
     let Some(password) = password else {
         return Err(ProviderError::PasswordNotSet);
     };
-    let xipher_key = xipher::SecretKey::new_for_password(&password)
-        .map_err(|e| ProviderError::Message(e.to_string()))?;
-    let secret_key_bytes = xipher_key
-        .decrypt(sealed)
-        .map_err(|_| ProviderError::InvalidPassword)?;
+    let secret_key_bytes = open_sealed_key(sealed, &password)?;
     if set_password_to_keystore {
         let confirm =
             input::get_confirmation("Do you want to save the password locally? (y/n): ", "y")
@@ -615,6 +622,23 @@ pub fn get_secret_key_from_secret_binding(binding: &str) -> Result<SecretKey, Pr
     Ok(secret_key)
 }
 
+/// Opens a binding with a password that the user has just entered for it.
+pub fn open_with_password(binding: &str, password: &[u8]) -> Result<SecretKey, ProviderError> {
+    let binding = SecretBinding::from_string(binding)?;
+    let bytes = open_sealed_key(sealed_key(&binding.reference)?, password)?;
+    let mut secret_key = SecretKey::from_bytes(&bytes)?;
+    secret_key.restrict_serialization();
+    Ok(secret_key)
+}
+
+/// Saves the password of a binding in the keychain, where SLV looks for it from then on.
+pub fn save_password(binding: &str, password: &[u8]) -> Result<(), ProviderError> {
+    let binding = SecretBinding::from_string(binding)?;
+    let sealed = sealed_key(&binding.reference)?;
+    keystore::put(sealed, password, false)
+        .map_err(|e| ProviderError::Message(format!("failed to save password to keystore: {e}")))
+}
+
 /// The definition of an environment that can be given to anybody. A binding to a key service is
 /// part of it, because it is of no use without the permission to use the key. But with one that has
 /// a password, everybody could try passwords.
@@ -669,6 +693,11 @@ mod tests {
             entry["public_key"].as_str().unwrap()
         );
         assert!(unbind_password_for_test(&parsed.reference, "wrong-password").is_err());
+        let mut opened = open_with_password(binding_str, password.as_bytes()).unwrap();
+        assert!(opened.to_slv_string().is_empty(), "it must not be shown");
+        assert_eq!(opened.public_key(true).unwrap().owner(), public_key.owner());
+        let error = open_with_password(binding_str, b"wrong-password").err();
+        assert_eq!(error, Some(ProviderError::InvalidPassword));
     }
 
     fn encoded(provider: &str, reference: &[(&str, &[u8])]) -> String {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import { test } from 'node:test';
 import { compose, defaults, TASKS } from '../src/composer.ts';
 import { loadScreens } from '../src/screens.ts';
@@ -27,10 +27,11 @@ test('the site of a fork only names the fork', () => {
   }
 });
 
-test('no part of the page stays dark in the light, or the other way round', () => {
-  const folder = join(import.meta.dirname, '../src/styles');
-  for (const name of readdirSync(folder)) {
-    const styles = readFileSync(join(folder, name), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+test('no part of the pages stays dark in the light, or the other way round', () => {
+  const files = ['../src/styles', '../app/styles'].flatMap((folder) => readdirSync(join(import.meta.dirname, folder)).map((name) => join(import.meta.dirname, folder, name)));
+  for (const file of files) {
+    const name = basename(file);
+    const styles = readFileSync(file, 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
     if (!['base.css', 'print.css'].includes(name)) assert.doesNotMatch(styles, /color-scheme/, `${name} fixes a part to one theme`);
     // Metal and ruby look the same in both. Everything else has to name two colors, or use one that does.
     for (const [line] of styles.matchAll(/^\s*(?:background|color|border-color):[^;]*;/gm)) {

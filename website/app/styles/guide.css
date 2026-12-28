@@ -1,0 +1,333 @@
+/* The guide: at the side of every view, in dialogs, and as a view of its own */
+.prose section[data-section] + section[data-section],
+.prose section[data-section] > section {
+  margin-top: 2.1rem;
+}
+.prose [data-heading] {
+  margin-bottom: 0.75rem;
+  scroll-margin-top: calc(var(--top) + 26px);
+  overflow-wrap: anywhere;
+}
+.prose [data-heading].found,
+.prose td.found {
+  animation: found 2.6s;
+}
+@keyframes found {
+  12%,
+  55% {
+    background: color-mix(in srgb, var(--ruby) 17%, transparent);
+    box-shadow: 0 0 0 7px color-mix(in srgb, var(--ruby) 17%, transparent);
+    border-radius: 4px;
+  }
+}
+
+/* In a narrow place, everything is a little smaller, and tables turn into lists. */
+.guide-panel,
+.sheet-guide {
+  font-size: 0.94rem;
+}
+:is(.guide-panel, .sheet-guide) h2 {
+  font-size: 1.45rem;
+}
+:is(.guide-panel, .sheet-guide) h3 {
+  font-size: 1.12rem;
+}
+:is(.guide-panel, .sheet-guide) h4 {
+  font-size: 1rem;
+}
+:is(.guide-panel, .sheet-guide) .code pre {
+  padding: 12px 14px;
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+:is(.guide-panel, .sheet-guide) .table :is(table, tbody, tr, td) {
+  display: block;
+  width: auto !important;
+}
+:is(.guide-panel, .sheet-guide) .table :is(thead, td:empty) {
+  display: none;
+}
+:is(.guide-panel, .sheet-guide) .table tbody tr {
+  padding: 10px 14px 11px;
+}
+:is(.guide-panel, .sheet-guide) .table tbody tr td {
+  padding: 1px 0;
+  border: 0 !important;
+}
+:is(.guide-panel, .sheet-guide) .table tbody tr + tr {
+  border-top: 1px solid var(--line);
+}
+:is(.guide-panel, .sheet-guide) .table td:first-child {
+  font-weight: 600;
+}
+:is(.guide-panel, .sheet-guide) .table [data-label]::before {
+  content: attr(data-label) ' ';
+  color: var(--faint);
+}
+:is(.guide-panel, .sheet-guide) :is(.anatomy, .references) {
+  grid-template-columns: minmax(0, 1fr);
+}
+:is(.guide-panel, .sheet-guide) .references-ways {
+  display: flex;
+  justify-content: center;
+  gap: 26px;
+}
+
+/* At the side */
+.guide-panel {
+  position: sticky;
+  top: 65px;
+  grid-area: 2 / 5;
+  display: flex;
+  flex-direction: column;
+  align-self: start;
+  width: min(430px, 38vw);
+  height: calc(100dvh - 65px);
+  border-left: 1px solid var(--line);
+  background: color-mix(in srgb, var(--surface) 55%, var(--bg));
+  animation: from-side 0.42s var(--ease);
+}
+.guide-panel.leaving {
+  opacity: 0;
+  translate: 40px 0;
+  transition:
+    opacity 0.25s,
+    translate 0.32s var(--ease);
+}
+.guide-panel > header {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 10px 12px 8px 20px;
+}
+.guide-panel > header strong {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  gap: 9px;
+  font-size: 1rem;
+  font-weight: 620;
+}
+.guide-panel > header .tool {
+  width: 36px;
+  height: 36px;
+}
+.guide-panel > header .tool:first-child {
+  margin-left: -10px;
+}
+.guide-panel > header strong .icon {
+  width: 19px;
+  color: var(--ruby);
+}
+.guide-topics {
+  display: flex;
+  flex: none;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 2px 20px 12px;
+  scrollbar-width: none;
+  -webkit-mask: linear-gradient(90deg, transparent, #000 20px calc(100% - 30px), transparent);
+  mask: linear-gradient(90deg, transparent, #000 20px calc(100% - 30px), transparent);
+}
+.guide-topics button {
+  flex: none;
+  padding: 4px 12px 5px;
+  border: 1px solid var(--line-strong);
+  border-radius: 99px;
+  color: var(--soft);
+  font-size: 0.83rem;
+  font-weight: 560;
+  line-height: 1.5;
+  transition:
+    color 0.2s,
+    border-color 0.2s;
+}
+.guide-topics button:hover {
+  border-color: var(--ruby);
+  color: var(--text);
+}
+.guide-topics [aria-pressed='true'] {
+  border-color: color-mix(in srgb, var(--ruby) 45%, transparent);
+  background: var(--wash);
+  color: var(--ruby);
+}
+.guide-content {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 20px 34px;
+  outline: none;
+  scrollbar-width: thin;
+}
+.guide-content:focus-visible {
+  outline: 2px solid var(--ruby);
+  outline-offset: -5px;
+}
+.guide-content > section {
+  animation: rise 0.4s var(--ease);
+}
+.guide-content [data-heading] {
+  scroll-margin-top: 12px;
+}
+.guide-panel > footer {
+  padding: 12px 20px 14px;
+  border-top: 1px solid var(--line);
+  font-size: 0.92rem;
+}
+
+/* As a view */
+.guide-page {
+  display: grid;
+  grid-template-columns: 244px minmax(0, 780px);
+  justify-content: center;
+  gap: clamp(28px, 5vw, 76px);
+  padding-top: clamp(24px, 3vw, 40px);
+}
+.guide-nav {
+  position: sticky;
+  top: 65px;
+  align-self: start;
+  max-height: calc(100dvh - 65px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: -14px 0 0 -12px;
+  padding: 14px 0 40px;
+  scrollbar-width: none;
+}
+.guide-nav > ol > li > button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 7px 12px;
+  border-radius: 10px;
+  color: var(--soft);
+  font-size: 0.94rem;
+  font-weight: 560;
+  line-height: 1.4;
+  text-align: left;
+  transition:
+    color 0.2s,
+    background 0.2s;
+}
+.guide-nav button:hover {
+  color: var(--text);
+}
+.guide-nav .icon {
+  width: 17px;
+  color: var(--faint);
+}
+.guide-nav .now > button {
+  background: var(--wash);
+  color: var(--ruby);
+}
+.guide-nav .now > button .icon {
+  color: inherit;
+}
+.guide-nav ol ol {
+  margin: 5px 0 9px 20px;
+  border-left: 2px solid var(--line);
+  animation: rise 0.4s var(--ease);
+}
+.guide-nav ol ol button {
+  position: relative;
+  width: 100%;
+  padding: 4px 8px 4px 15px;
+  color: var(--soft);
+  font-size: 0.88rem;
+  line-height: 1.42;
+  text-align: left;
+}
+.guide-nav ol ol button::before {
+  content: '';
+  position: absolute;
+  inset: 3px auto 3px -2px;
+  width: 2px;
+  border-radius: 2px;
+  background: linear-gradient(var(--ruby-a), var(--ruby-b));
+  scale: 1 0;
+  transition: scale 0.3s var(--ease);
+}
+.guide-nav ol ol [aria-current] {
+  color: var(--ruby);
+  font-weight: 580;
+}
+.guide-nav ol ol [aria-current]::before {
+  scale: 1;
+}
+.guide-version {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 22px;
+  color: var(--faint) !important;
+  font-size: 0.88rem;
+}
+.guide-version .icon {
+  width: 17px;
+  color: var(--ruby);
+}
+.guide-article > section > h2 {
+  margin-bottom: 1.1rem;
+  font-size: clamp(2rem, 1.5rem + 1.6vw, 2.8rem);
+  letter-spacing: -0.038em;
+}
+.guide-article h3 {
+  padding-top: 0.9rem;
+  font-size: 1.5rem;
+  letter-spacing: -0.025em;
+}
+.guide-article h4 {
+  font-size: 1.14rem;
+}
+.guide-next {
+  margin-top: 48px;
+  padding-top: 24px;
+  border-top: 1px solid var(--line);
+}
+
+@media (max-width: 1100px) {
+  /* The guide covers the view, because there is no room for both. */
+  .guided .frame {
+    --guide: 0px;
+  }
+  .guide-panel {
+    position: fixed;
+    inset: 65px 0 0 auto;
+    z-index: 38;
+    width: min(460px, 100vw);
+    height: calc(100dvh - 65px);
+    box-shadow: -40px 0 70px -40px var(--shade-deep);
+  }
+}
+@media (max-width: 820px) {
+  .guide-panel {
+    inset: 0;
+    z-index: 45;
+    width: 100vw;
+    height: 100dvh;
+  }
+  .guide-page {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 22px;
+  }
+  .guide-nav {
+    position: static;
+    max-height: none;
+    margin: 0;
+    padding: 0 0 4px;
+    overflow-x: auto;
+  }
+  .guide-nav > ol {
+    display: flex;
+    gap: 5px;
+  }
+  .guide-nav > ol > li > button {
+    white-space: nowrap;
+  }
+  .guide-nav ol ol {
+    display: none;
+  }
+}
