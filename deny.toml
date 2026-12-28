@@ -22,9 +22,6 @@ ignore = [
   # git2: Only for programs that look at the differences between files, and SLV doesn't. Version 0.22
   # solves it.
   "RUSTSEC-2026-0706",
-  # zbus: Other programs of the same user can make SLV miss an answer of the key ring on Linux.
-  # Version 6.9 solves it, but keyring doesn't use it yet.
-  "RUSTSEC-2026-0724",
 ]
 
 [licenses]
