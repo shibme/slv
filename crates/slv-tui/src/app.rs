@@ -1669,7 +1669,28 @@ impl App {
         }
     }
 
-    /// Puts a text into the current field of a page with a form, as if somebody had typed it.
+    /// Puts what somebody has pasted into the current field. If there is none, nothing happens,
+    /// because letters are shortcuts elsewhere.
+    pub fn paste(&mut self, text: &str) {
+        // Most terminals send a line break like the key Enter does.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        match self.overlay.as_mut() {
+            None => self.type_text(&text),
+            Some(Overlay::Form(form)) => {
+                if let Some(field) = form.current_field()
+                    && !field.disabled
+                    && field.kind != FieldKind::Checkbox
+                {
+                    let has_lines = field.kind == FieldKind::TextArea;
+                    let fits = |ch: &char| !ch.is_control() || has_lines && "\n\t".contains(*ch);
+                    field.value.extend(text.chars().filter(fits));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+
+    /// Puts a text into the current field of a page, as if somebody had typed it.
     pub fn type_text(&mut self, text: &str) {
         let is_text_field = match self.page {
             Page::VaultEdit | Page::VaultNew => {
@@ -1680,6 +1701,10 @@ impl App {
                 1 => self.env_wizard.metadata_focus < 3,
                 2 => self.env_wizard.provider_focus < self.env_wizard.provider_fields.len(),
                 _ => false,
+            },
+            Page::Environments => match &self.env_edit {
+                Some(edit) => edit.focus == 0,
+                None => self.env_focus == EnvFocus::Search,
             },
             _ => false,
         };

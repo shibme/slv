@@ -6,10 +6,7 @@ use crate::peer::{Owner, Peer};
 use crate::shared::{End, Shared};
 use chrono::{DateTime, Local};
 use ratatui::Frame;
-use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
-    KeyModifiers,
-};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::SetTitle;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -17,7 +14,7 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, Padding, Paragraph, Wrap};
 use slv_core::config;
-use slv_tui::support::clipboard;
+use slv_tui::support::{clipboard, mark_pasted_text};
 use slv_tui::theme::Palette;
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -701,7 +698,8 @@ pub fn run(
     let folder = crate::api::shown_path(&shared.folder);
     let mut screen = Screen::new(folder, shared.idle);
     let mut terminal = ratatui::try_init().map_err(|error| error.to_string())?;
-    let _ = execute!(std::io::stdout(), EnableBracketedPaste, SetTitle("SLV web"));
+    let _ = execute!(std::io::stdout(), SetTitle("SLV web"));
+    mark_pasted_text(&mut std::io::stdout(), true);
     let result = show(
         shared,
         messages,
@@ -710,7 +708,7 @@ pub fn run(
         &mut screen,
         &mut terminal,
     );
-    let _ = execute!(std::io::stdout(), DisableBracketedPaste);
+    mark_pasted_text(&mut std::io::stdout(), false);
     ratatui::restore();
     screen.withdraw();
     shared.end(End::Quit);

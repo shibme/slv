@@ -25,6 +25,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
+use support::mark_pasted_text;
 
 pub fn run() -> anyhow::Result<()> {
     let mut app = App::new();
@@ -36,6 +37,7 @@ pub fn run() -> anyhow::Result<()> {
         Hide,
         SetTitle("SLV - Terminal User Interface")
     )?;
+    mark_pasted_text(&mut out, true);
     let backend = CrosstermBackend::new(out);
     let mut terminal = Terminal::new(backend)?;
 
@@ -46,6 +48,7 @@ pub fn run() -> anyhow::Result<()> {
     });
 
     let result = run_loop(&mut terminal, &mut app, &running);
+    mark_pasted_text(terminal.backend_mut(), false);
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, Show);
     let _ = terminal.show_cursor();
@@ -63,6 +66,7 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
         }
         app.tick();
         if let Some(pending) = app.pending_command.take() {
+            mark_pasted_text(terminal.backend_mut(), false);
             let _ = disable_raw_mode();
             let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, Show);
             let status = Command::new(&pending.program)
@@ -80,6 +84,7 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
                 Hide,
                 SetTitle("SLV - Terminal User Interface")
             );
+            mark_pasted_text(terminal.backend_mut(), true);
             let _ = terminal.clear();
             let result = match status {
                 Ok(s) if s.success() => Ok(()),
@@ -98,10 +103,10 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
         };
         let mut ready = event::poll(timeout).map_err(|error| error.to_string())?;
         while ready {
-            if let Event::Key(key) = event::read().map_err(|error| error.to_string())?
-                && key.kind == KeyEventKind::Press
-            {
-                app.handle_key(key);
+            match event::read().map_err(|error| error.to_string())? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
+                Event::Paste(text) => app.paste(&text),
+                _ => {}
             }
             if app.should_quit || app.pending_command.is_some() {
                 break;
@@ -750,6 +755,34 @@ mod tests {
         assert_eq!(app.env_wizard.name, "ci");
         app.handle_key(ctrl('s'));
         assert_eq!(app.env_wizard.step, 3, "Ctrl+S goes on");
+    }
+
+    /// As single keys, a tab moves on to the next field, and a line break after it switches something
+    /// there. For a new secret, that's the encryption.
+    #[test]
+    fn a_pasted_text_stays_in_its_field() {
+        let (mut app, dir, secret_key) = app_with_secrets("paste");
+        app.handle_key(key(KeyCode::Char('a')));
+        app.handle_key(key(KeyCode::BackTab));
+        app.paste("logins\r");
+        app.handle_key(key(KeyCode::Tab));
+        app.paste("alice\tpass word\r\r\rbob\t1\r\n2\n");
+        app.handle_key(ctrl('s'));
+        let stored = stored_value(&dir, &secret_key, "logins");
+        assert_eq!(stored, "alice\tpass word\n\n\nbob\t1\n2\n");
+        let file = fs::read_to_string(dir.join("app.slv.yaml")).unwrap();
+        assert!(!file.contains("alice"), "it isn't encrypted: {file}");
+
+        // Without a field, nothing happens. The key `d` would ask whether to delete something.
+        assert!(app.overlay.is_none());
+        app.paste("d");
+        assert!(app.overlay.is_none());
+
+        app.navigate(Page::Environments);
+        app.env_focus = app::EnvFocus::Search;
+        app.paste("ci\r");
+        assert_eq!(app.env_query, "ci");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

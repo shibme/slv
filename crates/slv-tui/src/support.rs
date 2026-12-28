@@ -1,12 +1,26 @@
 //! Clipboard and recent-vault persistence helpers.
 
 use base64::Engine;
+use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
+use ratatui::crossterm::execute;
 use slv_core::commons;
 use slv_core::config;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+/// Lets the terminal say which text was pasted, instead of sending it like single keys. The library
+/// can't read that on Windows, so nothing changes there.
+pub fn mark_pasted_text(out: &mut impl Write, on: bool) {
+    if cfg!(not(windows)) {
+        let _ = if on {
+            execute!(out, EnableBracketedPaste)
+        } else {
+            execute!(out, DisableBracketedPaste)
+        };
+    }
+}
 
 pub mod clipboard {
     use super::*;

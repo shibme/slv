@@ -176,6 +176,48 @@ def check_secrets_on_screen(base: pathlib.Path, env: dict[str, str]) -> str:
     return ""
 
 
+def check_pasted_secret(base: pathlib.Path, env: dict[str, str]) -> str:
+    """A pasted text stays in its field, although the key Tab moves on to the next one."""
+    work = base / "pasted"
+    work.mkdir()
+    public_key, secret_key = new_environment("paster", work, env)
+    vault = ["-v", "app.slv.yaml"]
+    cli(["vault", "new", *vault, "--ecc", "-k", public_key], work, env)
+    env = {**env, "SLV_ENV_SECRET_KEY": secret_key}
+    proc, master, raw = start(work, env)
+
+    def press(keys: bytes, seconds: float = 0.3) -> None:
+        os.write(master, keys)
+        pump(master, raw, seconds)
+
+    def paste(text: str) -> None:
+        keys = text.replace("\n", "\r").encode()
+        press(b"\x1b[200~" + keys + b"\x1b[201~" if b"\x1b[?2004h" in raw else keys)
+
+    try:
+        pump(master, raw, 0.8)
+        press(b" ")  # skip splash
+        press(b"1")
+        press(b"\t")
+        press(b"\r\t\t")
+        press(b"a")
+        press(b"\x1b[Z")  # the field before is the name
+        paste("logins\n")
+        press(b"\t")
+        paste("alice\tpass word\n\n\nbob\t1\n")
+        press(b"\x13", 0.8)
+        press(b"\x03")
+        if proc.wait(timeout=3) != 0:
+            return f"TUI exited with {proc.returncode}"
+    finally:
+        stop(proc, master)
+    content = (work / "app.slv.yaml").read_text()
+    if "logins: SLV_" not in content:
+        return f"the pasted secret isn't encrypted:\n{content}"
+    stored = cli(["vault", "get", *vault, "-n", "logins"], work, env)
+    return "" if stored.rstrip("\n") == "alice\tpass word\n\n\nbob\t1" else f"this isn't what was pasted: {stored!r}"
+
+
 def start(cwd: pathlib.Path, env: dict[str, str]) -> tuple[subprocess.Popen, int, bytearray]:
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
@@ -296,7 +338,8 @@ def main() -> int:
                 return 1
         finally:
             stop(proc, master)
-        problem = check_secrets_on_screen(base, env) or check_root_environment(base, env)
+        checks = (check_secrets_on_screen, check_pasted_secret, check_root_environment)
+        problem = next(filter(None, (check(base, env) for check in checks)), "")
         if problem:
             print(problem, file=sys.stderr)
             return 1
