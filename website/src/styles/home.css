@@ -43,8 +43,8 @@
   width: 100%;
   height: 100%;
   /* Gone at the end, and faint behind the text */
-  -webkit-mask: linear-gradient(#000 70%, transparent 98%), radial-gradient(min(47rem, 76%) 43svh at 50% 55svh, rgb(0 0 0 / 0.16) 42%, #000);
-  mask: linear-gradient(#000 70%, transparent 98%), radial-gradient(min(47rem, 76%) 43svh at 50% 55svh, rgb(0 0 0 / 0.16) 42%, #000);
+  -webkit-mask: linear-gradient(#000 70%, transparent 98%), radial-gradient(min(47rem, 76vw) 43svh at 50% 55svh, rgb(0 0 0 / 0.16) 42%, #000);
+  mask: linear-gradient(#000 70%, transparent 98%), radial-gradient(min(47rem, 76vw) 43svh at 50% 55svh, rgb(0 0 0 / 0.16) 42%, #000);
   -webkit-mask-composite: source-in;
   mask-composite: intersect;
 }
