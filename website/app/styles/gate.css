@@ -181,11 +181,14 @@
   text-align: center;
 }
 @media (prefers-reduced-motion: no-preference) {
+  .gate .ribbons {
+    animation: fade-in 0.45s var(--ease) both;
+  }
   .gate .ruby {
-    animation: assemble-ruby 1s var(--ease) both;
+    animation: assemble-ruby 1s cubic-bezier(0.3, 0.3, 0.1, 1) both;
   }
   .gate .titanium {
-    animation: assemble-titanium 1s var(--ease) both;
+    animation: assemble-titanium 1s cubic-bezier(0.3, 0.3, 0.1, 1) both;
   }
   .gate .emblem::before {
     animation: glow 1.5s var(--ease) both 0.35s;

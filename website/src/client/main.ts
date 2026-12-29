@@ -93,11 +93,20 @@ for (const emblem of calm.matches ? [] : all('[data-shine]')) {
     { passive: true },
   );
   if (!section.matches('.hero')) continue;
-  // When its two ribbons meet, the wall behind them feels it. A click plays that again.
-  const meet = (): void => void setTimeout(() => wave('open', emblem), 640);
+  // When its two ribbons meet, the wall behind them feels it. A click plays that again, also while it is still running.
+  let meeting: ReturnType<typeof setTimeout> | undefined;
+  const meet = (): void => {
+    clearTimeout(meeting);
+    meeting = setTimeout(() => wave('open', emblem), 640);
+  };
   meet();
   emblem.addEventListener('click', () => {
-    for (const animation of emblem.getAnimations({ subtree: true })) animation.play();
+    for (const animation of emblem.getAnimations({ subtree: true })) {
+      // Not the transition that turns it towards the pointer
+      if (!(animation instanceof CSSAnimation)) continue;
+      animation.currentTime = 0;
+      animation.play();
+    }
     meet();
   });
 }

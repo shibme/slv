@@ -73,15 +73,17 @@
     opacity: 0;
   }
 }
+/*
+ * The two ribbons only move. The group around them fades in, so that nobody sees one ribbon through the other. With the
+ * whole <svg> instead, Safari would cut off everything outside of its box.
+ */
 @keyframes assemble-ruby {
   from {
     transform: translate(-46px, -52px);
-    opacity: 0;
   }
 }
 @keyframes assemble-titanium {
   from {
     transform: translate(46px, -52px);
-    opacity: 0;
   }
 }
