@@ -1375,3 +1375,12 @@
     rotate: -90deg;
   }
 }
+/* On a phone, three labels need all the space there is, and on a small one a second line. */
+@media (max-width: 399px) {
+  .keys .segmented button {
+    flex: auto;
+    padding-inline: 6px;
+    text-wrap: balance;
+    white-space: normal;
+  }
+}

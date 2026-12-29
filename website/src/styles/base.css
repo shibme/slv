@@ -737,3 +737,9 @@ kbd {
     width: 36px;
   }
 }
+/* Also what somebody sees who enlarges the page to 400 percent. The logo says enough there. */
+@media (max-width: 359px) {
+  .top .brand span {
+    display: none;
+  }
+}
