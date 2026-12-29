@@ -28,9 +28,9 @@ const READERS: { id: string; icon: IconName; label: string }[] = [
 const VISITORS: typeof READERS = [...READERS, { id: 'stranger', icon: 'stranger', label: 'Someone else' }];
 
 const SAMPLES = [
+  ['API_KEY', 'pay-4fQ2m9LkVx7T'],
   ['DATABASE_URL', 'postgres://shop:hunter2@db'],
   ['SESSION_KEY', 'b7e1f0c49ad25c3e'],
-  ['STRIPE_KEY', 'pay-4fQ2m9LkVx7T'],
 ] as const;
 
 const rows = (readable: boolean): Html =>

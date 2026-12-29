@@ -35,8 +35,8 @@ const STEPS: Step[] = [
     icon: 'pencil',
     title: 'Anyone adds secrets',
     text: html`SLV encrypts each value with the public key in the file. So everyone in the team can add a secret, even those who can’t read any.`,
-    command: 'slv vault put -v shop.slv.yaml -n STRIPE_KEY',
-    output: ['Enter the secret value for STRIPE_KEY:', 'Successfully added/updated secret STRIPE_KEY into the vault shop.slv.yaml'],
+    command: 'slv vault put -v shop.slv.yaml -n API_KEY',
+    output: ['Enter the secret value for API_KEY:', 'Successfully added/updated secret API_KEY into the vault shop.slv.yaml'],
     scene: html`<p>A colleague types</p><div class="scene-value"><span>pay-4fQ2m9LkVx7T</span>${icon('arrow')}${icon('lock')}</div><small>Takes no key</small>`,
   },
   {
@@ -64,7 +64,7 @@ const STEPS: Step[] = [
     text: html`Each reader opens the vault with its own key, and your program gets the values as environment variables. Nothing is written to disk.`,
     command: 'slv vault run -v shop.slv.yaml -- npm start',
     output: ['Running command [npm start] with secrets loaded as environment variables from the vault shop.slv.yaml.', 'The shop is open.'],
-    scene: html`<p>Inside your program</p><div class="scene-env"><b>STRIPE_KEY</b><span>pay-4fQ2m9LkVx7T</span></div><small>Gone when it ends</small>`,
+    scene: html`<p>Inside your program</p><div class="scene-env"><b>API_KEY</b><span>pay-4fQ2m9LkVx7T</span></div><small>Gone when it ends</small>`,
   },
 ];
 
@@ -82,7 +82,7 @@ const FILE: { text: string; from?: number; marks?: number[]; note?: string }[] =
   { text: '            - SLV_EWK_AFCWWL75E4AD...', marks: [1], note: 'ci, the pipeline' },
   { text: '            - SLV_EWK_AFCWWL75E4AE...', from: 4, marks: [4], note: 'prod, the cluster' },
   { text: '    slvData:', from: 2 },
-  { text: '        STRIPE_KEY: SLV_VSS_AFLGWL75...', from: 2, marks: [2, 5], note: 'the secret' },
+  { text: '        API_KEY: SLV_VSS_AFLGWL75...', from: 2, marks: [2, 5], note: 'the secret' },
 ];
 
 const fileLine = ({ text, note }: (typeof FILE)[number]): Html => html`<code>${highlight(text, 'yaml')}</code>${note && html`<span class="file-note">${note}</span>`}`;
@@ -115,8 +115,8 @@ const KEEPERS = [
 
 /** The way of a secret through a vault. Something else decides about every step. */
 const rights = (): Html => {
-  const [value, sealed] = ['pay-4fQ2m9LkVx7T', cipher('STRIPE_KEY', 30)];
-  const step = (kind: string, text: string, question: string, answer: string, reason: string, more: Html): Html => html`<li class="panel ${kind}"><p class="rights-value" aria-hidden="true"><span>STRIPE_KEY</span><code>${text}</code></p>
+  const [value, sealed] = ['pay-4fQ2m9LkVx7T', cipher('API_KEY', 30)];
+  const step = (kind: string, text: string, question: string, answer: string, reason: string, more: Html): Html => html`<li class="panel ${kind}"><p class="rights-value" aria-hidden="true"><span>API_KEY</span><code>${text}</code></p>
 <h3><small>${question}</small> ${answer}</h3>
 <p>${reason}</p>
 <div>${more}</div></li>`;
@@ -328,9 +328,8 @@ ${terminalDemo(screens, screensAddress)}
     <span class="t-attr">port:</span> 5432</code></pre></div>
 <h3>Config files without secrets</h3><p>SLV moves the values of a configuration file into the vault and leaves references behind. Commit the file, and fill it in where the program runs.</p><p>${more('References', 'keep-secrets-out-of-configuration-files')}</p></article>
 <article class="card spot large"><div class="diff" aria-hidden="true"><p>shop.slv.yaml</p><pre><code>  slvData:
-      LOG_LEVEL: info
-<del>-     STRIPE_KEY: SLV_VSS_AFLGWL75E4DE…</del>
-<ins>+     STRIPE_KEY: SLV_VSS_AFLGWL75E5QA…</ins></code></pre><p class="comment">${icon('person')}<span>New key from the payment provider. Looks good.</span></p></div>
+<del>-     API_KEY: SLV_VSS_AFLGWL75E4DE…</del>
+<ins>+     API_KEY: SLV_VSS_AFLGWL75E5QA…</ins>      LOG_LEVEL: info</code></pre><p class="comment">${icon('person')}<span>New key from the payment provider. Looks good.</span></p></div>
 <h3>Secrets take part in the review</h3><p>Every secret is a line of its own. A pull request shows which ones have changed and who can read them, but never what they are.</p><p>${more('Anatomy of a vault', 'anatomy-of-a-vault')}</p></article>
 <article class="card spot"><div class="cloud-keys" aria-hidden="true"><span>AWS KMS</span><span>Google Cloud KMS</span><span>Azure Key Vault</span></div><h3>Nothing to steal in the cloud</h3><p>Let the role of a machine unlock its key. Then there is no secret to store in the pipeline or on the server.</p><p>${more('Cloud keys', 'a-machine-with-a-cloud-key')}</p></article>
 <article class="card spot"><ul class="address-book" aria-hidden="true"><li>${icon('person')}alice<span>a person</span></li><li>${icon('branch')}ci<span>the pipeline</span></li><li>${icon('cube')}prod<span>the cluster</span></li></ul><h3>Names instead of keys</h3><p>A profile is the address book of your team, in a Git repository. Write <code>prod</code>, and SLV finds the key.</p><p>${more('Profiles', 'profiles')}</p></article>

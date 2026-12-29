@@ -590,12 +590,12 @@ def keyboard(browser: Browser, home: Home) -> None:
     public, alice = home.new_environment("alice")
     for name in ("shop", "deploy/shop.prod"):
         home.slv("vault", "new", "-v", f"{name}.slv.yaml", "--ecc", "-k", public)
-    home.slv("vault", "put", "-v", "shop.slv.yaml", "-n", "STRIPE_KEY", "--value", "pay-4fQ2m9LkVx7T")
+    home.slv("vault", "put", "-v", "shop.slv.yaml", "-n", "API_KEY", "--value", "pay-4fQ2m9LkVx7T")
     with visiting(browser, home, more={"SLV_ENV_SECRET_KEY": alice}) as visit:
         page = visit.page
         page.keyboard.press("/")
-        page.keyboard.type("stripe")
-        expect(page.locator(".palette [aria-selected=true]")).to_contain_text("STRIPE_KEY")
+        page.keyboard.type("api")
+        expect(page.locator(".palette [aria-selected=true]")).to_contain_text("API_KEY")
         page.keyboard.press("Enter")
         expect(page.locator("h1")).to_have_text("shop")
         page.keyboard.press("a")

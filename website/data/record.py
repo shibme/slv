@@ -60,13 +60,13 @@ STATES = {
     "access": VAULT + "\t", "access-2": VAULT + "\tj", "access-3": VAULT + "\tjj", "access-menu": VAULT + "\tm",
     "reader": VAULT + "\t\r", "reader-2": VAULT + "\tj\r", "reader-3": VAULT + "\tjj\r",
     "items": VAULT + "\t\t", "items-2": VAULT + "\t\tj", "items-3": VAULT + "\t\tjj", "items-4": VAULT + "\t\tjjj",
-    "items-shown": VAULT + "\t\tx", "items-3-shown": VAULT + "\t\tjjx", "items-4-shown": VAULT + "\t\tjjjx",
+    "items-shown": VAULT + "\t\tx", "items-2-shown": VAULT + "\t\tjx", "items-4-shown": VAULT + "\t\tjjjx",
     "value": VAULT + "\t\t\r", "value-2": VAULT + "\t\tj\r", "value-3": VAULT + "\t\tjj\r", "value-4": VAULT + "\t\tjjj\r",
-    "value-shown": VAULT + "\t\t\rx", "value-3-shown": VAULT + "\t\tjj\rx", "value-4-shown": VAULT + "\t\tjjj\rx",
+    "value-shown": VAULT + "\t\t\rx", "value-2-shown": VAULT + "\t\tj\rx", "value-4-shown": VAULT + "\t\tjjj\rx",
     "locked": VAULT + "l", "locked-2": VAULT + "lj", "locked-3": VAULT + "ljj",
     "locked-access": VAULT + "l\t", "locked-access-2": VAULT + "l\tj", "locked-access-3": VAULT + "l\tjj",
     "locked-items": VAULT + "\t\tl", "locked-items-2": VAULT + "\t\tlj", "locked-items-3": VAULT + "\t\tljj", "locked-items-4": VAULT + "\t\tljjj",
-    "locked-show": VAULT + "\t\tlx", "locked-show-3": VAULT + "\t\tljjx", "locked-show-4": VAULT + "\t\tljjjx",
+    "locked-show": VAULT + "\t\tlx", "locked-show-2": VAULT + "\t\tljx", "locked-show-4": VAULT + "\t\tljjjx",
     "locked-value": VAULT + "\t\tl\r", "locked-value-2": VAULT + "\t\tlj\r", "locked-value-3": VAULT + "\t\tljj\r", "locked-value-4": VAULT + "\t\tljjj\r",
     "actions": VAULT + "\t\tm", "actions-2": VAULT + "\t\tmj", "actions-3": VAULT + "\t\tmjj", "actions-4": VAULT + "\t\tmjjj",
     "profiles": "2", "profiles-menu": "2m",
@@ -219,7 +219,7 @@ def prepare():
         slv("env", "new", "service", "direct", "--name", name, "--tags", tag, "--email", "platform@example.com", "--add")
     terminal(["slv", "env", "new", "self", *alice, "--add"], [("", 1), (PASSWORD + ENTER, 1), (PASSWORD + ENTER, 5)], ENV)
     vaults = {
-        "shop.slv.yaml": {"DATABASE_URL": "postgres://shop:hunter2@db/shop", "SESSION_KEY": "b7e1f0c49ad25c3e", "STRIPE_KEY": "pay-4fQ2m9LkVx7T"},
+        "shop.slv.yaml": {"API_KEY": "pay-4fQ2m9LkVx7T", "DATABASE_URL": "postgres://shop:hunter2@db/shop", "SESSION_KEY": "b7e1f0c49ad25c3e"},
         "deploy/staging.slv.yaml": {"DATABASE_URL": "postgres://staging@db/shop"},
     }
     for file, values in vaults.items():

@@ -81,7 +81,7 @@ Rust Version : 2.34.5 (abcdef012 2031-01-02)`;
 test('the command builder quotes values and falls back to examples', () => {
   const task = TASKS.find(({ id }) => id === 'add')!;
   const values = { ...defaults(task), vault: "Alice's shop.slv.yaml", name: '' };
-  assert.equal(compose(task, values), "slv vault put -v 'Alice'\\''s shop.slv.yaml' -n STRIPE_KEY");
+  assert.equal(compose(task, values), "slv vault put -v 'Alice'\\''s shop.slv.yaml' -n API_KEY");
 });
 
 test('commands are recognized wherever they stand', () => {

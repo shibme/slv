@@ -96,7 +96,6 @@ These decisions shape everything in SLV:
 
 | | SLV | Secret server | File with a shared password |
 |---|---|---|---|
-| Example | | HashiCorp Vault, AWS Secrets Manager | Ansible Vault |
 | Works without a server and offline | Yes | No | Yes |
 | Secrets are versioned with the code | Yes | Separately | Yes |
 | People can add secrets that they can't read | Yes | With a policy | No |
@@ -487,7 +486,7 @@ The file name should end with `.slv.yaml` or `.slv.yml`. Otherwise, SLV adds `.s
 ### Add and change secrets
 
 ```bash
-slv vault put -v shop.slv.yaml -n STRIPE_KEY
+slv vault put -v shop.slv.yaml -n API_KEY
 ```
 
 This needs no key and no password. SLV asks for the value and keeps it invisible. There are other ways to pass it:
@@ -540,7 +539,7 @@ In the [terminal interface](#terminal-interface), take away the mark next to `En
 ### Read secrets
 
 ```bash
-slv vault get -v shop.slv.yaml -n STRIPE_KEY   # one value
+slv vault get -v shop.slv.yaml -n API_KEY      # one value
 slv vault get -v shop.slv.yaml                 # everything, as a table
 slv vault get -v shop.slv.yaml --format json   # for programs: json, yaml or envar
 slv vault -v shop.slv.yaml                     # names and readers, also without a key
@@ -649,7 +648,7 @@ Removing a secret takes no key and asks no question. Git still has the old versi
 Everywhere you read, the vault can be an address. SLV downloads it and opens it with your key. Use `https://`, because with `http://`, somebody on the way could replace the vault. SLV warns you about that.
 
 ```bash
-slv vault get -v https://example.com/shop.slv.yaml -n STRIPE_KEY
+slv vault get -v https://example.com/shop.slv.yaml -n API_KEY
 ```
 
 Such a vault can't be changed.
@@ -1243,7 +1242,7 @@ int main(void) {
     char *value = NULL, *error = NULL;
     int length = 0, error_length = 0;
 
-    SLVGetSecret("shop.slv.yaml", "STRIPE_KEY", &value, &length, &error, &error_length);
+    SLVGetSecret("shop.slv.yaml", "API_KEY", &value, &length, &error, &error_length);
     if (error != NULL) {
         fprintf(stderr, "%.*s\n", error_length, error);
         free(error);
@@ -1399,7 +1398,7 @@ Then change the secrets in these vaults. Bob may have a copy, and old versions o
 ### Change a secret
 
 ```bash
-slv vault put -v shop.slv.yaml -n STRIPE_KEY --force
+slv vault put -v shop.slv.yaml -n API_KEY --force
 ```
 
 Commit it and deploy. Every reader gets the new value with the new version of the file, and nobody else has to know.
@@ -1424,7 +1423,7 @@ A secret named `db_password` becomes the variable `db_password` in Terraform.
 ### Read values in a script
 
 ```bash
-slv vault get -v shop.slv.yaml --format json | jq -r .STRIPE_KEY
+slv vault get -v shop.slv.yaml --format json | jq -r .API_KEY
 ```
 
 ### Work with an AI agent

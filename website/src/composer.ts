@@ -114,7 +114,7 @@ export const TASKS: Task[] = [
           ['env', 'In a .env file, with others'],
         ],
       },
-      { id: 'name', label: 'Name', value: 'STRIPE_KEY', when: ['source', 'ask', 'file', 'random'] },
+      { id: 'name', label: 'Name', value: 'API_KEY', when: ['source', 'ask', 'file', 'random'] },
       { id: 'file', label: 'File', value: 'server.key', when: ['source', 'file'] },
       { id: 'env', label: 'File', value: '.env', when: ['source', 'env'] },
       { id: 'force', label: 'Replace what exists', value: '', check: true },
@@ -149,7 +149,7 @@ export const TASKS: Task[] = [
       },
       { id: 'program', label: 'Program', value: 'npm start', when: ['how', 'run'] },
       { id: 'prefix', label: 'Prefix for the names', value: '', optional: true, when: ['how', 'run'] },
-      { id: 'name', label: 'Name', value: 'STRIPE_KEY', when: ['how', 'one'] },
+      { id: 'name', label: 'Name', value: 'API_KEY', when: ['how', 'one'] },
       { id: 'file', label: 'File', value: 'config.yaml', when: ['how', 'deref'] },
     ],
     command: ({ vault: file, how, program, prefix, name, file: target }) => {

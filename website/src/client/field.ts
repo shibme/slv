@@ -5,7 +5,7 @@ import { randomLetter } from './scramble.ts';
 const TEXT = [
   'DATABASE_URL=postgres://shop:hunter2@db/shop',
   'only the right key can read this',
-  'STRIPE_KEY=pay-4fQ2m9LkVx7T',
+  'API_KEY=pay-4fQ2m9LkVx7T',
   'SESSION_KEY=b7e1f0c49ad25c3e',
   'secrets live next to your code',
   'SMTP_PASSWORD=correct-horse-battery-staple',
