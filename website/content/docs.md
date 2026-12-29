@@ -1520,7 +1520,7 @@ Remove secrets. Needs no key. Also: `remove`, `delete`, `del`, `destroy`, `erase
 
 #### slv vault ref
 
-Move values from a file into the vault and leave references. Also: `reference`.
+Move values from a file into the vault and leave references. Needs no key. Also: `reference`.
 
 | Option | Meaning |
 |---|---|

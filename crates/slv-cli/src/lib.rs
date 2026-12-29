@@ -1896,7 +1896,6 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
         } => {
             let vault_file = require_vault(&vault_flag)?;
             let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
-            unlock_vault(&mut vault)?;
             let name = name.unwrap_or_default();
             let result = vault
                 .ref_file(&file, &name, force, true, preview)

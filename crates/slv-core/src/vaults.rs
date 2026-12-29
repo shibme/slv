@@ -11,7 +11,7 @@ use base64::Engine;
 use chrono::Utc;
 use regex::bytes::Regex;
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::ops::Range;
 use std::path::Path;
@@ -888,14 +888,14 @@ impl Vault {
     }
 
     /// Puts the values of a file into the vault, and references in their place. Returns the new
-    /// content of the file, without having written anything yet.
+    /// content of the file and the values, without having written anything yet.
     fn take_values(
         &mut self,
         data: &[u8],
         name: &str,
         force_update: bool,
         encrypt: bool,
-    ) -> Result<Referenced, VaultError> {
+    ) -> Result<(Referenced, Values), VaultError> {
         let kind = documents::kind_of(data);
         if kind == Kind::Text {
             if name.is_empty() {
@@ -905,15 +905,16 @@ impl Vault {
                 return Err(VaultError::ItemExistsAlready);
             }
             self.put_without_commit(name, data, encrypt)?;
-            return Ok(Referenced {
+            let referenced = Referenced {
                 content: self.get_data_ref(name),
                 format: "",
                 count: 1,
-            });
+            };
+            return Ok((referenced, Values::from([(name.into(), data.into())])));
         }
         let source = std::str::from_utf8(data).expect("YAML and JSON are UTF-8");
         let any_reference = reference_regex(r"[^{}\r\n]+");
-        let mut names = BTreeSet::new();
+        let mut values = Values::new();
         let mut references = Vec::new();
         let mut take = |path: &[String], value: &Scalar| -> Result<(), VaultError> {
             let is_empty_block = value.range.is_empty();
@@ -923,7 +924,7 @@ impl Vault {
             let base_name = path.join("__").replace(|ch| !is_word(ch), "_");
             // Two different values must never get the same name, not even if older ones may go.
             let is_taken = |name: &str| match force_update {
-                true => names.contains(name),
+                true => values.contains_key(name),
                 false => self.item_exists(name),
             };
             let mut candidates = (1..).map(|number| format!("{base_name}_{number}"));
@@ -933,7 +934,7 @@ impl Vault {
             };
             self.put_without_commit(&name, value.text.as_bytes(), encrypt)?;
             references.push((value.range.clone(), value.style, self.get_data_ref(&name)));
-            names.insert(name);
+            values.insert(name, value.text.as_bytes().to_vec());
             Ok(())
         };
         let documents = documents::parse(source).map_err(VaultError::Message)?;
@@ -942,14 +943,16 @@ impl Vault {
             document.visit_values(&mut path, &mut take)?;
         }
         let content = documents::replace_values(source, kind, &references);
-        Ok(Referenced {
+        let referenced = Referenced {
             content: content.map_err(VaultError::Message)?,
             format: if kind == Kind::Json { "JSON" } else { "YAML" },
             count: references.len(),
-        })
+        };
+        Ok((referenced, values))
     }
 
-    /// Moves the values of a file into the vault. With `dry_run`, nothing changes.
+    /// Moves the values of a file into the vault, which takes no key. With `dry_run`, nothing
+    /// changes.
     pub fn ref_file(
         &mut self,
         file: &str,
@@ -972,11 +975,11 @@ impl Vault {
             return Err(VaultError::Message(message.to_string()));
         }
         let result = self.take_values(&data, name, force_update, encrypt);
-        let result = result.and_then(|referenced| {
+        let result = result.and_then(|(referenced, values)| {
             // A file that is one item as a whole has nothing around it that could matter.
             let loss = match referenced.format {
                 "" => None,
-                _ => self.find_loss(&data, &referenced.content, Path::new(file)),
+                _ => self.find_loss(&data, &referenced.content, &values, Path::new(file)),
             };
             if let Some(loss) = loss {
                 notices::add(format!(
@@ -1004,13 +1007,19 @@ impl Vault {
     }
 
     /// Why [`Self::deref`] could not turn a file with new references into what it was before.
-    fn find_loss(&self, before: &[u8], with_references: &str, file: &Path) -> Option<String> {
-        if self.is_locked() {
-            return None;
-        }
-        // Some references may have been in the file before.
-        let before = self.deref_content(before, file).ok()?;
-        let result = self.deref_content(with_references.as_bytes(), file);
+    fn find_loss(
+        &self,
+        before: &[u8],
+        with_references: &str,
+        values: &Values,
+        file: &Path,
+    ) -> Option<String> {
+        // Older references stay as they are, because their values may be out of reach.
+        let deref = |content: &[u8]| {
+            self.replace_references(content, file, |name| values.get(name).cloned().map(Ok))
+        };
+        let before = deref(before).ok()?;
+        let result = deref(with_references.as_bytes());
         let changed = result.map_err(|error| error.to_string()).and_then(|after| {
             let before = std::str::from_utf8(&before).map_err(|error| error.to_string())?;
             let after = std::str::from_utf8(&after).map_err(|error| error.to_string())?;
@@ -1026,18 +1035,29 @@ impl Vault {
         }
     }
 
-    /// Replaces the references of a text. All of them are looked for in the text itself, so what
-    /// looks like a reference inside of a value stays as it is.
     fn deref_content(&self, content: &[u8], file: &Path) -> Result<Vec<u8>, VaultError> {
+        self.replace_references(content, file, |name| {
+            // It could also be for another vault, whose name has a dot in it.
+            let is_ours = self.item_exists(name) || name.chars().all(is_word);
+            is_ours.then(|| self.get_value(name))
+        })
+    }
+
+    /// Replaces the references of a text that have a value. All of them are looked for in the text
+    /// itself, so what looks like a reference inside of a value stays as it is.
+    fn replace_references(
+        &self,
+        content: &[u8],
+        file: &Path,
+        value_of: impl Fn(&str) -> Option<Result<Vec<u8>, VaultError>>,
+    ) -> Result<Vec<u8>, VaultError> {
         let mut references = Vec::new();
         for captures in reference_regex(&regex::escape(&self.name())).captures_iter(content) {
             let place = captures.get(0).expect("the whole match");
-            let name = String::from_utf8_lossy(&captures[1]);
-            // It could also be for another vault, whose name has a dot in it.
-            if !self.item_exists(&name) && !name.chars().all(is_word) {
+            let Some(value) = value_of(&String::from_utf8_lossy(&captures[1])) else {
                 continue;
-            }
-            let value = self.get_value(&name).map_err(|error| {
+            };
+            let value = value.map_err(|error| {
                 let reference = String::from_utf8_lossy(place.as_bytes());
                 VaultError::Message(format!("{reference}: {error}"))
             })?;
@@ -1081,6 +1101,9 @@ impl Vault {
         Ok(result)
     }
 }
+
+/// The values that come from a file, by their names in the vault.
+type Values = BTreeMap<String, Vec<u8>>;
 
 /// What has become of a file whose values are in the vault now.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1678,9 +1701,12 @@ mod tests {
         let find_loss = |name: &str, source: &str| {
             let (_temp, mut vault) = test_vault();
             vault.put("known", b"C:\\new", true).unwrap();
+            // It takes no key.
+            let mut vault = Vault::open(vault.path()).unwrap();
+            assert!(vault.is_locked());
             let source = source.as_bytes();
-            let taken = vault.take_values(source, "", false, true).unwrap();
-            vault.find_loss(source, &taken.content, Path::new(name))
+            let (taken, values) = vault.take_values(source, "", false, true).unwrap();
+            vault.find_loss(source, &taken.content, &values, Path::new(name))
         };
         let changed = "these values would change: list.1, text";
         for (name, source, loss) in [

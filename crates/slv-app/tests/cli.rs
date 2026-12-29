@@ -989,6 +989,39 @@ fn a_command_gets_the_values_and_none_of_the_keys() {
     );
 }
 
+/// The public key in the vault is enough for everything that only goes in.
+#[test]
+fn nobody_needs_access_to_put_something_into_a_vault() {
+    let lab = lab_with_vault("no-access", &[("OLD", b"1")]);
+    let (_, key_of_a_stranger) = lab.new_env("stranger");
+    for key in [None, Some(key_of_a_stranger)] {
+        let ok = |args: &[&str]| {
+            let mut command = lab.command(&[&["vault", "-v", "v.slv.yaml"], args].concat());
+            match &key {
+                Some(key) => command.env("SLV_ENV_SECRET_KEY", key),
+                None => command.env_remove("SLV_ENV_SECRET_KEY"),
+            };
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{args:?}: {output:?}");
+            String::from_utf8(output.stderr).unwrap()
+        };
+        ok(&["put", "-n", "NEW", "--value", "2"]);
+        ok(&["rm", "-n", "NEW"]);
+
+        lab.write("c.yaml", "a: one # why\nb: '{{SLV.v.OLD}}'\n");
+        assert_eq!(ok(&["ref", "--file", "c.yaml", "--force"]), "");
+        let expected = "a: '{{SLV.v.a}}' # why\nb: '{{SLV.v.OLD}}'\n";
+        assert_eq!(lab.read("c.yaml"), expected);
+        lab.ok(&["vault", "deref", "-v", "v.slv.yaml", "--file", "c.yaml"]);
+        assert_eq!(lab.read("c.yaml"), "a: 'one' # why\nb: '1'\n");
+
+        // SLV has just read the value itself, so it can tell what would become of it.
+        lab.write("c.json", r#"{"path": "C:\\new"}"#);
+        let warning = ok(&["ref", "--file", "c.json", "--force"]);
+        assert!(warning.contains("would change: path"), "{warning}");
+    }
+}
+
 #[test]
 fn a_vault_opens_without_any_place_for_files_of_slv() {
     let lab = lab_with_vault("no-home", &[("A", b"1")]);
