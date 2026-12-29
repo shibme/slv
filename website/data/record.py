@@ -71,7 +71,7 @@ STATES = {
     "actions": VAULT + "\t\tm", "actions-2": VAULT + "\t\tmj", "actions-3": VAULT + "\t\tmjj", "actions-4": VAULT + "\t\tmjjj",
     "profiles": "2", "profiles-menu": "2m",
     "environments": "3", "environments-2": "3j", "environments-3": "3jj", "environments-menu": "3m",
-    "environment": "3\r", "environment-shown": "3\rx", "environment-2": "3j\r", "environment-3": "3jj\r",
+    "environment": "3\r", "environment-2": "3j\r", "environment-3": "3jj\r",
     "system": "4", "system-2": "4j", "system-3": "4jj", "system-4": "4jjj", "help": "5",
 }
 
