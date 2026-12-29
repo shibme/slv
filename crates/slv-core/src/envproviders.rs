@@ -639,11 +639,19 @@ pub fn save_password(binding: &str, password: &[u8]) -> Result<(), ProviderError
         .map_err(|e| ProviderError::Message(format!("failed to save password to keystore: {e}")))
 }
 
-/// The definition of an environment that can be given to anybody. A binding to a key service is
-/// part of it, because it is of no use without the permission to use the key. But with one that has
-/// a password, everybody could try passwords.
+/// What everybody may know about an environment. A binding to a key service is part of it, because
+/// it is of no use without the permission to use the key. But with one that has a password,
+/// everybody could try passwords.
+pub fn shareable(mut env: Environment) -> Environment {
+    if !has_shareable_binding(&env) {
+        env.binding.clear();
+    }
+    env
+}
+
+/// The definition of an environment that can be given to anybody.
 pub fn shareable_definition(env: &Environment) -> Result<String, String> {
-    env.to_def_str(!has_shareable_binding(env))
+    shareable(env.clone()).to_def_str(false)
 }
 
 pub fn has_shareable_binding(env: &Environment) -> bool {

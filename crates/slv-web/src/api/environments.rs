@@ -309,23 +309,16 @@ pub fn edit(shared: &Shared, new: Edit) -> Outcome {
     let _profiles = shared.profiles();
     let mut profile = writable_profile()?;
     let name = env.name.clone();
-    // The binding to a password belongs to the user alone.
-    if !envproviders::has_shareable_binding(&env) {
-        env.binding.clear();
-    }
     profile.put_env(env)?;
     shared.log("changed", name, profile.name());
     Ok(Value::Null)
 }
 
 pub fn set_root(shared: &Shared, ByKey { key }: ByKey) -> Outcome {
-    let mut env = find(shared, &key)?;
+    let env = find(shared, &key)?;
     let _profiles = shared.profiles();
     let mut profile = writable_profile()?;
     let name = env.name.clone();
-    if !envproviders::has_shareable_binding(&env) {
-        env.binding.clear();
-    }
     profile.set_root(env)?;
     shared.log("new root", name, profile.name());
     Ok(Value::Null)
@@ -417,11 +410,7 @@ pub fn create(shared: &Shared, new: New) -> Outcome {
     let mut problem = None;
     if new.add {
         let _profiles = shared.profiles();
-        let mut shared_env = env.clone();
-        if is_own {
-            shared_env.binding.clear();
-        }
-        let result = writable_profile().and_then(|mut profile| Ok(profile.put_env(shared_env)?));
+        let result = writable_profile().and_then(|mut profile| Ok(profile.put_env(env.clone())?));
         problem = result.err().map(|failure| failure.text);
     }
     let card = People::known(shared).card(&env);

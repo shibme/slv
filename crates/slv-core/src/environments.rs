@@ -3,6 +3,7 @@
 use crate::commons;
 use crate::config;
 use crate::crypto::{self, KeyType, PublicKey, SecretKey};
+use crate::envproviders;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use thiserror::Error;
@@ -212,7 +213,7 @@ impl EnvManifest {
         if self.root.is_some() {
             return Err(EnvironmentError::RootExistsAlready);
         }
-        self.root = Some(env);
+        self.root = Some(envproviders::shareable(env));
         self.write()
     }
 
@@ -257,6 +258,7 @@ impl EnvManifest {
                 "environment public key not found".to_string(),
             ));
         }
+        let env = envproviders::shareable(env);
         self.environments.insert(env.public_key.clone(), env);
         self.write()
     }

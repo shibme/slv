@@ -358,7 +358,7 @@ struct EnvNewUser {
     /// A tag, to find the environment. Can be used more than once
     #[arg(short = 't', long = "tags", value_name = "TAG", value_delimiter = ',')]
     tags: Vec<String>,
-    /// Also add it to the active profile, with its binding
+    /// Also add it to the active profile, without its binding
     #[arg(long = "add")]
     add: bool,
 }

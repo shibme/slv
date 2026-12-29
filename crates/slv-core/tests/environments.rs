@@ -114,6 +114,32 @@ fn environment_manifests_with_quantum_safe_keys_stay_readable() {
     assert!(fs::read_to_string(&path).unwrap().contains(&long_key));
 }
 
+/// Whoever can read a profile could try passwords, for as long as they like.
+#[test]
+fn a_key_with_nothing_but_a_password_never_gets_into_a_profile() {
+    let work = unique_test_dir("shared-bindings");
+    let path = work.join("environments.yaml").to_str().unwrap().to_string();
+    let person: Environment = commons::read_from_yaml(fixture_path("manifests/self.yaml")).unwrap();
+    assert!(!person.binding.is_empty());
+    let mut machine = Environment::new("machine", SERVICE, false).unwrap().0;
+    let sealed_by_a_key_service = &read_json("providers/offline_rsa.json")["binding"];
+    machine.binding = sealed_by_a_key_service.as_str().unwrap().to_string();
+
+    let mut manifest = EnvManifest::new_manifest(&path).unwrap();
+    manifest.put_env(person.clone()).unwrap();
+    manifest.put_env(machine.clone()).unwrap();
+    manifest.set_root(person.clone()).unwrap();
+
+    let manifest = EnvManifest::get_manifest(&path).unwrap();
+    let shared = Environment {
+        binding: String::new(),
+        ..person
+    };
+    assert_eq!(manifest.get_env(&shared.public_key), Some(&shared));
+    assert_eq!(manifest.get_root(), Some(&shared));
+    assert_eq!(manifest.get_env(&machine.public_key), Some(&machine));
+}
+
 #[test]
 fn a_key_can_be_sealed_without_access_to_the_cloud() {
     let fixture = read_json("providers/offline_rsa.json");

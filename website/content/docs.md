@@ -415,7 +415,9 @@ slv env show --env-def SLV_EDS_...
 For your own computer, SLV leaves the secret binding out of the definition. For a machine with a cloud key, the binding is part of it, which is fine, because only the cloud key can open it.
 
 > [!WARNING]
-> Up to version 0.28.0, the terminal interface puts the binding of your own computer into the definition as well. Whoever has such a definition can try to guess your password, on their own computer and as often as they like. The command above shows if there is a binding in it. If you have passed one on and your password is not a long one, create a new environment.
+> Older versions share the binding of your own computer. Up to version 0.28.0, the terminal interface puts it into the definition. Up to version 0.31.1, it gets into the profile if you add your environment while you create it, for example with `slv env new self --add`. Whoever has it can try to guess your password, on their own computer and as often as they like.
+>
+> The command above shows if there is a binding in a definition, and `slv env ls` shows it for everybody in the profile. If yours is there and your password is not a long one, create a new environment, and treat the old one as if [somebody leaves](#somebody-leaves).
 
 ### Classic keys
 
@@ -681,7 +683,7 @@ slv vault new -v shop.slv.yaml -s alice -s ci
 ```
 
 > [!NOTE]
-> `slv env new self --add` adds your new environment to the profile in one step. It also stores your secret binding there, which is only protected by your password. If others can read the repository, add the definition instead.
+> `slv env new self --add` adds your new environment to the profile in one step. Your secret binding stays out of it, so save it yourself.
 
 ### The root environment
 
@@ -1583,7 +1585,7 @@ Create an environment for this computer. Also: `user`, `usr`, `u`.
 | `-n`, `--name` | Name, required |
 | `-e`, `--email` | Email |
 | `-t`, `--tags` | A tag. Can be used more than once |
-| `--add` | Also add it to the active profile, [with its binding](#set-up-a-profile-for-your-team) |
+| `--add` | Also add it to the active profile, [without its binding](#set-up-a-profile-for-your-team) |
 | `-q`, `--ecc` | Kind of key |
 
 #### slv env new service
