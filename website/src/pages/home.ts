@@ -372,7 +372,7 @@ ${actions}
         alternateName: `${site.longName} (${site.name})`,
         description,
         url: site.url(),
-        image: site.url('img/slv-social-card.jpg'),
+        image: site.card,
         applicationCategory: 'SecurityApplication',
         operatingSystem: 'macOS, Linux, Windows, Kubernetes',
         offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },

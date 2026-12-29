@@ -1,4 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 
 /** What the content is written for. Builds of a fork replace it with their own repository and address. */
 const ORIGINAL = { repository: 'amagioss/slv', url: 'https://slv.sh' };
@@ -22,6 +25,9 @@ const origin = (process.env.SLV_SITE_URL?.trim() || ORIGINAL.url).replace(/\/+$/
 const folder = (process.env.SLV_BASE_URL ?? '').trim().replace(/^\/+|\/+$/g, '');
 const base = folder ? `/${folder}/` : '/';
 
+const card = 'img/slv-social-card.jpg';
+const cardVersion = createHash('sha256').update(readFileSync(join(import.meta.dirname, '../static', card))).digest('hex').slice(0, 10);
+
 export const site = {
   name: 'SLV',
   longName: 'Secure Local Vault',
@@ -35,6 +41,8 @@ export const site = {
   path: (path = ''): string => base + path.replace(/^\//, ''),
   /** The full address of a page, for search engines and agents. */
   url: (path = ''): string => origin + base + path.replace(/^\//, ''),
+  /** The picture that chats show next to a link. They keep it by its address, so a new picture needs a new one. */
+  card: `${origin}${base}${card}?${cardVersion}`,
 };
 
 /** Points commands and links in the content to the repository and the site that are being built. */

@@ -94,7 +94,7 @@ export function docsPage(document: Document): Page {
         headline: 'SLV documentation',
         description,
         url: site.url('docs/'),
-        image: site.url('img/slv-social-card.jpg'),
+        image: site.card,
         inLanguage: 'en',
         dateModified: changedOn('website/content/docs.md'),
         wordCount: words,

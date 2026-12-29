@@ -96,6 +96,9 @@ npm run check && npm run build && npm test
   CI opens every page of it with each build. If one looks different, that fails, and
   `data/record.py` has to record them again. The version in the recording doesn't
   matter: `pages.yaml` asks the latest release for its own, and the demo shows that.
+- `data/card.py` draws `static/img/slv-social-card.jpg`, the picture that chats show
+  next to a link. The logo, the colors and the typeface in it come from the website.
+  Run it again when one of them changes.
 - `src/pages` and `src/widgets.ts` make the HTML, `src/client` runs in the browser.
 - `src/styles/base.css` names the colors, each with a value for light and for dark.
   A test makes sure that no part of the page is fixed to one of them.

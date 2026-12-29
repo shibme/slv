@@ -82,7 +82,6 @@ const footer = (): Html => html`<footer class="bottom">
 
 export function layout(page: Page, assets: Assets): string {
   const address = site.url(page.path);
-  const image = site.url('img/slv-social-card.jpg');
   const hidden = page.name === 'missing';
   return html`<!doctype html>
 <html lang="en" data-page="${page.name}">
@@ -99,10 +98,10 @@ ${hidden ? raw('<meta name="robots" content="noindex">') : html`<meta name="robo
 <meta property="og:title" content="${page.title}">
 <meta property="og:description" content="${page.description}">
 <meta property="og:url" content="${address}">
-<meta property="og:image" content="${image}">
+<meta property="og:image" content="${site.card}">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Commit your secrets. Safely. Next to it a vault file with encrypted values.">
+<meta property="og:image:alt" content="Commit your secrets. Safely. Above it, a Git commit adds three encrypted secrets.">
 <meta name="twitter:card" content="summary_large_image">
 <link rel="alternate" type="text/markdown" title="Guide for AI agents" href="${site.path('llms.txt')}">
 <link rel="alternate" type="text/markdown" title="SLV documentation in Markdown" href="${site.path('docs.md')}">
