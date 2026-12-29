@@ -336,13 +336,14 @@ async fn operate(flags: OperatorConfig, key: SecretKey) -> anyhow::Result<()> {
 
     let metrics = Arc::new(OperatorMetrics::default());
     let (failed, mut failure) = mpsc::unbounded_channel::<String>();
-    start_http_servers(&flags, &metrics, certificate.clone(), &failed)
+    start_http_servers(&flags, &metrics, certificate.clone(), &failed, &stopping)
         .await
         .map_err(anyhow::Error::msg)?;
     let first_certificate = certificate.clone().filter(|_| rotates_certificates);
     if let Some(certificate) = certificate {
         let listener = webhook::bind_listener().map_err(anyhow::Error::msg)?;
-        let server = webhook::serve_webhook(listener, certificate, own_secrets.clone());
+        let (own_secrets, stopping) = (own_secrets.clone(), stopping.clone());
+        let server = webhook::serve_webhook(listener, certificate, own_secrets, stopping);
         tokio::spawn(async move {
             if let Err(error) = server.await {
                 let _ = failed.send(format!("webhook server failed: {error}"));
@@ -406,12 +407,14 @@ async fn start_http_servers(
     metrics: &Arc<OperatorMetrics>,
     certificate: Option<certs::Certificate>,
     failed: &mpsc::UnboundedSender<String>,
+    stopping: &watch::Receiver<bool>,
 ) -> Result<(), String> {
     let start = |name, listener, certificate, handler| {
-        let failed = failed.clone();
+        let (failed, stopping) = (failed.clone(), stopping.clone());
         tokio::spawn(async move {
             let limits = Limits::default();
-            if let Err(error) = server::serve(name, listener, certificate, limits, handler).await {
+            let server = server::serve(name, listener, certificate, limits, handler, stopping);
+            if let Err(error) = server.await {
                 let _ = failed.send(format!("{name} server failed: {error}"));
             }
         });

@@ -13,7 +13,7 @@ use slv_core::vaults::Vault;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 /// Kubernetes doesn't wait any longer for an answer.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,10 +118,12 @@ pub(crate) async fn serve_webhook(
     listener: TcpListener,
     certificate: Certificate,
     own_secrets: OwnSecrets,
+    stopping: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let handler = handler(own_secrets);
     let limits = Limits::default();
-    server::serve("webhook", listener, Some(certificate), limits, handler).await
+    let certificate = Some(certificate);
+    server::serve("webhook", listener, certificate, limits, handler, stopping).await
 }
 
 #[cfg(test)]
@@ -167,7 +169,8 @@ mod tests {
 
     async fn serve_webhook_on(listener: TcpListener, cert_dir: &str) -> Result<(), String> {
         let own_secrets = OwnSecrets::new("slv", ["slv".to_string()]);
-        serve_webhook(listener, from_files(cert_dir, false), own_secrets).await
+        let (certificate, stopping) = (from_files(cert_dir, false), watch::channel(false).1);
+        serve_webhook(listener, certificate, own_secrets, stopping).await
     }
 
     #[test]

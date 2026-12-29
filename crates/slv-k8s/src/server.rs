@@ -5,6 +5,7 @@ use crate::certs::Certificate;
 use futures::future::BoxFuture;
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Bytes, Incoming};
+use hyper::header::{CONNECTION, HeaderValue};
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode};
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
@@ -17,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::time::timeout;
 use tokio_rustls::TlsAcceptor;
 
@@ -102,6 +103,7 @@ pub(crate) async fn serve(
     certificate: Option<Certificate>,
     limits: Limits,
     handler: Handler,
+    stopping: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let clients = Clients::default();
     loop {
@@ -116,15 +118,15 @@ pub(crate) async fn serve(
                 None => continue,
             },
         };
-        let handler = handler.clone();
+        let (handler, stopping) = (handler.clone(), stopping.clone());
         tokio::spawn(async move {
             let _place = place;
             let result = match acceptor {
-                None => answer(stream, false, limits, handler).await,
+                None => answer(stream, false, limits, handler, stopping).await,
                 Some(acceptor) => match timeout(limits.handshake, acceptor.accept(stream)).await {
                     Ok(Ok(stream)) => {
                         let http2 = stream.get_ref().1.alpn_protocol() == Some(b"h2");
-                        answer(stream, http2, limits, handler).await
+                        answer(stream, http2, limits, handler, stopping).await
                     }
                     Ok(Err(error)) if error.kind() != ErrorKind::UnexpectedEof => {
                         Err(error.to_string())
@@ -140,11 +142,16 @@ pub(crate) async fn serve(
     }
 }
 
+/// Answers the requests of one connection. When the operator is asked to stop, the client may not use
+/// it again. Otherwise, a request could be on its way when the process ends, and get lost. A new
+/// connection leads to another replica, as soon as Kubernetes knows that this one is gone.
+/// Kubernetes only uses HTTP/1.1 for its checks, and hyper leaves the header out of HTTP/2.
 async fn answer(
     stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
     http2: bool,
     limits: Limits,
     handler: Handler,
+    stopping: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let mut http = Builder::new(TokioExecutor::new());
     http.http1()
@@ -160,8 +167,15 @@ async fn answer(
         false => http.http1_only(),
     };
     let service = service_fn(move |request| {
-        let answer = handler(request);
-        async move { Ok::<_, Infallible>(answer.await) }
+        let (answer, stopping) = (handler(request), stopping.clone());
+        async move {
+            let mut answer = answer.await;
+            if *stopping.borrow() {
+                let close = HeaderValue::from_static("close");
+                answer.headers_mut().insert(CONNECTION, close);
+            }
+            Ok::<_, Infallible>(answer)
+        }
     });
     match http.serve_connection(TokioIo::new(stream), service).await {
         Err(error) if is_timeout(&*error) => Ok(()),
@@ -244,6 +258,10 @@ mod tests {
     use tokio::time::sleep;
 
     async fn start(limits: Limits) -> std::net::SocketAddr {
+        start_until(limits, watch::channel(false).1).await
+    }
+
+    async fn start_until(limits: Limits, stopping: watch::Receiver<bool>) -> std::net::SocketAddr {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let reader = Arc::new(BodyReader::new(200_000, 1));
@@ -258,7 +276,8 @@ mod tests {
                 }
             })
         });
-        tokio::spawn(serve("test", listener, None, limits, handler));
+        let server = serve("test", listener, None, limits, handler, stopping);
+        tokio::spawn(server);
         address
     }
 
@@ -333,6 +352,36 @@ mod tests {
         sleep(Duration::from_millis(500)).await;
         assert!(is_closed(&mut streams[0]).await && is_closed(&mut streams[1]).await);
         let answer = exchange(address, &post(1, 1)).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+    }
+
+    /// Kubernetes likes to use a connection again. When the process ends, a request that is on its
+    /// way would get lost.
+    #[tokio::test]
+    async fn nobody_stays_with_a_server_that_stops() {
+        let request = b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 1\r\n\r\nx";
+        let (stop, stopping) = watch::channel(false);
+        let address = start_until(Limits::default(), stopping).await;
+        let mut stream = TcpStream::connect(address).await.unwrap();
+        let ask = async |stream: &mut TcpStream| {
+            stream.write_all(request).await.unwrap();
+            let mut answer = String::new();
+            while !answer.ends_with("\r\n\r\n1") {
+                answer.push(char::from(stream.read_u8().await.unwrap()));
+            }
+            answer.to_lowercase()
+        };
+        for _ in 0..2 {
+            assert!(!ask(&mut stream).await.contains("connection: close"));
+        }
+        stop.send(true).unwrap();
+        let last = ask(&mut stream).await;
+        assert!(last.contains("connection: close"), "{last}");
+        let closed = timeout(Duration::from_secs(5), stream.read_u8()).await;
+        assert!(closed.expect("the connection is closed").is_err());
+        // Some don't know yet that it stops. They need an answer as well.
+        let answer = timeout(Duration::from_secs(5), exchange(address, request)).await;
+        let answer = answer.expect("the connection is closed");
         assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
     }
 
