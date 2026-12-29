@@ -590,7 +590,6 @@ enum VaultCommands {
         /// The program and its options, best after --. Without it, your shell
         #[arg(
             trailing_var_arg = true,
-            allow_hyphen_values = true,
             value_name = "PROGRAM",
             value_hint = ValueHint::CommandWithArguments
         )]

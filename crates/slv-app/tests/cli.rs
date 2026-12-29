@@ -558,6 +558,23 @@ fn options_can_be_written_in_every_way_that_worked_before() {
     ];
     assert!(lab.ok(&run).contains("\n-q false --force=true\n"));
 
+    // In front of the command, they are for SLV, also without a space.
+    for options in [
+        &["-v=v.slv.yaml", "echo", "-v=x", "-cy"][..],
+        &["-vv.slv.yaml", "echo", "-v=x", "-cy"],
+        &["-v=v.slv.yaml", "-c=echo -v=x -cy"],
+        &["-vv.slv.yaml", "-cecho -v=x -cy"],
+        &["-v", "v.slv.yaml", "--", "echo", "-v=x", "-cy"],
+    ] {
+        let output = lab.ok(&[&["vault", "run"], options].concat());
+        assert!(output.contains("\n-v=x -cy\n"), "{options:?}: {output}");
+    }
+    let message = lab.fails(&["vault", "run", "-v", "v.slv.yaml", "--quiet", "echo"]);
+    assert!(
+        message.contains("unexpected argument '--quiet'"),
+        "{message}"
+    );
+
     let help = lab.ok(&["vault", "put", "--help"]);
     assert!(
         help.contains("--force  ") && !help.contains("--force["),
