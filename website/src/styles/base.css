@@ -439,10 +439,6 @@ figure {
 .brand:hover .titanium {
   transform: translate(-1.5px, 1.5px);
 }
-/* The titanium of the logo is nearly black. In the dark it needs more light. */
-.logo .titanium {
-  filter: brightness(calc(1 + 0.75 * var(--dark)));
-}
 .top nav {
   display: flex;
   gap: 4px;
