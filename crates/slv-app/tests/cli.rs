@@ -650,6 +650,27 @@ fn values_are_printed_as_they_are() {
     assert_eq!(json(&["yaml"]), "TEXT: p\u{e4}ss\n\n".as_bytes());
     assert_eq!(json(&["yml", "--base64"]), b"TEXT: cMOkc3M=\n\n");
 
+    // YAML can hold bytes, so nothing gets lost, also on the way into another vault.
+    let yaml = get(&["--format", "yaml"]).0;
+    assert_eq!(
+        String::from_utf8(yaml.clone()).unwrap(),
+        "BINARY: !!binary AP/+G1sySg==\nQUOTED: \"a\\\"b\\\\c\\n\"\nTEXT: p\u{e4}ss\n\n"
+    );
+    lab.write("values.yaml", yaml);
+    lab.ok(&["vault", "new", "-v", "w.slv.yaml", "-k", &lab.public_key]);
+    lab.ok(&["vault", "put", "-v", "w.slv.yaml", "--file", "values.yaml"]);
+    for (name, value) in items {
+        let output = lab.run(&["vault", "get", "-v", "w.slv.yaml", "-n", name]);
+        assert_eq!(output.stdout, [value, &b"\n"[..]].concat(), "{name}");
+    }
+    let details = get(&["-n", "BINARY", "--format", "yaml", "--with-metadata"]).0;
+    let details = String::from_utf8(details).unwrap();
+    assert!(
+        details.starts_with("BINARY:\n    encryptedAt: ")
+            && details.ends_with("\n    value: !!binary AP/+G1sySg==\n\n"),
+        "{details}"
+    );
+
     let mut command = lab.command(&[
         "vault",
         "get",

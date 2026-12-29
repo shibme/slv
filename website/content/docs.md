@@ -546,7 +546,7 @@ slv vault -v shop.slv.yaml                     # names and readers, also without
 
 Two more options help programs:
 
-- `--base64` encodes the values. Use it for binary data together with `--format`, because JSON and YAML can only hold text. A single value without `--format` comes out exactly as it was put in, with a line break behind it.
+- `--base64` encodes the values. Use it for binary data together with `--format json`, because JSON can only hold text. In YAML, SLV marks such values with `!!binary`, so that other programs can read them. A single value without `--format` comes out exactly as it was put in, with a line break behind it.
 - `--with-metadata` adds when a value was encrypted, and whether it is plain text. It only works with `json` and `yaml`.
 
 The format `envar` is meant for `.env` files. Don't pass it to `eval`, because your shell would replace a `$` inside a value. Use `json` to copy values to another vault, because it has no such special characters.
