@@ -209,12 +209,9 @@ impl Names {
         found.1.as_ref()
     }
 
-    /// The name, or else the beginning of the key.
+    /// The name, or else the key in short.
     pub fn name_of(&self, reader: &PublicKey) -> String {
-        self.find(reader).cloned().unwrap_or_else(|| {
-            let key = reader.to_slv_string().unwrap_or_default();
-            key.chars().take(20).chain("...".chars()).collect()
-        })
+        self.find(reader).cloned().unwrap_or_else(|| reader.short())
     }
 }
 
@@ -541,7 +538,7 @@ impl VaultRepository {
         let commit = object.and_then(|object| object.peel_to_commit());
         let commit = commit.map_err(|error| match error.code() {
             ErrorCode::Ambiguous => message(format!("more than one commit fits to {revision}")),
-            _ => message(format!("there is no commit {revision} in this repository")),
+            _ => VaultError::CommitNotFound(revision.to_string()),
         })?;
         let mut file = find_file(&self.git, &commit, &self.path).map_err(git_error)?;
         if file.is_none() {
@@ -555,7 +552,7 @@ impl VaultRepository {
                 history.keys.iter().any(is_known).then_some(file)
             });
         }
-        let file = file.ok_or_else(|| message(format!("there was no such vault at {revision}")))?;
+        let file = file.ok_or_else(|| VaultError::NotFoundAt(revision.to_string()))?;
         let version = read_version(&self.git, file).map_err(git_error)?;
         let mut vault = version.vault.map_err(|problem| {
             message(format!("the vault of {revision} can't be read: {problem}"))

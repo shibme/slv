@@ -31,44 +31,46 @@ const RESOURCE_COPY_ANNOTATIONS: [&str; 3] = [
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum VaultError {
-    #[error("error in creating a new vault directory path")]
+    #[error("the folder for the vault can't be made")]
     DirPathCreation,
-    #[error("vault is not accessible by the environment")]
+    #[error("this environment can't read the vault")]
     NotAccessible,
-    #[error("the vault is currently locked")]
+    #[error("the vault is locked")]
     Locked,
-    #[error("vault exists already")]
+    #[error("the vault exists already")]
     Exists,
-    #[error("vault not found")]
+    #[error("there is no such vault")]
     NotFound,
-    #[error("vault cannot be shared with another vault")]
+    #[error("a vault can't be the reader of another vault")]
     CannotBeSharedWithVault,
     #[error(
-        "{0:?} can't be the name of an item: only letters, digits, `_`, `-` and `.` are possible, with at least one letter, digit or `_`, and no `..` at the start"
+        "{0:?} can't be the name of a secret: only letters, digits, `_`, `-` and `.` are possible, with at least one letter, digit or `_`, and no `..` at the start"
     )]
     InvalidItemName(String),
-    #[error("item exists already for the given name")]
+    #[error("a secret with this name exists already")]
     ItemExistsAlready,
-    #[error("a file that is neither JSON nor YAML becomes one item, which needs a name")]
+    #[error("a file that is neither JSON nor YAML becomes one secret, which needs a name")]
     ItemNameRequired,
-    #[error("no item found for the given name")]
+    #[error("there is no secret with this name")]
     ItemNotFound,
-    #[error("vault public key not found")]
+    #[error("the vault has no public key")]
     PublicKeyNotFound,
-    #[error(
-        "invalid import data format - expected a map of string to string [secretName: secretValue] in YAML/JSON/ENV format: {0}"
-    )]
+    #[error("only YAML, JSON or .env with a text for every name can be imported: {0}")]
     InvalidImportDataFormat(String),
-    #[error("k8s resource name is required for a k8s compatible SLV vault")]
+    #[error("a vault for Kubernetes needs a name")]
     K8sNameRequired,
-    #[error("vault wrapped keys not found - vault will be inaccessible by any environment")]
+    #[error("the vault has no readers, so nobody can open it")]
     WrappedKeysNotFound,
     #[error("nobody could open the vault any more. Give somebody else access first")]
     LastReader,
-    #[error("vault is not writable")]
+    #[error("a vault at a web address can only be read")]
     NotWritable,
     #[error("the vault is in no Git repository, so it has no history")]
     NoHistory,
+    #[error("there is no commit {0} in this repository")]
+    CommitNotFound(String),
+    #[error("there was no such vault at {0}")]
+    NotFoundAt(String),
     #[error("{0}")]
     Message(String),
 }
@@ -228,6 +230,11 @@ impl Vault {
 
     pub fn set_path(&mut self, path: &str) {
         self.spec.path = path.to_string();
+    }
+
+    /// False for a vault from the web.
+    pub fn is_writable(&self) -> bool {
+        self.spec.writable
     }
 
     pub fn is_locked(&self) -> bool {
@@ -1158,9 +1165,6 @@ impl Vault {
         if self.is_locked() {
             return Err(VaultError::Locked);
         }
-        if !commons::file_exists(file) {
-            return Err(VaultError::Message("file does not exist".to_string()));
-        }
         let io_error = |error: std::io::Error| VaultError::Message(format!("{file}: {error}"));
         let content = fs::read(file).map_err(io_error)?;
         let result = self.deref_content(&content, Path::new(file))?;
@@ -1850,7 +1854,7 @@ mod tests {
         let result = deref(b"\xfe{{SLV.v.binary}}{{SLV.v.b}}\n").unwrap();
         assert_eq!(result, b"\xfe\xff\x00B\n");
         let error = deref(b"{{SLV.v.b}} {{SLV.v.missing}}").unwrap_err();
-        let expected = "{{SLV.v.missing}}: no item found for the given name";
+        let expected = "{{SLV.v.missing}}: there is no secret with this name";
         assert_eq!(error.to_string(), expected);
     }
 
@@ -1907,8 +1911,8 @@ mod tests {
                 b"{\"A\": {\"B\": 1}}",
                 "the value of \"A\" is no single text",
             ),
-            (b"A: 1\na b: 2\n", "\"a b\" can't be the name of an item"),
-            (b"A=1\na b=2\n", "\"a b\" can't be the name of an item"),
+            (b"A: 1\na b: 2\n", "\"a b\" can't be the name of a secret"),
+            (b"A=1\na b=2\n", "\"a b\" can't be the name of a secret"),
             (b"A=1\nB\n", "line 2: there is no `=`"),
             (b"A=\xff\n", "it isn't UTF-8"),
         ] {
@@ -1933,7 +1937,7 @@ mod tests {
         vault.lock();
         let mut stranger = SecretKey::new(KeyType::Environment).unwrap();
         let error = vault.unlock(&stranger).unwrap_err().to_string();
-        assert_eq!(error, "unsupported cryptography version");
+        assert_eq!(error, "a newer version of SLV has made this");
         vault.unlock(&reader).unwrap();
         let stranger_key = stranger.public_key(false).unwrap();
         assert!(vault.share(&stranger_key).unwrap());

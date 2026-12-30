@@ -350,7 +350,7 @@ mod tests {
         assert_eq!(out_len, 0);
         assert!(!err_ptr.is_null());
         let err_bytes = unsafe { take_string(err_ptr, err_len) };
-        assert!(String::from_utf8_lossy(&err_bytes).contains("no item found"));
+        assert!(String::from_utf8_lossy(&err_bytes).contains("no secret with this name"));
 
         let mut json_ptr: *mut c_char = ptr::null_mut();
         let mut json_len: c_int = 0;

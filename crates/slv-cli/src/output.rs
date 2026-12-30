@@ -1,20 +1,48 @@
-//! What the user sees. Names and values may come from anybody, so none of them may control the
-//! terminal: move the cursor, hide text or write into the clipboard.
+//! What the user sees. The result goes to stdout, and everything that SLV says about it to stderr, so
+//! that a file or another program only gets the result.
+//!
+//! Names and values may come from anybody, so none of them may control the terminal: move the cursor,
+//! hide text or write into the clipboard.
 
+use crate::failure::Failure;
+use chrono::{DateTime, Local, TimeZone};
+use clap::ValueEnum;
+use serde::Serialize;
+use slv_core::commons;
+use slv_tui::support::terminal_width;
 use std::io::{ErrorKind, IsTerminal, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Prints a message that may contain names from elsewhere.
+/// Prints a line of the result, which may have names from elsewhere in it.
 macro_rules! say {
-    () => { $crate::output::write_out(b"\n") };
     ($($text:tt)*) => {
         $crate::output::write_out(($crate::output::printable(&format!($($text)*)) + "\n").as_bytes())
     };
 }
 pub(crate) use say;
 
+/// Tells what the command has done.
+macro_rules! done {
+    ($($text:tt)*) => { $crate::output::print_done(&format!($($text)*)) };
+}
+pub(crate) use done;
+
+/// Tells something else that a person should know.
+macro_rules! note {
+    ($($text:tt)*) => { $crate::output::print_note(&format!($($text)*)) };
+}
+pub(crate) use note;
+
 /// What a shell reports for a program that has lost its reader.
 const EXIT_BROKEN_PIPE: i32 = 141;
+
+/// Whether the user only wants to hear about problems.
+static IS_QUIET: AtomicBool = AtomicBool::new(false);
+
+pub fn be_quiet() {
+    IS_QUIET.store(true, Ordering::Relaxed);
+}
 
 /// Writes to stdout as it is. If the reader has gone, like `head` after its last line, SLV ends.
 pub fn write_out(bytes: &[u8]) {
@@ -25,15 +53,106 @@ pub fn write_out(bytes: &[u8]) {
             std::process::exit(EXIT_BROKEN_PIPE);
         }
         Err(error) => {
-            print_error(&format!("the output can't be written: {error}"));
-            std::process::exit(1);
+            let failure = Failure::from(format!("the output can't be written: {error}"));
+            print_failure(&failure);
+            std::process::exit(failure.code);
         }
     }
 }
 
-/// Everything that a script must not take for the result.
-pub fn print_error(text: &str) {
-    let _ = writeln!(std::io::stderr(), "{}", printable(text));
+pub fn print_done(text: &str) {
+    if !IS_QUIET.load(Ordering::Relaxed) {
+        let mark = match std::io::stderr().is_terminal() {
+            true => in_color("✓ ", GREEN, colors_enabled(&std::io::stderr())),
+            false => String::new(),
+        };
+        write_error(&format!("{mark}{}", one_line(text)));
+    }
+}
+
+pub fn print_note(text: &str) {
+    if !IS_QUIET.load(Ordering::Relaxed) {
+        write_error(&one_line(text));
+    }
+}
+
+pub fn print_warning(text: &str) {
+    let label = in_color("warning:", YELLOW, colors_enabled(&std::io::stderr()));
+    write_error(&format!("{label} {}", printable(text)));
+}
+
+pub fn print_failure(failure: &Failure) {
+    if !failure.is_error {
+        return print_note(&failure.text);
+    }
+    let label = in_color("error:", RED, colors_enabled(&std::io::stderr()));
+    write_error(&format!("{label} {}", printable(&failure.text)));
+    for line in failure.advice.lines() {
+        write_error(&format!("  {}", printable(line)));
+    }
+}
+
+/// Writes to stderr as it is, even if the user wants to hear little.
+pub fn write_error(text: &str) {
+    let _ = writeln!(std::io::stderr(), "{text}");
+}
+
+/// `1 secret` or `2 secrets`
+pub fn count(number: usize, one: &str) -> String {
+    match number {
+        1 => format!("1 {one}"),
+        _ => format!("{number} {one}s"),
+    }
+}
+
+/// `a`, `a and b` or `a, b and c`. Nobody reads more than a few.
+pub fn list(names: &[impl AsRef<str>]) -> String {
+    const MOST: usize = 6;
+    match names.len() > MOST {
+        true => {
+            let mut some: Vec<&str> = names[..MOST - 1].iter().map(AsRef::as_ref).collect();
+            let others = format!("{} others", names.len() - some.len());
+            some.push(&others);
+            all(&some)
+        }
+        false => all(names),
+    }
+}
+
+/// The same without an end. Whoever has to decide about something wants to see all of it.
+pub fn all(names: &[impl AsRef<str>]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [others @ .., last] => format!("{} and {last}", others.join(", ")),
+    }
+}
+
+/// A point in time, for people.
+pub fn date<Zone: TimeZone>(time: &DateTime<Zone>) -> String {
+    let time = time.with_timezone(&Local);
+    time.format("%d %b %Y, %H:%M").to_string()
+}
+
+/// What scripts can read without knowing how a table looks today.
+#[derive(Clone, Copy, Debug, ValueEnum)]
+pub enum DataFormat {
+    Json,
+    #[value(alias = "yml")]
+    Yaml,
+}
+
+pub fn print_data(format: DataFormat, data: &impl Serialize) -> Result<(), Failure> {
+    let text = match format {
+        DataFormat::Json => commons::to_pretty_json(data)?,
+        DataFormat::Yaml => {
+            let value = serde_json::to_value(data).map_err(|error| error.to_string())?;
+            commons::marshal_yaml_value(&value)?
+        }
+    };
+    print_file(text.as_bytes());
+    Ok(())
 }
 
 /// Characters that do something instead of being shown, or that reverse the text around them.
@@ -83,9 +202,23 @@ fn value_for_terminal(value: &[u8]) -> String {
     printable(&String::from_utf8_lossy(value).replace("\r\n", "\n"))
 }
 
-pub fn colors_enabled() -> bool {
+const BOLD: u8 = 1;
+const RED: u8 = 31;
+const GREEN: u8 = 32;
+const YELLOW: u8 = 33;
+
+/// The colors are bold, so that they are easy to see on every background.
+fn in_color(text: &str, color: u8, is_wanted: bool) -> String {
+    match (is_wanted, color) {
+        (false, _) => text.to_string(),
+        (true, BOLD) => format!("\x1b[1m{text}\x1b[0m"),
+        (true, color) => format!("\x1b[1;{color}m{text}\x1b[0m"),
+    }
+}
+
+pub fn colors_enabled(out: &impl IsTerminal) -> bool {
     let setting = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    use_colors(setting, std::io::stdout().is_terminal())
+    use_colors(setting, out.is_terminal())
 }
 
 fn use_colors(setting: impl Fn(&str) -> Option<String>, is_terminal: bool) -> bool {
@@ -100,29 +233,61 @@ fn use_colors(setting: impl Fn(&str) -> Option<String>, is_terminal: bool) -> bo
         && setting("TERM").is_none_or(|term| term != "dumb")
 }
 
-pub struct TableColumn {
-    pub min_width: usize,
-    pub max_width: Option<usize>,
-    pub align_right: bool,
+/// A title for a table or for what comes below it.
+pub fn title(text: &str) -> String {
+    in_color(&one_line(text), BOLD, colors_enabled(&std::io::stdout()))
 }
 
-pub struct TableCell {
-    text: String,
-    red: bool,
+pub struct Column {
+    title: &'static str,
+    kind: ColumnKind,
 }
 
-impl TableCell {
-    pub fn plain(text: impl Into<String>) -> Self {
-        Self {
-            text: text.into(),
-            red: false,
-        }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColumnKind {
+    /// Always as wide as its longest text
+    Name,
+    /// If the window is narrow, its texts get more lines.
+    Text,
+    Number,
+}
+
+impl Column {
+    pub const fn name(title: &'static str) -> Self {
+        let kind = ColumnKind::Name;
+        Self { title, kind }
     }
 
-    pub fn red(text: impl Into<String>) -> Self {
+    pub const fn text(title: &'static str) -> Self {
+        let kind = ColumnKind::Text;
+        Self { title, kind }
+    }
+
+    pub const fn number(title: &'static str) -> Self {
+        let kind = ColumnKind::Number;
+        Self { title, kind }
+    }
+}
+
+pub struct Cell {
+    text: String,
+    is_problem: bool,
+}
+
+impl Cell {
+    pub fn problem(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
-            red: true,
+            is_problem: true,
+        }
+    }
+}
+
+impl<Text: Into<String>> From<Text> for Cell {
+    fn from(text: Text) -> Self {
+        Self {
+            text: text.into(),
+            is_problem: false,
         }
     }
 }
@@ -162,78 +327,108 @@ fn wrap_line(text: &str, max_width: usize) -> Vec<String> {
     lines
 }
 
-pub fn render_light_table(
-    headers: &[&str],
-    rows: &[Vec<TableCell>],
-    columns: Option<&[TableColumn]>,
-) -> String {
-    render(headers, rows, columns, colors_enabled())
+/// Prints a table that fits into the window, unless that is very small. A pipe has no width.
+pub fn print_table(columns: &[Column], rows: &[Vec<Cell>]) {
+    let out = std::io::stdout();
+    let width = out.is_terminal().then(terminal_width).flatten();
+    write_out(render(columns, rows, width, colors_enabled(&out)).as_bytes());
 }
 
 fn render(
-    headers: &[&str],
-    rows: &[Vec<TableCell>],
-    columns: Option<&[TableColumn]>,
-    colors: bool,
+    columns: &[Column],
+    rows: &[Vec<Cell>],
+    window: Option<usize>,
+    has_colors: bool,
 ) -> String {
-    let column = |idx| columns.and_then(|columns| columns.get(idx));
-    let lines_of = |row: &Vec<TableCell>, idx: usize| -> Vec<String> {
-        let text = row.get(idx).map_or("", |cell| &cell.text);
-        let max_width = column(idx).and_then(|column| column.max_width);
-        text.split('\n')
-            .flat_map(|line| wrap_line(&one_line(line), max_width.unwrap_or(usize::MAX)))
-            .collect()
+    const GAP: usize = 3;
+    // A column without any text says nothing.
+    let has_text = |&column: &usize| rows.iter().any(|row| !row[column].text.is_empty());
+    let shown: Vec<usize> = (0..columns.len()).filter(has_text).collect();
+    let texts_of = |column: usize| rows.iter().map(move |row| &row[column].text);
+    let natural = |column: usize| {
+        let lines = texts_of(column).flat_map(|text| text.split('\n'));
+        let longest = lines.map(|line| one_line(line).width()).max().unwrap_or(0);
+        longest.max(columns[column].title.width())
     };
-    let headers: Vec<String> = headers.iter().map(|header| header.to_uppercase()).collect();
-    let cells: Vec<Vec<Vec<String>>> = rows
-        .iter()
-        .map(|row| (0..headers.len()).map(|idx| lines_of(row, idx)).collect())
-        .collect();
-    let widths = (0..headers.len()).map(|idx| {
-        let lines = cells.iter().flat_map(|row| &row[idx]);
-        let longest = lines.map(|line| line.width()).max().unwrap_or(0);
-        let min_width = column(idx).map_or(0, |column| column.min_width);
-        longest.max(headers[idx].width()).max(min_width)
-    });
-    let widths: Vec<usize> = widths.collect();
-
-    let border = |left: &str, middle: &str, right: &str| {
-        let segments: Vec<String> = widths.iter().map(|width| "─".repeat(width + 2)).collect();
-        format!("{left}{}{right}\n", segments.join(middle))
-    };
-    let cell = |idx: usize, text: &str, color: Option<u8>| {
-        let padding = " ".repeat(widths[idx] - text.width());
-        let text = match color.filter(|_| colors) {
-            Some(color) => format!("\x1b[{color}m{text}\x1b[0m"),
-            None => text.to_string(),
-        };
-        match column(idx).is_some_and(|column| column.align_right) {
-            true => format!(" {padding}{text} │"),
-            false => format!(" {text}{padding} │"),
+    let mut widths: Vec<usize> = shown.iter().map(|&column| natural(column)).collect();
+    if let Some(window) = window {
+        let is_text = |place: &usize| columns[shown[*place]].kind == ColumnKind::Text;
+        let (texts, others): (Vec<_>, Vec<_>) = (0..shown.len()).partition(is_text);
+        let taken: usize = others.iter().map(|&place| widths[place] + GAP).sum();
+        let gaps = GAP * texts.len().saturating_sub(1);
+        let wanted: Vec<usize> = texts.iter().map(|&place| widths[place]).collect();
+        let parts = share(window.saturating_sub(taken + gaps), &wanted);
+        for (place, part) in texts.into_iter().zip(parts) {
+            widths[place] = part;
         }
-    };
-    const BOLD: u8 = 1;
-    const RED: u8 = 31;
-
-    let mut out = border("┌", "┬", "┐") + "│";
-    for (idx, header) in headers.iter().enumerate() {
-        out.push_str(&cell(idx, header, Some(BOLD)));
     }
-    out.push('\n');
-    out.push_str(&border("├", "┼", "┤"));
-    for (row, lines) in rows.iter().zip(&cells) {
-        let height = lines.iter().map(Vec::len).max().unwrap_or(0);
-        for number in 0..height {
-            out.push('│');
-            for (idx, lines) in lines.iter().enumerate() {
-                let text = lines.get(number).map_or("", String::as_str);
-                let is_red = row.get(idx).is_some_and(|cell| cell.red);
-                out.push_str(&cell(idx, text, is_red.then_some(RED)));
+
+    let mut out = String::new();
+    let mut print_line = |texts: Vec<(&str, Option<u8>)>| {
+        let mut line = String::new();
+        let mut missing = 0;
+        for (place, (text, color)) in texts.into_iter().enumerate() {
+            let padding = widths[place].saturating_sub(text.width());
+            let is_number = columns[shown[place]].kind == ColumnKind::Number;
+            let (before, after) = if is_number {
+                (padding, 0)
+            } else {
+                (0, padding)
+            };
+            missing += before;
+            if !text.is_empty() {
+                line.push_str(&" ".repeat(missing));
+                line.push_str(&in_color(
+                    text,
+                    color.unwrap_or(BOLD),
+                    has_colors && color.is_some(),
+                ));
+                missing = 0;
+            } else {
+                missing += text.width();
             }
-            out.push('\n');
+            missing += after + GAP;
+        }
+        out.push_str(&line);
+        out.push('\n');
+    };
+    let titles = shown
+        .iter()
+        .map(|&column| (columns[column].title, Some(BOLD)));
+    print_line(titles.collect());
+    for row in rows {
+        let cells: Vec<Vec<String>> = (shown.iter().zip(&widths))
+            .map(|(&column, &width)| {
+                let lines = row[column].text.split('\n');
+                lines
+                    .flat_map(|line| wrap_line(&one_line(line), width))
+                    .collect()
+            })
+            .collect();
+        let height = cells.iter().map(Vec::len).max().unwrap_or(0);
+        for number in 0..height {
+            let line = shown.iter().zip(&cells).map(|(&column, lines)| {
+                let text = lines.get(number).map_or("", String::as_str);
+                (text, row[column].is_problem.then_some(RED))
+            });
+            print_line(line.collect());
         }
     }
-    out + &border("└", "┴", "┘")
+    out
+}
+
+/// Divides a line between columns. Those that need less than their part leave the rest to the others.
+fn share(mut width: usize, wanted: &[usize]) -> Vec<usize> {
+    const NARROWEST: usize = 12;
+    let mut order: Vec<usize> = (0..wanted.len()).collect();
+    order.sort_by_key(|&column| wanted[column]);
+    let mut widths = wanted.to_vec();
+    for (place, column) in order.into_iter().enumerate() {
+        let part = width / (wanted.len() - place);
+        widths[column] = wanted[column].min(part.max(NARROWEST));
+        width = width.saturating_sub(widths[column]);
+    }
+    widths
 }
 
 #[cfg(test)]
@@ -275,44 +470,78 @@ mod tests {
         assert!(!check(&[("FORCE_COLOR", "0")], false));
     }
 
+    fn table(window: Option<usize>, has_colors: bool) -> String {
+        const COLUMNS: [Column; 5] = [
+            Column::name("NAME"),
+            Column::text("VALUE"),
+            Column::text("HASH"),
+            Column::number("READERS"),
+            Column::text("PROBLEM"),
+        ];
+        let row = |name: &str, value: &str, readers: &str, problem: Cell| {
+            vec![
+                name.into(),
+                value.into(),
+                "".into(),
+                readers.into(),
+                problem,
+            ]
+        };
+        let rows = [
+            row("\u{79d8}\u{5bc6}", "one\ntwo\n\x1b[2J", "12", "".into()),
+            row("abc", "a much longer text", "3", "".into()),
+            row("x", "", "", Cell::problem("it is damaged")),
+        ];
+        render(&COLUMNS, &rows, window, has_colors)
+    }
+
     #[test]
-    fn every_line_of_a_table_is_as_long_as_the_others() {
-        let row = |texts: [&str; 2]| texts.map(TableCell::plain).into();
-        let rows: [Vec<TableCell>; 3] = [
-            row(["\u{79d8}\u{5bc6}", "one\ntwo\n\x1b[2J"]),
-            row(["abc", "a much longer text that needs more lines"]),
-            vec![TableCell::red("x")],
-        ];
-        let columns = [
-            TableColumn {
-                min_width: 6,
-                max_width: None,
-                align_right: true,
-            },
-            TableColumn {
-                min_width: 0,
-                max_width: Some(12),
-                align_right: false,
-            },
-        ];
-        let table = render(&["Name", "Value"], &rows, Some(&columns), false);
+    fn a_table_only_has_what_it_needs() {
+        // Nobody has a hash, so there is no column for it. And no line ends with spaces.
         assert_eq!(
-            table,
-            "┌────────┬─────────────┐\n\
-             │   NAME │ VALUE       │\n\
-             ├────────┼─────────────┤\n\
-             │   \u{79d8}\u{5bc6} │ one         │\n\
-             │        │ two         │\n\
-             │        │ \\u{1b}[2J   │\n\
-             │    abc │ a much      │\n\
-             │        │ longer text │\n\
-             │        │ that needs  │\n\
-             │        │ more lines  │\n\
-             │      x │             │\n\
-             └────────┴─────────────┘\n"
+            table(None, false),
+            "NAME   VALUE                READERS   PROBLEM\n\
+             \u{79d8}\u{5bc6}   one                       12\n       \
+             two\n       \
+             \\u{1b}[2J\n\
+             abc    a much longer text         3\n\
+             x                                     it is damaged\n"
         );
-        let colored = render(&["Name", "Value"], &rows, Some(&columns), true);
-        assert!(colored.contains("\x1b[1mNAME\x1b[0m"));
-        assert!(colored.contains("     \x1b[31mx\x1b[0m │"));
+        assert_eq!(
+            table(Some(46), false),
+            "NAME   VALUE           READERS   PROBLEM\n\
+             \u{79d8}\u{5bc6}   one                  12\n       \
+             two\n       \
+             \\u{1b}[2J\n\
+             abc    a much longer         3\n       \
+             text\n\
+             x                                it is damaged\n"
+        );
+        let colored = table(None, true);
+        assert!(colored.starts_with("\x1b[1mNAME\x1b[0m   \x1b[1mVALUE\x1b[0m"));
+        assert!(colored.contains("   \x1b[1;31mit is damaged\x1b[0m\n"));
+    }
+
+    #[test]
+    fn columns_share_what_fits_into_the_terminal() {
+        assert_eq!(share(57, &[5, 28, 21]), [5, 28, 21]);
+        assert_eq!(share(37, &[5, 28, 21]), [5, 16, 16]);
+        assert_eq!(share(48, &[5, 18, 32]), [5, 18, 25]);
+        // Below that, nobody could read it.
+        assert_eq!(share(10, &[5, 28, 21]), [5, 12, 12]);
+    }
+
+    #[test]
+    fn names_and_numbers_read_like_a_sentence() {
+        assert_eq!(
+            [0, 1, 2].map(|n| count(n, "value")),
+            ["0 values", "1 value", "2 values"]
+        );
+        let names = ["a", "b", "c", "d", "e", "f", "g"];
+        assert_eq!(list(&names[..1]), "a");
+        assert_eq!(list(&names[..2]), "a and b");
+        assert_eq!(list(&names[..6]), "a, b, c, d, e and f");
+        assert_eq!(list(&names), "a, b, c, d, e and 2 others");
+        assert_eq!(all(&names), "a, b, c, d, e, f and g");
     }
 }

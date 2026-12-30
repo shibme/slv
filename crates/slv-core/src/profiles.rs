@@ -35,31 +35,31 @@ const CONFIG_HTTP_HEADER_KEY: &str = "auth-header";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProfileError {
-    #[error("profile path does not exist")]
+    #[error("the profile is not on this computer")]
     PathDoesNotExist,
-    #[error("error creating profiles home dir inside app data dir")]
+    #[error("SLV can't make a folder for profiles")]
     CreatingProfilesHomeDir,
-    #[error("error initializing profile management dir")]
+    #[error("SLV has no folder for profiles")]
     InitializingProfileManagementDir,
-    #[error("error opening profile management dir")]
+    #[error("SLV can't read its folder for profiles")]
     OpeningProfileManagementDir,
-    #[error("profile not found")]
+    #[error("there is no such profile")]
     ProfileNotFound,
-    #[error("profile exists already")]
+    #[error("a profile with this name exists already")]
     ProfileExistsAlready,
     #[error(
         "invalid profile name: it can't be empty, `.` or `..`, or contain `/`, `\\`, `:` or control characters"
     )]
     InvalidProfileName,
-    #[error("active profile not set")]
+    #[error("there is no active profile")]
     NoActiveProfileSet,
-    #[error("error setting active profile")]
+    #[error("the active profile can't be changed")]
     SettingActiveProfile,
-    #[error("error deleting active profile")]
+    #[error("the active profile can't be removed")]
     DeletingActiveProfile,
-    #[error("remote type does not exist")]
+    #[error("there is no such type of profile")]
     RemoteTypeDoesNotExist,
-    #[error("remote push not supported")]
+    #[error("the profile can only be read")]
     RemotePushNotSupported,
     #[error(
         "others on the way could read the credentials, because the connection has no encryption. Use https:// instead"
@@ -527,7 +527,7 @@ fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
     let mut env_manifest_file = String::new();
     for name in ENV_MANIFEST_FILE_NAMES {
         let bytes = download::get(&format!("{url}/{name}"), credentials)
-            .map_err(|e| format!("failed to get environments manifest: {e}"))?;
+            .map_err(|e| format!("the list of environments can't be downloaded: {e}"))?;
         if !bytes.is_empty() {
             check_env_manifest(&bytes).map_err(|error| {
                 let server = download::server_of(&url);

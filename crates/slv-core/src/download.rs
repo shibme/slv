@@ -97,9 +97,13 @@ fn get_up_to(
         if let Some((name, value)) = credentials {
             request = request.header(name, value);
         }
-        let response = request
-            .send()
-            .map_err(|error| format!("request failed: {}", commons::describe(&error)))?;
+        let response = request.send().map_err(|error| match error.is_builder() {
+            true => commons::describe(&error),
+            false => {
+                let server = server_of(url.as_str());
+                format!("{server} can't be reached: {}", commons::root_cause(&error))
+            }
+        })?;
         let status = response.status();
         let location = response.headers().get(reqwest::header::LOCATION);
         if status.is_redirection()
@@ -129,7 +133,7 @@ fn get_up_to(
             return Ok(Vec::new());
         }
         if status != StatusCode::OK {
-            return Err(format!("unexpected status code: {}", status.as_u16()));
+            return Err(format!("the server has answered with {status}"));
         }
         let mut content = Vec::new();
         response
@@ -199,7 +203,10 @@ mod tests {
         let get = |path: &str| get_up_to(&format!("{server}{path}"), Some(("X-Test", "value")), 7);
         assert_eq!(get("/ok").unwrap(), b"body-ok");
         assert_eq!(get("/missing").unwrap(), b"");
-        assert_eq!(get("/error").unwrap_err(), "unexpected status code: 500");
+        assert_eq!(
+            get("/error").unwrap_err(),
+            "the server has answered with 500 Internal Server Error"
+        );
         assert!(
             get("/loop")
                 .unwrap_err()
@@ -213,6 +220,10 @@ mod tests {
         assert!(super::get("not-a-url", None).is_err());
         assert!(super::get(&server, Some(("bad header", "v"))).is_err());
         let refused = super::get("http://127.0.0.1:1/", None).unwrap_err();
+        assert!(
+            refused.starts_with("http://127.0.0.1 can't be reached: "),
+            "{refused}"
+        );
         assert!(refused.to_lowercase().contains("refused"), "{refused}");
     }
 

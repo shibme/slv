@@ -39,7 +39,13 @@ pub struct Visitor {
 
 pub enum Question {
     /// Something that nobody else may see.
-    Secret { text: String, hint: String },
+    Secret {
+        text: String,
+        /// What is good to know for the answer.
+        details: String,
+        /// What was wrong with the last one.
+        problem: String,
+    },
     /// `needs_y` is for what can't be undone.
     Confirm {
         text: String,
@@ -621,17 +627,28 @@ impl Screen {
                     [key(yes, "yes"), key("Esc", "no")],
                 )
             }
-            Pending::Other(Question::Secret { text, hint }, _) => {
+            Pending::Other(
+                Question::Secret {
+                    text,
+                    details,
+                    problem,
+                },
+                _,
+            ) => {
                 let dots = "•".repeat(self.typed.chars().count().min(48));
-                let mut lines = vec![Line::styled(plain(text), strong), Line::default()];
+                let mut lines = vec![Line::styled(plain(text), strong)];
+                if !details.is_empty() {
+                    lines.push(Line::styled(plain(details), soft));
+                }
+                lines.push(Line::default());
                 lines.push(Line::from(vec![
                     Span::styled("› ", Style::new().fg(p.accent_bright)),
                     Span::styled(dots, strong),
                     Span::styled("▏", Style::new().fg(p.accent_bright)),
                 ]));
-                if !hint.is_empty() {
+                if !problem.is_empty() {
                     lines.push(Line::default());
-                    lines.push(Line::styled(plain(hint), Style::new().fg(p.warning)));
+                    lines.push(Line::styled(plain(problem), Style::new().fg(p.warning)));
                 }
                 (
                     " Only you can answer this ",
@@ -890,9 +907,12 @@ mod tests {
         screen.tick();
         assert!(screen.questions.is_empty());
         let (sender, answer) = channel();
-        let text = "Password".to_string();
-        let hint = String::new();
-        screen.receive(Message::Ask(Question::Secret { text, hint }, sender));
+        let question = Question::Secret {
+            text: "Password".to_string(),
+            details: String::new(),
+            problem: String::new(),
+        };
+        screen.receive(Message::Ask(question, sender));
         press(&mut screen, KeyCode::Char('x'));
         screen.receive(Message::Withdraw);
         assert!(answer.recv().is_err() && screen.typed.is_empty());
@@ -904,7 +924,8 @@ mod tests {
         let (sender, answer) = channel();
         let question = Question::Secret {
             text: "Password of alice".to_string(),
-            hint: "That was the wrong one.".to_string(),
+            details: "Esc goes on without it.".to_string(),
+            problem: "That was the wrong one.".to_string(),
         };
         screen.receive(Message::Ask(question, sender));
         for ch in "nq y".chars() {
@@ -916,7 +937,9 @@ mod tests {
             shown.contains("•••••••••") && !shown.contains("zebra"),
             "{shown}"
         );
-        assert!(shown.contains("Password of alice") && shown.contains("the wrong one"));
+        let places = ["Password of alice", "Esc goes on", "•••", "the wrong one"];
+        let places = places.map(|part| shown.find(part).expect(part));
+        assert!(places.is_sorted(), "{shown}");
         press(&mut screen, KeyCode::Backspace);
         press(&mut screen, KeyCode::Enter);
         assert_eq!(answer.recv(), Ok(Some(b"nq yzebr".to_vec())));

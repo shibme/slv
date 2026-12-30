@@ -7,7 +7,7 @@ This is a guide for AI agents that work with SLV. It describes the latest versio
 ## Rules
 
 1. **Never show a decrypted value** in your answer, in a log, in a commit or in a file. Use `slv vault run` to hand values to a program without seeing them yourself.
-2. **Don't run `slv vault get`, `slv vault deref` or a plain `slv vault -v FILE`** unless the user wants the values. All three print or write them if a key is available.
+2. **Don't run `slv vault get`, `slv vault deref` or a plain `slv vault -v FILE`** unless the user wants the values. All three print or write them if a key is available. With `--format json`, `slv vault -v FILE` prints everything but the values, see [below](#look-at-a-vault-without-its-values).
 3. **Never write a secret behind `--value`.** It ends up in the history of the shell and in your own transcript. Pipe it in, or ask the user to run `slv vault put -v FILE -n NAME` in their own terminal, where SLV asks for the value invisibly.
 4. **Don't edit vault files by hand** and don't resolve merge conflicts in them by guessing. Use the commands.
 5. **Don't give access on your own.** `slv vault access grant` lets somebody read everything in the vault. Do it only if the user names the reader.
@@ -23,20 +23,30 @@ SLV asks questions on the terminal. An agent usually has none, so choose command
 - `slv vault restore` on a secret that exists: add `--force`, but only if the user wants to replace the value of today.
 - `slv env new self` needs a password that a person types. Ask the user to run it.
 - An environment with a password can only be used without a terminal if `SLV_ENV_SECRET_PASSWORD` is set.
-- `slv env rm` and `slv system reset` want a typed answer and fail without one. Ask the user to run them.
+- `slv system reset` wants a typed answer and fails without one, and so does `slv env rm` without `--yes`. Ask the user to run them.
 - `slv web` (a page in the browser) and `slv tui` (menus in the terminal) are for people. Suggest `slv web` to users who don't like the command line. They start it in the folder with their vaults.
 
-Errors go to the error output with exit code 1. Warnings go there as well, but the command goes on. `slv vault run` ends with the exit code of the program. `slv vault rm` reports success even if the name doesn't exist.
+Only the result goes to the standard output. What SLV has done, hints, warnings and errors go to the error output. The exit code says what kind of problem there is:
+
+- `0`: done, or there was nothing to do.
+- `1`: something went wrong, and the message says what. Also if the answer to a question was no, or if nobody could answer it. Then nothing has changed.
+- `2`: the command isn't right, such as an unknown option.
+- `3`: something that the command names doesn't exist. `slv vault rm` removes nothing then, not even the other names.
+- `4`: there is no key, it doesn't open the vault, or the password is wrong or missing.
+
+`slv vault run` ends with the exit code of the program, or with 125 to 127 if SLV can't start it. Up to version 0.32.0, every problem has the code 1, and `slv vault rm` reports success even if the name doesn't exist.
 
 If SLV warns that a vault contains the values of a Kubernetes secret in plain text, tell the user to change these secrets. Everyone who has the file knows them.
 
 ## Look at a vault without its values
 
-Names of secrets are not encrypted. They are the keys below `spec.slvData`. Encrypted values are single lines of several thousand characters, so don't read the whole file into your context:
+Names of secrets are not encrypted. Encrypted values are single lines of several thousand characters, so don't read the whole file into your context. These commands take no key and print no value:
 
 ```bash
-yq '.spec.slvData | keys' shop.slv.yaml     # names only
+slv vault -v shop.slv.yaml --format json | jq -r '.secrets[].name'            # names of the secrets
+slv vault -v shop.slv.yaml --format json | jq -r '.readers[] | .name // .publicKey[:30]'   # who can read it
 slv vault list --recursive --details        # all vaults below this folder, with numbers of secrets and readers
+yq '.spec.slvData | keys' shop.slv.yaml     # names of the secrets, for version 0.32.0 and before
 ```
 
 Names can have letters, digits, `_`, `-` and `.`. For environment variables, use only `A-Z`, digits and `_`.
@@ -99,14 +109,14 @@ The first one that is set: `SLV_ENV_SECRET_KEY` (starts with `SLV_ESK_`), `SLV_E
 
 ## Common messages
 
-- `environment access not configured`: there is no key. Set one of the variables above, or let the user create an environment.
-- `vault is not accessible by the environment`: this key is not a reader. Somebody with access has to run `slv vault access grant`.
-- `password not set`: nobody is there to type the password. Set `SLV_ENV_SECRET_PASSWORD`, or use a plain or cloud key.
-- `the name ... already exists`: SLV would replace a secret. Add `--force` if the user wants that.
+- `SLV has no key on this computer` (before: `environment access not configured`): set one of the variables above, or let the user create an environment.
+- `this environment can't read the vault` (before: `vault is not accessible by the environment`): this key is not a reader. Somebody with access has to run `slv vault access grant`.
+- `the environment is locked with a password, and nobody is there to type it` (before: `password not set`): set `SLV_ENV_SECRET_PASSWORD`, or use a plain or cloud key.
+- `... is already in ...`: SLV would replace a secret. Add `--force` if the user wants that.
 - `..., because nobody has confirmed it`: the command needs a typed answer. Ask the user to run it.
 - `older changes are missing`: the repository was cloned without its past. The message names the command that gets it.
-- `active profile not set`: `-s` needs a profile. Use `-k` with a public key, or let the user create a profile.
-- `no matching environments found`: nothing in the profile matches. Run `slv profile sync` and look with `slv env ls`.
+- `there is no active profile`: `-s` needs a profile. Use `-k` with a public key, or let the user create a profile.
+- `no environment of the profile ... fits ...`: run `slv profile sync` and look with `slv env ls`.
 
 ## Pipelines and Kubernetes
 

@@ -249,7 +249,7 @@ SLV prints a *secret binding* that starts with `SLV_ESB_`. Save it in your passw
 slv vault new -v shop.slv.yaml --env-self
 ```
 
-**3. Add a secret.** Type or paste the value, which stays invisible, then press Enter twice.
+**3. Add a secret.** Type or paste the value, which stays invisible, then press Enter three times.
 
 ```bash
 slv vault put -v shop.slv.yaml -n DATABASE_URL
@@ -333,7 +333,7 @@ The quickest way for a pipeline or a server:
 slv env new service direct --name ci --tags build
 ```
 
-SLV shows the secret key once and does not keep it. Save it as a protected variable named `SLV_ENV_SECRET_KEY` where the machine runs, for example as a GitHub Actions secret.
+SLV shows the secret key once and does not keep it. Save it as a protected variable named `SLV_ENV_SECRET_KEY` where the machine runs, for example as a GitHub Actions secret. If a script creates the environment, `--format json` makes it easy to [take out the key](#data-for-scripts).
 
 ### A machine with a cloud key
 
@@ -502,7 +502,7 @@ slv vault put -v shop.slv.yaml -n TLS_KEY --value - < server.key
 slv vault put -v shop.slv.yaml -n REGION --value eu-west-1
 ```
 
-If the name exists, SLV asks before it replaces the value. `--force` answers yes. When SLV can't ask, because there is no terminal or the value comes through `--value -`, it keeps the old value and stops with an error.
+If the name exists, SLV asks before it replaces the value. Press `y` for yes. Every other answer means no, and you don't need Enter. `--force` replaces the value without a question. When SLV can't ask, because there is no terminal or the value comes through `--value -`, it keeps the old value and stops with an error.
 
 > [!WARNING]
 > Versions 0.26.0 to 0.27.1 don't stop with an error. They keep the old value and end with exit code 0, as if all went well. Always add `--force` in scripts that may run with one of them.
@@ -518,7 +518,7 @@ Use letters, digits and underscores for names, so that they work as environment 
 slv vault put -v shop.slv.yaml --file .env
 ```
 
-SLV reads YAML, JSON and `.env` files with one level of names and values. The values stay as they are written there, so `1.10` doesn't become `1.1`. If one of the names exists, nothing is imported, unless you add `--force`. Without `-n` and `--file`, you can paste the content instead.
+SLV reads YAML, JSON and `.env` files with one level of names and values. The values stay as they are written there, so `1.10` doesn't become `1.1`. If some of the names exist, SLV asks once before it replaces them. A script gets an error instead, and nothing is imported, unless you add `--force`. Without `-n` and `--file`, you can paste the content instead.
 
 In `.env` files, SLV follows the rules that most tools have in common:
 
@@ -547,6 +547,24 @@ slv vault get -v shop.slv.yaml --format json   # for programs: json, yaml or env
 slv vault -v shop.slv.yaml                     # names and readers, also without a key
 ```
 
+The last one looks like this, here with a key:
+
+```
+shop.slv.yaml    3 values, 3 readers
+
+NAME           VALUE                     TYPE     ENCRYPTED
+API_KEY        pay-4fQ2m9LkVx7T          secret   19 Nov 2026, 16:20
+DATABASE_URL   postgres://shop@db/shop   secret   02 Nov 2026, 09:41
+LOG_LEVEL      info                      plain
+
+READER   TYPE      PUBLIC KEY
+alice    self      SLV_EPK_AEAU…YHFE
+ci       service   SLV_EPK_AEAU…T3UW
+prod     service   SLV_EPK_AEAU…V5X4
+```
+
+Under `ENCRYPTED`, a value doesn't have to be new, because SLV encrypts all of them again when somebody loses access. The [history](#see-what-has-changed) says who has changed it, and when.
+
 Two more options help programs:
 
 - `--base64` encodes the values. Use it for binary data together with `--format json`, because JSON can only hold text. In YAML, SLV marks such values with `!!binary`, so that other programs can read them. A single value without `--format` comes out exactly as it was put in, with a line break behind it.
@@ -566,9 +584,9 @@ The program gets every value of the vault as an environment variable, next to th
 
 - SLV keeps its own key and password to itself. The program doesn't get them.
 - `--prefix` puts something in front of every name. With `--prefix TF_VAR_`, Terraform finds the values as its variables.
+- SLV itself prints nothing, so another program can read the output. Up to version 0.32.0, there was a line before and after it.
 - Without a command, SLV starts your shell with the secrets in it. Leave it with `exit`.
 - For pipes and variables, start a shell yourself: `slv vault run -v shop.slv.yaml -- sh -c 'echo "$REGION" | tr a-z A-Z'`. The short form `-c "npm start"` only splits at spaces.
-- SLV prints a line before and after the output of the program. If another program reads the output, use `slv vault get --format json` instead.
 
 ### Keep secrets out of configuration files
 
@@ -643,7 +661,7 @@ slv vault rm -v shop.slv.yaml -n OLD_KEY        # one secret, or more with more 
 slv vault update -v shop.slv.yaml --name store  # another name for the vault
 ```
 
-Removing a secret takes no key and asks no question. If you have committed it before, you can [bring it back](#bring-back-an-old-value). After you change the name of a vault, change the references to it too.
+Removing a secret takes no key and asks no question. If one of the names doesn't exist, nothing is removed. If you have committed a secret before, you can [bring it back](#bring-back-an-old-value). After you change the name of a vault, change the references to it too.
 
 ### See what has changed
 
@@ -655,17 +673,14 @@ slv vault history -v shop.slv.yaml -n API_KEY   # only this secret
 ```
 
 ```
-┌──────────────────────┬───────┬──────────────────────────────┬─────────┬───────────────────────┐
-│ WHEN                 │ WHO   │ WHAT                         │ COMMIT  │ MESSAGE               │
-├──────────────────────┼───────┼──────────────────────────────┼─────────┼───────────────────────┤
-│ Not committed yet    │       │ Changed: DATABASE_URL        │         │                       │
-│ 01-Dec-2026 10:03:27 │ Alice │ New key for the vault        │ d63a321 │ Bob has left the team │
-│                      │       │ No more access for: bob      │         │                       │
-│ 19-Nov-2026 16:20:45 │ Bob   │ Changed: API_KEY             │ 513e089 │ Rotate the API key    │
-│ 02-Nov-2026 09:41:12 │ Alice │ Created                      │ 7d1df9b │ Add a vault           │
-│                      │       │ Access for: alice, bob       │         │                       │
-│                      │       │ Added: API_KEY, DATABASE_URL │         │                       │
-└──────────────────────┴───────┴──────────────────────────────┴─────────┴───────────────────────┘
+WHEN                 WHO     WHAT                           COMMIT    MESSAGE
+not committed yet            Changed: DATABASE_URL
+01 Dec 2026, 10:03   Alice   New key for the vault          d63a321   Bob has left the team
+                             No more access for: bob
+19 Nov 2026, 16:20   Bob     Changed: API_KEY               513e089   Rotate the API key
+02 Nov 2026, 09:41   Alice   Created                        7d1df9b   Add a vault
+                             Access for: alice, bob
+                             Added: API_KEY, DATABASE_URL
 ```
 
 This takes no key, so it also works for people who can't read any value. SLV only reads the repository, and it does that itself, so you don't even need Git on this computer.
@@ -769,7 +784,7 @@ slv env show root
 
 The search looks at names, emails, tags and types, in any part of a word, and ignores upper and lower case. More than one `-s` finds everything that matches any of them.
 
-`slv env rm -s bob` removes environments from the profile, after a question that wants a full `yes`. This does not touch any vault.
+`slv env rm -s bob` removes environments from the profile, after a question that names all of them. `--yes` skips it. This does not touch any vault.
 
 ### Keep up to date
 
@@ -1524,11 +1539,13 @@ Some options mean the same everywhere:
 | `--env-k8s` | The cluster that `kubectl` is connected to |
 | `-q`, `--quantum-safe` | Post-quantum keys. This is the default. `-q=false` turns it off |
 | `--ecc` | Classic keys, the same as `-q=false` |
+| `--format` | `json` or `yaml`: the result as [data for scripts](#data-for-scripts), if the command has one |
+| `--quiet` | Don't say what was done. Results, questions, warnings and errors are still there |
 | `-h`, `--help` | Help for this command |
 
 ### slv vault
 
-Without another word, `slv vault -v <file>` shows the names, the readers and, if your key fits, the values. Also: `slv v`, `slv vaults`, `slv secret`, `slv secrets`.
+Without another word, `slv vault -v <file>` shows the names, the readers and, if your key fits, the values. With `--format json` or `yaml`, the values are missing, and it takes no key. Also: `slv v`, `slv vaults`, `slv secret`, `slv secrets`.
 
 #### slv vault new
 
@@ -1672,6 +1689,7 @@ Find vaults. Also: `ls`, `find`, `search`.
 | `-d`, `--dir` | Where to look. Default: the current folder |
 | `-r`, `--recursive` | Also in all folders below |
 | `-l`, `--details` | Show names, and how many secrets and readers |
+| `--format` | `json` or `yaml`: what is in every vault, without the values |
 
 ### slv env
 
@@ -1688,6 +1706,7 @@ Create an environment for this computer. Also: `user`, `usr`, `u`.
 | `-t`, `--tags` | A tag. Can be used more than once |
 | `--add` | Also add it to the active profile, [without its binding](#set-up-a-profile-for-your-team) |
 | `-q`, `--ecc` | Kind of key |
+| `--format` | `json` or `yaml` |
 
 #### slv env new service
 
@@ -1705,6 +1724,7 @@ Create an environment for a machine. Add how its key is kept:
 | `-t`, `--tags` | A tag. Can be used more than once |
 | `--add` | Also add it to the active profile |
 | `-q`, `--ecc` | Kind of key |
+| `--format` | `json` or `yaml` |
 | `--arn` | AWS: the ARN of the key, required |
 | `--resource-name` | Google Cloud: the resource name of the key, required |
 | `--vault-url` | Azure: the address of the key vault, required |
@@ -1728,7 +1748,8 @@ List the environments of the active profile. Also: `list`, `search`, `find`, `ge
 | Option | Meaning |
 |---|---|
 | `-s`, `--env-search` | Only those that match |
-| `--show-env-def` | Show the definitions as well |
+| `--show-env-def` | Show the whole public keys and the definitions as well. In a terminal, the list only has short keys |
+| `--format` | `json` or `yaml` |
 
 #### slv env show
 
@@ -1741,22 +1762,25 @@ Show one environment. Also: `describe`, `view`, `display`.
 | Option | Meaning |
 |---|---|
 | `-e`, `--env-def` | Show what is in this definition, instead of `self`, `root` or `k8s` |
+| `--format` | `json` or `yaml` |
 
 #### slv env set-self
 
-Use an existing environment on this computer. Also: `register`, `register-self`, `self-register`, `self-set`.
+Use an existing environment on this computer. If it already has another one, SLV asks first. Also: `register`, `register-self`, `self-register`, `self-set`.
 
 | Option | Meaning |
 |---|---|
 | `-e`, `--env-def` | The definition. SLV asks for the secret binding |
+| `--format` | `json` or `yaml` |
 
 #### slv env rm
 
-Remove environments from the active profile, after a question. Also: `remove`, `delete`, `del`.
+Remove environments from the active profile, after a question. This doesn't take away their [access to vaults](#give-and-take-away-access). Also: `remove`, `delete`, `del`.
 
 | Option | Meaning |
 |---|---|
 | `-s`, `-k`, `--env-self`, `--env-k8s` | Which ones, at least one |
+| `-y`, `--yes` | Don't ask |
 
 ### slv profile
 
@@ -1795,7 +1819,7 @@ Connect to a profile on a web server.
 
 | Command | What it does | Also |
 |---|---|---|
-| `slv profile list` | List the profiles on this computer | `ls` |
+| `slv profile list` | List the profiles on this computer. `--format json` or `yaml` also tells where they come from | `ls` |
 | `slv profile activate --name <name>` | Use this profile from now on | `set`, `set-active`, `active`, `current`, `default` |
 | `slv profile sync` | Update the copy of the active profile now | `pull` |
 | `slv profile rm --name <name>` | Remove the copy of a profile that is not active | `remove`, `delete`, `del` |
@@ -1815,21 +1839,75 @@ Open the [web interface](#web-interface) for the vaults in this folder and below
 | Command | What it does |
 |---|---|
 | `slv tui` | Open the [terminal interface](#terminal-interface). Also: `ui`, `interactive`, `menu`, `dashboard` |
-| `slv version` | Show the version. Also: `slv --version`, `slv -v` |
+| `slv version` | Show the version, also with `--format json` or `yaml`. Also: `slv --version`, `slv -v` |
 | `slv completion <shell>` | Print the completion script for `bash`, `zsh`, `fish`, `powershell` or `elvish`. With `--no-descriptions`, it suggests names without explanations |
 | `slv system reset` | Delete everything that SLV keeps on this computer: your environment and all profiles. Vaults stay. `--yes` skips the question, unless an environment is registered. Also: `purge`, `prune`, `clean`, `clear`, and `systems` for `system` |
+
+### Results and messages
+
+The result of a command goes to the standard output. Everything else goes to the error output: questions, what SLV has done, hints, warnings and errors. So a file or another program only gets what it should:
+
+```bash
+# The file only gets the value, even if SLV asks for a password.
+slv vault get -v shop.slv.yaml -n TLS_KEY > server.key
+```
+
+- `--quiet` leaves out what SLV has done, and the hints. Everything that needs your attention is still there.
+- Colors, the `✓` and shortened public keys are only there in a terminal. Files and other programs get the whole keys.
+- In a terminal, press `y` for yes. `n`, Enter and Esc mean no. Only what nobody can undo needs the whole word `yes`, and Enter behind it. A script can write `y` to the input, but options such as `--force` and `--yes` are clearer.
+
+### Data for scripts
+
+Tables and sentences are for people, and may look better in a later version. For scripts, there is `--format json` and `--format yaml`:
+
+```bash
+# The names of all secrets
+slv vault -v shop.slv.yaml --format json | jq -r '.secrets[].name'
+
+# The vaults that are broken
+slv vault list -r --format json | jq -r '.[] | select(.error) | .file'
+
+# A machine that can read a vault. It needs the secretKey in $ci.
+ci=$(slv env new service direct --name ci --format json)
+key=$(echo "$ci" | jq -r .publicKey)
+slv vault access grant -v shop.slv.yaml -k "$key"
+```
+
+| Command | What you get |
+|---|---|
+| `slv vault` | `file`, `name`, `publicKey`, the `secrets` and the `readers`, but no values. This takes no key. `namespace` and `type` are there if the vault has them |
+| `slv vault list` | A list with the same for every vault. If one is broken, there is only its `file` and the `error` |
+| `slv vault get` | The [values](#read-secrets) |
+| `slv vault history` | A list of [changes](#slv-vault-history) |
+| `slv env ls` | A list of environments with `name`, `email`, `type`, `tags` and `publicKey` |
+| `slv env show`, `slv env new`, `slv env set-self` | One environment. It can also have its `definition`, the `binding`, the `secretKey` and the `cluster` |
+| `slv profile list` | A list of profiles with `name`, `isActive`, `type`, `address`, `branch`, `isReadOnly` and `syncedAt`, or with an `error` |
+| `slv version` | `version`, `builtAt`, `release`, `commit`, `website`, `platform` and `rustVersion` |
+
+- Each of the `secrets` has its `name` and `isPlaintext`, and `encryptedAt` if it is not plain text. In a vault with fingerprints, there is also the `hash`.
+- Each of the `readers` has its `publicKey`, and `isSelf` and `isRoot`. The `name` and the `type` are there if your profile knows them.
+- An empty list is `[]`. Later versions may add more fields.
 
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
-| `0` | All went well. Answering a question with no is not an error |
-| `1` | Something went wrong, and the message says what. Also if a command has to ask and nobody is at the terminal. Then it changes nothing |
+| `0` | All went well, or there was nothing to do |
+| `1` | Something went wrong, and the message says what. Also if somebody has answered a question with no, or if nobody was there to answer it. Then nothing has changed |
+| `2` | The command isn't right, for example because of an unknown option. SLV has not even tried it |
+| `3` | Something that the command names doesn't exist: a vault, a secret, an environment, a profile, a commit or a file |
+| `4` | No access: there is no key, or it doesn't open the vault, or the password is wrong or missing |
 | `141` | The program that reads the output has stopped reading, like `head` after its last line |
 
-`slv vault run` ends with the code of the program. If a signal has ended it, the code is 128 and the number of the signal, as in every shell.
+`slv vault run` ends with the code of the program. If a signal has ended it, the code is 128 and the number of the signal, as in every shell. If the program doesn't start, SLV uses the same codes as other tools of this kind:
 
-Errors and warnings go to the error output, so they never mix with a result. A warning doesn't change the exit code.
+| Code | Meaning |
+|---|---|
+| `125` | Something went wrong before, for example because SLV can't open the vault |
+| `126` | The program is there, but can't be started |
+| `127` | There is no such program |
+
+A warning doesn't change the exit code. Up to version 0.32.0, every problem had the code `1`, and the answer no had the code `0`.
 
 ## Reference
 
@@ -1944,60 +2022,64 @@ Post-quantum keys are too long for a normal YAML name. SLV then writes `? SLV_EP
 
 ### Messages and what to do
 
+Every error starts with `error:`, and often there is a line below it that says what to do. This table has more. Up to version 0.32.0, some messages had other words, which are in brackets here.
+
 | Message | Reason and remedy |
 |---|---|
-| `environment access not configured` | SLV has no key. Set `SLV_ENV_SECRET_KEY`, or create an environment with `slv env new self`. |
-| `vault is not accessible by the environment` | Your key works, but it is not a reader of this vault. Ask for access, and check [which key](#which-key-slv-uses) SLV uses. |
+| `SLV has no key on this computer` (`environment access not configured`) | Set `SLV_ENV_SECRET_KEY`, or create an environment with `slv env new self`. |
+| `this environment can't read the vault` (`vault is not accessible by the environment`) | Your key works, but it is not a reader of this vault. Ask for access, and check [which key](#which-key-slv-uses) SLV uses. |
 | `failed calling webhook …` | Kubernetes can't reach the operator. If it has just been installed, wait a moment. Otherwise, look with `kubectl get pods -n slv`. |
 | `the secret … is already controlled by …` | Something else in the cluster made this secret. Give the vault another name, or delete the secret. |
 | `SLV needs the secret … in this namespace itself …` | The key of the operator is in this secret. Give the vault another name, or put it into another namespace. |
 | `there is no secret … in the namespace …` | The cluster has no key yet, see [Install the operator](#install-the-operator). |
-| `password not set: …` | The binding is locked with a password and nobody can type it. Set `SLV_ENV_SECRET_PASSWORD`, or use a plain or cloud key on machines. |
-| `invalid password` | The password is wrong. If an old one is saved in the keychain, delete the entry of the service `slv` there. |
-| `invalid secret key format` | `SLV_ENV_SECRET_KEY` has something else in it. A text with `SLV_ESB_` belongs into `SLV_ENV_SECRET_BINDING`. |
-| `invalid environment secret binding format` | The binding is cut off or not a binding. |
-| `vault not found` | The file doesn't exist here. |
-| `vault exists already` | SLV never overwrites a vault. Choose another name. |
-| `vault is not writable` | The vault is an address, and those can only be read. |
-| `no matching environments found` | Nothing in the profile matches. Look with `slv env ls`, and update with `slv profile sync`. |
+| `the environment is locked with a password, and nobody is there to type it` (`password not set`) | Set `SLV_ENV_SECRET_PASSWORD`, or use a plain or cloud key on machines. |
+| `the password is wrong` (`invalid password`) | If an old one is saved in the keychain, delete the entry of the service `slv` there. |
+| `SLV_ENV_SECRET_KEY has something else in it …` (`invalid secret key format`) | A secret key starts with `SLV_ESK_`. A text with `SLV_ESB_` belongs into `SLV_ENV_SECRET_BINDING`. |
+| `SLV_ENV_SECRET_BINDING has something else in it …`, `this is not a secret binding, or only a part of one` | A binding starts with `SLV_ESB_`. Maybe the end is missing. |
+| `there is no vault …` (`vault not found`) | The file doesn't exist here. `slv vault list -r` shows those in this folder and below. |
+| `… exists already` | SLV never overwrites a vault. Choose another name. |
+| `… is not a vault` | The file has no public key of a vault in it. Maybe you meant another one. |
+| `a vault at a web address can only be read` | Get the file, change it, and put it back. |
+| `no environment of the profile … fits …` (`no matching environments found`) | Look with `slv env ls`, and update with `slv profile sync`. |
+| `this computer has no environment of its own` | `--env-self` and `slv env show self` need one. Create it with `slv env new self`. |
 | `nobody could open the vault any more …` | You tried to remove the last reader. Add another one first. |
-| `vault wrapped keys not found …` | There are no readers in the file, maybe after a merge. Get an older version from Git. |
-| `invalid ciphertext format` | Something in the vault is damaged, maybe after a merge. Get an older version from Git. |
+| `the vault has no readers …` | Maybe they got lost in a merge. Get an older version from Git. |
+| `the encrypted text is damaged` | Something in the vault is not as SLV has written it, maybe after a merge. Get an older version from Git. |
 | `the vault is in no Git repository …` | SLV reads the [history](#see-what-has-changed) from Git, so commit the vault first. |
 | `there is no commit … in this repository` | Look for the ID with `slv vault history`. If the repository was cloned without its past, get that first. |
-| `item … not found at …, which has removed it …` | The value is in the commit before. The message says how to write that. |
-| `your environment can't read the vault as it was at …` | It was no reader at that time, and the vault has had another key since then. Ask somebody who could read it. |
+| `there is no secret … in the vault of …` | If this commit has removed it, the value is in the one before. The message says how to write that. |
+| `this environment can't read the vault as it was at …` | It was no reader at that time, and the vault has had another key since then. Ask somebody who could read it. |
 | `… is not owned by current user …` | The repository belongs to somebody else, so Git and SLV don't trust it. If you do, use the command in the message. |
-| `unsupported cryptography version` | A newer version of SLV has written this. Update yours. |
-| `… can't be the name of an item …` | A name can have letters, digits, `_`, `-` and `.`. If you import a file, change the name there. |
-| `the name … already exists`, `the vault has a newer value of …` | The vault has this secret, and SLV couldn't ask whether to replace it. Add `--force` if you want that. |
+| `a newer version of SLV has made this` (`unsupported cryptography version`) | Update yours. |
+| `… can't be the name of a secret …` | A name can have letters, digits, `_`, `-` and `.`. If you import a file, change the name there. |
+| `… is already in …` (`the name … already exists`), `… has a newer value of …` | The vault has this secret, and SLV couldn't ask whether to replace it. Add `--force` if you want that. |
 | `…, because nobody has confirmed it` | The command asks a question first, and there was no terminal for the answer. Run it in one. |
-| `invalid import data format …` | The file has more than one level, or a line that is not a name with a value. The end of the message says where. |
-| `please provide --name …` | This file moves into the vault as a whole, so it needs a name: `-n`. |
+| `only YAML, JSON or .env with a text for every name can be imported …` (`invalid import data format`) | The file has more than one level, or a line that is not a name with a value. The end of the message says where. |
+| `a file that is neither JSON nor YAML becomes one secret, which needs a name` | Give it one with `-n`. |
 | `the value of … has a zero byte in it …` | No environment variable can have that. Store it as Base64, or in a vault of its own. |
-| `active profile not set` | Create a profile, or choose one with `slv profile activate`. |
-| `profile (…) does not support adding environments` | It is read-only, or on a web server. |
-| `error deleting active profile` | Activate another profile first. |
+| `there is no active profile` (`active profile not set`) | Create a profile, or choose one with `slv profile activate`. |
+| `the profile … can only be read` | It is on a web server, or somebody has added it with `--read-only`. |
+| `the active profile can't be removed` | Activate another profile first. |
 | `invalid git URL: …` | The address must end with `.git`. |
 | `reference 'refs/heads/…' not found` | The repository is empty. Add a first commit, then create the profile again. |
-| `root environment exists already` | A profile has only one. Change it in `environments.yaml`. |
+| `the profile has a root environment already` | There can only be one. Change it in `environments.yaml`. |
 | `the root environment can't be read: …` | The profile is damaged, so SLV doesn't know who else has to get access. Repair `environments.yaml` in the repository, or activate another profile. |
 | `others on the way could read the credentials …` | The address starts with `http://`. Use `https://`, or add `--allow-http` if that is no problem in your network. |
-| `failed to read environments.yaml from …` | The server has answered with something else. If it wants you to sign in, pass a header with `--auth-header`. |
+| `failed to read environments.yaml from …`, `the server has answered with 403 …` | The server has answered with something else. If it wants you to sign in, pass a header with `--auth-header`. |
 | `… is a link that leads out of the repository` | Somebody has put a link in place of a file in the profile. It could lead to any file on your computer, so SLV doesn't follow it. Find out who has changed the repository. |
-| `… timed out` | The server doesn't answer. Check the address and your network. |
+| `… can't be reached: …`, `… timed out` | The server doesn't answer. Check the address and your network. |
 | `SSH agent not available: …` | Start an SSH agent, or pass a key with `--ssh-key`. |
 | `please configure AWS access: …` | The machine has no valid credentials for AWS, or its role may not use the key. The end of the message says what AWS has answered. |
 | `there are no credentials for Google Cloud …` | SLV has found none in the [usual places](#a-machine-with-a-cloud-key). |
 | `… no root certificates …`, `… UnknownIssuer` | The system doesn't know whom to trust. Install the package `ca-certificates`, or copy the certificates [from the SLV image](#containers). |
-| `invalid AWS KMS ARN` | Use the ARN of a key, not of an alias. |
+| `this is not the ARN of a key in AWS KMS` | Maybe it is that of an alias. Use the ARN of the key itself. |
 | `invalid Azure Key Vault URL: …` | The address must be `https://<name>.vault.azure.net/`, with the slash. |
 | `… needs a terminal, because it asks there …` | `slv web` lets no browser in without you. Start it in a terminal, not in the background or from a script. |
 | `port … can't be used: …` | Another program uses it. Choose another one behind `--port`, or leave it out. |
 | `SLV has no folder for its files …` | The variable `HOME` is not set. Set it, or `SLV_APP_DATA_DIR`. |
 | `mapping values are not allowed …`, `could not find expected ':'` | SLV 0.26.0 to 0.27.0 wrote a broken `environments.yaml` when a profile had post-quantum keys. Update SLV and [repair the file](#repair-a-broken-profile). |
 
-Warnings start with `Warning:` or, in the terminal interface, with `Please note:`. The command goes on:
+Warnings start with `warning:` or, in the terminal interface, with `Please note:`. The command goes on:
 
 | Warning | Reason and remedy |
 |---|---|
@@ -2006,7 +2088,6 @@ Warnings start with `Warning:` or, in the terminal interface, with `Please note:
 | `the profile … comes from … without encryption …` | Its address starts with `http://`, so somebody on the way could change it. Create it again with `https://`. |
 | `older changes are missing …`, `some versions of the vault are missing …` | The repository was cloned without them. The command in the message gets them. |
 | `whoever has lost access may still know what was restored …` | These environments can't read the vault any more, but could read the old value. Better put in [a new one](#change-a-secret). |
-| `there is no format …` | SLV has ignored the option. Use `json`, `yaml` or `envar`. |
 | `deref can't turn … into what it was before …` | A value would mean something else in quotes, see [Keep secrets out of configuration files](#keep-secrets-out-of-configuration-files). Or the file is YAML, but its name doesn't end with `.yaml` or `.yml`. |
 | `the checksum of the download could not be verified` | The install script found no program that can do this, or no checksums in the release. SLV is installed. |
 

@@ -56,6 +56,8 @@ python3 tests/terminal/completion.py target/debug/slv   # all shells that are in
 tests/c-library/run.sh
 ```
 
+On a Mac, the tests with passwords block the keychain for `slv`, because it is the one of whoever runs them.
+
 The files of a release, the install scripts and the chart:
 
 ```bash
@@ -76,6 +78,25 @@ python3 tests/k8s/operator_e2e.py path/to/static/linux/slv
 On macOS, build the Linux binary with `cargo zigbuild --target
 aarch64-unknown-linux-musl -p slv-app`, and add `--slv target/debug/slv` for the
 command that runs on your computer.
+
+## What a command prints
+
+People and scripts read the same commands, so all of them follow these rules. The documentation promises them
+as well, under "Results and messages", "Data for scripts" and "Exit codes".
+
+- Only the result goes to stdout, with `say!`, `print_value` or `print_table`. What was done (`done!`), hints
+  (`note!`), questions, warnings and errors go to stderr. `--quiet` hides the first two.
+- An error is a `Failure`: an exit code, what is wrong, and what to do about it. `slv-core` only knows what is
+  wrong, because others use it too. `failure.rs` in `slv-cli` adds the rest.
+- A command that shows more than one value also has `--format json` and `yaml` (`show.rs`). Such data may get
+  more fields, but none may go away or get another name. A table or a sentence can change at any time.
+- Names and values can come from anybody. The macros write everything that would control the terminal in another
+  way, and `print_value` does so if stdout is a terminal.
+- Sentences are short and name the thing: `Added API_KEY to shop.slv.yaml`. Errors and warnings start with a
+  small letter and have no full stop, because `error:` stands in front of them.
+
+`crates/slv-app/tests/cli.rs` checks the streams, the codes and the data, and `tests/terminal/cli.py` what a
+person sees and answers in a terminal.
 
 ## Website
 
@@ -136,7 +157,7 @@ The demo takes the version from `SLV_ABOUT`, which is the output of `slv version
   only `html` makes elements, and browsers refuse everything else (Trusted Types).
 
 The tests in the crate cover the rules, and all ways around them that we could think of. The others use the
-real program with real browsers. On a Mac, they keep it away from the keychain. They need
+real program with real browsers. They need
 [Playwright](https://playwright.dev/python/):
 
 ```bash

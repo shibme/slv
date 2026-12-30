@@ -73,14 +73,9 @@ impl People {
 
     pub fn name_of(&self, key: &PublicKey) -> String {
         let env = key.owner().and_then(|owner| self.find(&owner));
-        let name = env
-            .map(|env| env.name.clone())
-            .filter(|name| !name.is_empty());
-        let short = || {
-            key.to_slv_string()
-                .map(|key| key.chars().take(20).collect())
-        };
-        name.or_else(|| short().ok()).unwrap_or_default()
+        let name = env.map(|env| env.name.clone());
+        let name = name.filter(|name| !name.is_empty());
+        name.unwrap_or_else(|| key.short())
     }
 
     /// A reader of a vault. The same environment can be there with two keys.
@@ -441,24 +436,26 @@ fn confirm_replacement(shared: &Shared) -> Result<(), Failure> {
 
 fn ask_new_password(shared: &Shared, name: &str) -> Option<Vec<u8>> {
     let policy = PasswordPolicy::default();
-    let mut hint = String::new();
+    let mut problem = String::new();
     loop {
         let first = shared.ask(Question::Secret {
             text: format!("New password for {name}"),
-            hint,
+            details: format!("It needs {}.", policy.rules()),
+            problem,
         })?;
-        if let Err(rules) = policy.validate(&String::from_utf8_lossy(&first)) {
-            hint = rules;
+        if let Err(reason) = policy.validate(&String::from_utf8_lossy(&first)) {
+            problem = format!("Try again: {reason}.");
             continue;
         }
         let second = shared.ask(Question::Secret {
             text: "The same password again".to_string(),
-            hint: String::new(),
+            details: String::new(),
+            problem: String::new(),
         })?;
         if first == second {
             return Some(first);
         }
-        hint = "The two were not the same. Once more, please.".to_string();
+        problem = "Try again: the two were not the same.".to_string();
     }
 }
 
@@ -489,8 +486,9 @@ pub fn register(shared: &Shared, Definition { definition, .. }: Definition) -> O
     if env.binding.is_empty() {
         let question = Question::Secret {
             text: format!("Secret binding of {}", env.name),
-            hint: "It begins with SLV_ESB_. You got it when the environment was created."
+            details: "It begins with SLV_ESB_. You got it when the environment was created."
                 .to_string(),
+            problem: String::new(),
         };
         let binding = shared.ask(question).ok_or_else(Failure::declined)?;
         env.binding = String::from_utf8_lossy(&binding).trim().to_string();
@@ -514,9 +512,9 @@ pub fn open_environment(shared: &Shared) {
     let name = Environment::get_self()
         .map(|env| env.name)
         .unwrap_or_default();
-    let mut hint = String::new();
+    let mut problem = String::new();
     let access = loop {
-        shared.asker.begin(&name, &hint);
+        shared.asker.begin(&name, &problem);
         let wrong = ProviderError::InvalidPassword.to_string();
         match session::get_secret_key() {
             Ok(key) => {
@@ -535,7 +533,7 @@ pub fn open_environment(shared: &Shared) {
             }
             // It wasn't one from the keychain, so the user can try again.
             Err(error) if error.to_string() == wrong && shared.asker.was_asked() => {
-                hint = "That wasn't the password. Try again.".to_string();
+                problem = "That wasn't the password. Try again.".to_string();
             }
             Err(error) => {
                 break Access {
@@ -552,7 +550,7 @@ pub fn open_environment(shared: &Shared) {
 pub struct InTerminal {
     terminal: Handle,
     name: Mutex<String>,
-    hint: Mutex<String>,
+    problem: Mutex<String>,
     was_asked: AtomicBool,
     was_declined: AtomicBool,
 }
@@ -562,15 +560,15 @@ impl InTerminal {
         Arc::new(Self {
             terminal,
             name: Mutex::default(),
-            hint: Mutex::default(),
+            problem: Mutex::default(),
             was_asked: AtomicBool::new(false),
             was_declined: AtomicBool::new(false),
         })
     }
 
-    fn begin(&self, name: &str, hint: &str) {
+    fn begin(&self, name: &str, problem: &str) {
         *self.name.lock().expect("name lock") = name.to_string();
-        *self.hint.lock().expect("hint lock") = hint.to_string();
+        *self.problem.lock().expect("problem lock") = problem.to_string();
         self.was_asked.store(false, Ordering::SeqCst);
         self.was_declined.store(false, Ordering::SeqCst);
     }
@@ -587,18 +585,18 @@ impl InTerminal {
 impl Asker for InTerminal {
     fn hidden(&self, _: &str) -> Option<Vec<u8>> {
         let name = self.name.lock().expect("name lock").clone();
-        let hint = self.hint.lock().expect("hint lock").clone();
         let text = match name.is_empty() {
             true => "Password of your environment".to_string(),
             false => format!("Password of your environment {name}"),
         };
-        let hint = match hint.is_empty() {
-            true => "With Esc, SLV goes on without your key. You can add secrets then, but not read any."
+        let question = Question::Secret {
+            text,
+            details: "With Esc, SLV goes on without your key. You can add secrets then, but not read any."
                 .to_string(),
-            false => hint,
+            problem: self.problem.lock().expect("problem lock").clone(),
         };
         self.was_asked.store(true, Ordering::SeqCst);
-        let answer = self.terminal.ask(Question::Secret { text, hint });
+        let answer = self.terminal.ask(question);
         self.was_declined.store(answer.is_none(), Ordering::SeqCst);
         answer
     }

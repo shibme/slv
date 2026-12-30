@@ -9,8 +9,7 @@
 //! as they are, and `__completeNoDesc` is the same without descriptions.
 
 use crate::Cli;
-use crate::output::one_line;
-use chrono::Local;
+use crate::output::{date, one_line};
 use clap::{Arg, ArgAction, Command, CommandFactory, ValueEnum, ValueHint};
 use slv_core::helpers;
 use slv_core::history::{Entry, Event, ItemChangeKind, VaultRepository};
@@ -221,7 +220,7 @@ impl<'a> Line<'a> {
 
     /// The options that can come next. As long as some are missing that the command can't do
     /// without, only those. If nobody has typed a `-` yet, those with a single letter would only be
-    /// in the way, and so would `--help`.
+    /// in the way, and so would those that every command has.
     fn next_options(&self, has_dash: bool) -> Vec<Suggestion> {
         let mut options: Vec<&Arg> = self.command().get_arguments().collect();
         options.retain(|option| {
@@ -230,11 +229,12 @@ impl<'a> Line<'a> {
                 .iter()
                 .any(|(o, _)| o.get_id() == option.get_id());
             let is_repeatable = matches!(option.get_action(), ArgAction::Append);
-            let is_help = option.get_id() == "help";
+            // Every command has these.
+            let is_common = matches!(option.get_id().as_str(), "help" | "quiet");
             !option.is_positional()
                 && !option.is_hide_set()
                 && (!is_used || is_repeatable)
-                && (has_dash || !is_help)
+                && (has_dash || !is_common)
         });
         if options.iter().any(|option| self.is_missing(option)) {
             options.retain(|option| self.is_missing(option));
@@ -443,7 +443,7 @@ fn describe(entry: &Entry) -> String {
     let Some(commit) = &entry.commit else {
         return "not committed yet".to_string();
     };
-    let date = commit.date.with_timezone(&Local).format("%d-%b-%Y %H:%M");
+    let date = date(&commit.date);
     format!("{date}, {}: {}", commit.author, commit.title())
 }
 

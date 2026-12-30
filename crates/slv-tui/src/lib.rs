@@ -21,7 +21,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
 };
-use std::io::stdout;
+use std::io::{IsTerminal, stdout};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -29,9 +29,13 @@ use std::time::Duration;
 use support::mark_pasted_text;
 
 pub fn run() -> anyhow::Result<()> {
-    let mut app = App::new();
-    enable_raw_mode()?;
+    let needs_terminal = || anyhow::anyhow!("`slv tui` needs a terminal");
     let mut out = stdout();
+    if !out.is_terminal() {
+        return Err(needs_terminal());
+    }
+    let mut app = App::new();
+    enable_raw_mode().map_err(|_| needs_terminal())?;
     execute!(
         out,
         EnterAlternateScreen,

@@ -7,6 +7,7 @@ use crate::crypto::{self, SecretKey};
 use crate::environments::{Environment, EnvironmentError};
 use crate::input;
 use crate::keystore;
+use crate::notices;
 use regex::Regex;
 use rsa::PublicKey as RsaPublicKey;
 use rsa::pkcs8::DecodePublicKey;
@@ -49,29 +50,27 @@ const AZURE_KEY_VERSION_PATTERN: &str = r"^[A-Za-z0-9]*$";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ProviderError {
-    #[error("invalid environment secret binding format")]
+    #[error("this is not a secret binding, or only a part of one")]
     InvalidBindingFormat,
-    #[error("environment secret binding unspecified")]
+    #[error("there is no secret binding")]
     BindingUnspecified,
-    #[error("invalid RSA public key")]
+    #[error("this is not an RSA public key")]
     InvalidRsaPublicKey,
-    #[error("invalid sealed secret key from provider binding")]
+    #[error("the secret binding is damaged")]
     InvalidSealedSecretKeyRef,
-    #[error("invalid AWS KMS ARN")]
+    #[error("this is not the ARN of a key in AWS KMS")]
     InvalidAwsArn,
-    #[error("invalid AWS KMS algorithm")]
+    #[error("the key in AWS KMS has a type that SLV can't use")]
     InvalidAwsAlgorithm,
     #[error("please configure AWS access: {0}")]
     AwsConfiguration(String),
-    #[error("invalid Cloud KMS resource name")]
+    #[error("this is not the resource name of a key in Google Cloud KMS")]
     InvalidGcpResourceName,
-    #[error("invalid Cloud KMS algorithm")]
+    #[error("the key in Google Cloud KMS has a type that SLV can't use")]
     InvalidGcpAlgorithm,
-    #[error(
-        "password not set: please set password through the environment variable or use the interactive terminal to enter the password"
-    )]
+    #[error("the environment is locked with a password, and nobody is there to type it")]
     PasswordNotSet,
-    #[error("invalid password")]
+    #[error("the password is wrong")]
     InvalidPassword,
     #[error("{0}")]
     Message(String),
@@ -306,10 +305,9 @@ fn sealed_key(reference: &BTreeMap<String, Vec<u8>>) -> Result<&Vec<u8>, Provide
 }
 
 fn open_sealed_key(sealed: &[u8], password: &[u8]) -> Result<Vec<u8>, ProviderError> {
-    let xipher_key = xipher::SecretKey::new_for_password(password)
-        .map_err(|e| ProviderError::Message(e.to_string()))?;
-    xipher_key
-        .decrypt(sealed)
+    // An empty password can't be a key, so it is as wrong as any other that doesn't fit.
+    let key = xipher::SecretKey::new_for_password(password);
+    key.and_then(|key| key.decrypt(sealed))
         .map_err(|_| ProviderError::InvalidPassword)
 }
 
@@ -318,41 +316,58 @@ fn unbind_with_password_ref(
     password_override: Option<&str>,
 ) -> Result<Vec<u8>, ProviderError> {
     let sealed = sealed_key(reference)?;
-    let mut password: Option<Vec<u8>> = None;
-    let mut set_password_to_keystore = false;
-    if let Some(password_str) = password_override {
-        password = Some(password_str.as_bytes().to_vec());
-    } else if let Ok(password_str) = std::env::var(ENVAR_SLV_ENV_SECRET_PASSWORD)
-        && !password_str.is_empty()
-    {
-        password = Some(password_str.into_bytes());
-    }
-    if password.is_none() && input::is_interactive() {
-        match keystore::get(sealed, false) {
-            Ok(cached) => password = Some(cached),
-            Err(err) if err == keystore::ERR_NOT_FOUND => set_password_to_keystore = true,
-            Err(_) => {}
-        }
-        if password.is_none() {
-            password =
-                Some(input::get_hidden_input("Enter Password: ").map_err(ProviderError::Message)?);
-        }
-    }
-    let Some(password) = password else {
-        return Err(ProviderError::PasswordNotSet);
+    let given = match password_override {
+        Some(password) => Some(password.to_string()),
+        None => std::env::var(ENVAR_SLV_ENV_SECRET_PASSWORD)
+            .ok()
+            .filter(|password| !password.is_empty()),
     };
-    let secret_key_bytes = open_sealed_key(sealed, &password)?;
-    if set_password_to_keystore {
-        let confirm =
-            input::get_confirmation("Do you want to save the password locally? (y/n): ", "y")
-                .unwrap_or(false);
-        if confirm {
-            keystore::put(sealed, &password, false).map_err(|e| {
-                ProviderError::Message(format!("failed to save password to keystore: {e}"))
-            })?;
-        }
+    if let Some(password) = given {
+        return open_sealed_key(sealed, password.as_bytes());
+    }
+    if !input::is_interactive() {
+        return Err(ProviderError::PasswordNotSet);
+    }
+    let saved = keystore::get(sealed, false);
+    if let Ok(password) = saved {
+        return open_sealed_key(sealed, &password);
+    }
+    let (password, secret_key_bytes) = ask_until_open(sealed)?;
+    // Any other error means that this system has no keychain that works.
+    if saved.is_err_and(|error| error == keystore::ERR_NOT_FOUND) {
+        offer_to_save(sealed, &password);
     }
     Ok(secret_key_bytes)
+}
+
+/// The password that somebody types, and the key that it opens.
+fn ask_until_open(sealed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ProviderError> {
+    const ATTEMPTS: usize = 3;
+    let mut attempt = 1;
+    loop {
+        let password = input::get_hidden_input("Password of your environment: ");
+        let password = password.map_err(ProviderError::Message)?;
+        match open_sealed_key(sealed, &password) {
+            Ok(secret_key_bytes) => return Ok((password, secret_key_bytes)),
+            Err(ProviderError::InvalidPassword)
+                if attempt < ATTEMPTS && input::asks_in_terminal() =>
+            {
+                eprintln!("That wasn't the password. Try again.");
+                attempt += 1;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Without the keychain, SLV asks again the next time. That is no reason to stop now.
+fn offer_to_save(sealed: &[u8], password: &[u8]) {
+    let question = "Remember this password in the keychain of this system?";
+    if input::confirm(question).unwrap_or(false)
+        && let Err(error) = keystore::put(sealed, password, false)
+    {
+        notices::add(format!("the password was not saved: {error}"));
+    }
 }
 
 fn bind_offline_rsa(
@@ -636,7 +651,7 @@ pub fn save_password(binding: &str, password: &[u8]) -> Result<(), ProviderError
     let binding = SecretBinding::from_string(binding)?;
     let sealed = sealed_key(&binding.reference)?;
     keystore::put(sealed, password, false)
-        .map_err(|e| ProviderError::Message(format!("failed to save password to keystore: {e}")))
+        .map_err(|e| ProviderError::Message(format!("the password was not saved: {e}")))
 }
 
 /// What everybody may know about an environment. A binding to a key service is part of it, because

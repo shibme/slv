@@ -53,4 +53,4 @@ export function shell(code: string): string {
 }
 
 /** Everything that SLV encrypts gets a look of its own. */
-export const markCiphers = (markup: string): string => markup.replace(/SLV_(?:EPK|ESK|ESB|EDS|VPK|EWK|VSS)_[A-Z0-9]*(?:\.{3}|…)?/g, '<span class="cipher">$&</span>');
+export const markCiphers = (markup: string): string => markup.replace(/SLV_(?:EPK|ESK|ESB|EDS|VPK|EWK|VSS)_[A-Z0-9]*(?:\.{3}|…[A-Z0-9]*)?/g, '<span class="cipher">$&</span>');

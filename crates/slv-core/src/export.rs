@@ -5,7 +5,7 @@ use crate::history::{self, Change, Event, ItemChangeKind, Names, Setting};
 use crate::vaults::{Vault, VaultError, VaultItem};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
-use chrono::{DateTime, Local, SecondsFormat, Utc};
+use chrono::{DateTime, Local, SecondsFormat, TimeZone, Utc};
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,6 +30,12 @@ impl Format {
             _ => return None,
         })
     }
+}
+
+/// A point in time as scripts read it, such as `2026-12-30T10:12:00+01:00`.
+pub fn timestamp<Zone: TimeZone>(time: DateTime<Zone>) -> String {
+    let time = time.with_timezone(&Local);
+    time.to_rfc3339_opts(SecondsFormat::Secs, true)
 }
 
 pub struct Entry {
@@ -99,12 +105,10 @@ pub fn export(format: Format, entries: &[Entry], with_details: bool) -> Result<V
             Err(_) => String::from_utf8_lossy(&entry.value).into_owned(),
         };
         let shown = if with_details {
-            let time = entry.encrypted_at.map(|time| time.with_timezone(&Local));
-            let time = time.map(|time| time.to_rfc3339_opts(SecondsFormat::Secs, true));
             Shown::Details(Details {
                 value,
                 is_plaintext: entry.is_plaintext,
-                encrypted_at: time.unwrap_or_default(),
+                encrypted_at: entry.encrypted_at.map(timestamp).unwrap_or_default(),
                 hash: entry.hash.clone(),
             })
         } else {
@@ -218,10 +222,7 @@ impl EntryDetails {
             commit: commit.id.clone(),
             author: commit.author.clone(),
             email: commit.email.clone(),
-            date: commit
-                .date
-                .with_timezone(&Local)
-                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            date: timestamp(commit.date),
             message: commit.message.clone(),
         });
         let changes = entry.in_order(names).into_iter();

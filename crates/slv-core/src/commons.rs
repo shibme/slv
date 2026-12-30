@@ -274,6 +274,15 @@ pub(crate) fn describe(error: &dyn std::error::Error) -> String {
     text
 }
 
+/// Only what is at the bottom of an error. What is above only says once more that it didn't work.
+pub(crate) fn root_cause(error: &dyn std::error::Error) -> String {
+    let mut cause = error;
+    while let Some(source) = cause.source() {
+        cause = source;
+    }
+    cause.to_string()
+}
+
 /// Writes a file that belongs to the user. It stays the same file, with its owner, permissions,
 /// links and mounts. If something goes wrong, like a full disk, it gets its old content back.
 pub fn write_in_place(path: impl AsRef<Path>, content: impl AsRef<[u8]>) -> std::io::Result<()> {

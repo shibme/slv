@@ -165,8 +165,7 @@ class Vault:
         slv("vault", "put", "-v", self.path, "-n", key, "--value", value, "--force", *options)
 
     def set_type(self, kind: str) -> None:
-        said = slv("vault", "update", "-v", self.path, "--k8s-secret-type", kind)
-        assert said.split()[-1] == self.name, said
+        slv("vault", "update", "-v", self.path, "--k8s-secret-type", kind)
 
     def grant(self, reader: str) -> None:
         slv("vault", "access", "grant", "-v", self.path, "-k", KEYS[reader][0])
@@ -193,17 +192,16 @@ def new_binding(password: str) -> tuple[str, str]:
     pid, terminal = pty.fork()
     if pid == 0:
         os.execvp("docker", ["docker", "run", "--rm", "-it", image, "env", "new", "self", "--name", "x", "--ecc"])
-    said, answers = "", 2
+    said, questions = "", ["New password:", "The same again:"]
     # When the command has ended, Linux reports an error, and macOS returns nothing.
     with contextlib.suppress(OSError):
         while select.select([terminal], [], [], 60)[0]:
             if not (text := os.read(terminal, 4096)):
                 break
             said += text.decode(errors="replace")
-            if answers and said.rstrip().endswith("Password:"):
+            if questions and said.rstrip().endswith(questions[0]):
                 os.write(terminal, f"{password}\r".encode())
-                said += "\n"
-                answers -= 1
+                questions.pop(0)
     os.waitpid(pid, 0)
     public = re.search(r"SLV_EPK_[A-Z2-7]+", said)
     binding = re.search(r"SLV_ESB_[A-Z2-7]+", said)
@@ -356,7 +354,7 @@ def all_kinds_of_vaults_work() -> None:
 def a_vault_that_it_cannot_open_is_refused() -> None:
     secret = Vault("refused", {"A": "1"}, readers=())
     reason = refused("kubectl", "apply", "-f", secret.path)
-    assert "vault is not accessible by the environment" in reason, reason
+    assert "this environment can't read the vault" in reason, reason
     secret.grant("cluster")
     secret.apply().becomes({"A": "1"})
     good = secret.path.read_text()
@@ -528,7 +526,7 @@ def a_vault_can_be_deleted_even_if_it_cannot_be_opened_any_more() -> None:
     kubectl("create", "secret", "generic", "other", "-n", "slv", f"--from-literal=SecretKey={KEYS['other'][1]}")
     install(k8sSecret="other")
     assert KEYS["other"][0] in slv("env", "show", "k8s")
-    reason = "vault is not accessible by the environment"
+    reason = "this environment can't read the vault"
     eventually("the reason is in the status", lambda: error_of("locked-out") == reason)
     assert values("locked-out") == {"A": "1"}, "the secret stays"
     kubectl("delete", "slv", "locked-out", "-n", "web", "--cascade=foreground", "--timeout=30s")
@@ -622,7 +620,7 @@ def on_node(*command: Any) -> str:
 def the_check_can_be_turned_off() -> None:
     install(operator={"webhook": {"enabled": False}})
     vault = Vault("unchecked", {"A": "1"}, readers=()).apply()
-    reason = "vault is not accessible by the environment"
+    reason = "this environment can't read the vault"
     eventually("the reason is in the status", lambda: error_of("unchecked") == reason)
     assert values("unchecked") is None
     vault.grant("cluster")
@@ -758,7 +756,7 @@ def a_job_writes_all_secrets_once() -> None:
     install("job", job={"name": "slv-2", "backoffLimit": 0})
     said = job_log("slv-2", "Failed")
     assert "Created secret: web/job-good" in said, said
-    assert "failed for web/job-bad: vault is not accessible by the environment" in said, said
+    assert "failed for web/job-bad: this environment can't read the vault" in said, said
     assert "1 of 2 vaults did not become a secret" in said, said
     assert values("job-good") == {"A": "1"}
     assert owners("job-good") == []

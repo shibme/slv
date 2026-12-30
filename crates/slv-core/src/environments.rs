@@ -17,25 +17,25 @@ pub const SELF_ENV_FILE_NAME: &str = ".self";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum EnvironmentError {
-    #[error("invalid environment definition string")]
+    #[error("this is not the definition of an environment, which starts with SLV_EDS_")]
     InvalidEnvDef,
-    #[error("invalid environment type")]
+    #[error("there is no such type of environment")]
     InvalidEnvironmentType,
-    #[error("environment public key not found")]
+    #[error("the environment has no public key")]
     PublicKeyNotFound,
-    #[error("manifest path exists already")]
+    #[error("the list of environments exists already")]
     ManifestPathExistsAlready,
-    #[error("manifest not found")]
+    #[error("there is no list of environments")]
     ManifestNotFound,
-    #[error("error in writing manifest")]
+    #[error("the list of environments can't be written")]
     WritingManifest,
-    #[error("root environment exists already")]
+    #[error("the profile has a root environment already")]
     RootExistsAlready,
-    #[error("error in marking environment as self - env secret binding not found")]
+    #[error("the environment has no secret binding, so it can't be used on this computer")]
     MarkingSelfBindingNotFound,
-    #[error("error in marking environment as self - non user environment")]
+    #[error("only the environment of a person can be used on this computer")]
     MarkingSelfNonUserEnv,
-    #[error("environment not found")]
+    #[error("the environment is not in the profile")]
     EnvNotFound,
     #[error("{0}")]
     Message(String),
@@ -255,7 +255,7 @@ impl EnvManifest {
     pub fn put_env(&mut self, env: Environment) -> Result<(), EnvironmentError> {
         if env.public_key.is_empty() {
             return Err(EnvironmentError::Message(
-                "environment public key not found".to_string(),
+                EnvironmentError::PublicKeyNotFound.to_string(),
             ));
         }
         let env = envproviders::shareable(env);

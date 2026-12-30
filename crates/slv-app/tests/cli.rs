@@ -84,7 +84,7 @@ impl Lab {
         child.wait_with_output().unwrap()
     }
 
-    /// Expects success and returns what was printed.
+    /// Expects success and returns the result.
     #[track_caller]
     fn ok(&self, args: &[&str]) -> String {
         let output = self.run(args);
@@ -92,11 +92,23 @@ impl Lab {
         String::from_utf8(output.stdout).unwrap()
     }
 
-    /// Expects exit code 1 and returns the message.
+    /// Expects success without a result, and returns what SLV says about it.
+    #[track_caller]
+    fn done(&self, args: &[&str]) -> String {
+        self.ends_with(0, args)
+    }
+
     #[track_caller]
     fn fails(&self, args: &[&str]) -> String {
+        self.ends_with(1, args)
+    }
+
+    /// Expects this exit code and no result, and returns the message.
+    #[track_caller]
+    fn ends_with(&self, code: i32, args: &[&str]) -> String {
         let output = self.run(args);
-        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert_eq!(output.status.code(), Some(code), "{args:?}: {output:?}");
+        assert_eq!(output.stdout, b"", "{args:?}: {output:?}");
         String::from_utf8(output.stderr).unwrap()
     }
 
@@ -150,6 +162,31 @@ impl Drop for Lab {
             let _ = fs::remove_dir_all(&self.dir);
         }
     }
+}
+
+/// How SLV shows a key where nobody needs the whole.
+fn short_key(key: &str) -> String {
+    format!("{}…{}", &key[..12], &key[key.len() - 4..])
+}
+
+/// The cells of a table, which begin in every line where their titles do.
+fn cells(table: &str) -> Vec<Vec<String>> {
+    let titles = table.lines().next().unwrap();
+    let begins = titles.char_indices().filter(|(place, ch)| {
+        let before = titles[..*place].chars().last().unwrap_or(' ');
+        *ch != ' ' && before == ' '
+    });
+    let begins: Vec<usize> = begins.map(|(place, _)| place).collect();
+    let rows = table.lines().map(|line| {
+        let line: Vec<char> = line.chars().collect();
+        let ends = begins.iter().skip(1).copied().chain([usize::MAX]);
+        let cells = begins.iter().zip(ends).map(|(&begin, end)| {
+            let cell = &line[begin.min(line.len())..end.min(line.len())];
+            cell.iter().collect::<String>().trim().to_string()
+        });
+        cells.collect()
+    });
+    rows.collect()
 }
 
 type Requests = Arc<Mutex<Vec<String>>>;
@@ -213,10 +250,10 @@ fn only_profiles_can_be_deleted_as_profiles() {
         "",
         "unknown",
     ] {
-        let message = lab.fails(&["profile", "rm", "--name", name]);
-        assert_eq!(message, "profile not found\n", "{name}");
-        let message = lab.fails(&["profile", "activate", "--name", name]);
-        assert!(message.contains("not found"), "{name}: {message}");
+        for command in ["rm", "activate"] {
+            let message = lab.ends_with(3, &["profile", command, "--name", name]);
+            assert!(message.starts_with("error: there is no "), "{message}");
+        }
     }
     assert!(victim.join("file").exists());
     assert!(lab.dir.join("app/profiles").exists());
@@ -253,7 +290,10 @@ fn the_name_of_a_profile_is_one_part_of_a_path() {
     for name in ["team", "my team", "a.b-c_d", "Équipe"] {
         assert!(create(name).status.success(), "{name}");
         let message = String::from_utf8_lossy(&create(name).stderr).into_owned();
-        assert!(message.contains("exists already"), "{message}");
+        assert_eq!(
+            message,
+            format!("error: there is a profile {name} already\n")
+        );
     }
     assert_eq!(
         lab.ok(&["profile", "list"]),
@@ -296,7 +336,10 @@ fn a_profile_can_be_used_without_its_server() {
     let (answer, url) = changing_answer();
     let create = ["profile", "new", "http", "--name", "team", "--url", &url];
     let message = lab.fails(&create);
-    assert!(message.contains("unexpected status code: 503"), "{message}");
+    assert!(
+        message.contains("the server has answered with 503"),
+        "{message}"
+    );
     *answer.lock().unwrap() = manifest;
     lab.ok(&[&create[..], &["--sync-interval", "0s"]].concat());
     let readers = |vault: &str| lab.read(vault).matches("SLV_EWK_").count();
@@ -312,7 +355,7 @@ fn a_profile_can_be_used_without_its_server() {
         let found = String::from_utf8(output.stdout).unwrap();
         assert!(found.contains("bob") && !found.contains("html"), "{found}");
         let message = String::from_utf8(output.stderr).unwrap();
-        assert_eq!(message.matches("Warning:").count(), 1, "{message}");
+        assert_eq!(message.matches("warning:").count(), 1, "{message}");
         assert!(
             message.contains("the profile team can't be updated, so its copy from 2"),
             "{message}"
@@ -326,7 +369,7 @@ fn a_profile_can_be_used_without_its_server() {
 
         // Whoever wants to have the latest state has to know that there is none.
         let message = lab.fails(&["profile", "sync"]);
-        assert!(!message.contains("Warning:"), "{message}");
+        assert!(!message.contains("warning:"), "{message}");
     }
 
     // Nobody can say who the root environment is, so there is no vault without it.
@@ -366,7 +409,7 @@ fn a_profile_that_is_being_made_is_left_alone() {
     assert!(folder.exists(), "another process has removed the folder");
     // Somebody else can't take the same name in the meantime.
     let message = lab.fails(&args);
-    assert!(message.contains("exists already"), "{message}");
+    assert!(message.contains("a profile slow already"), "{message}");
     go_on.store(true, Ordering::Relaxed);
     assert!(creation.wait().unwrap().success());
     assert_eq!(lab.ok(&["profile", "list"]), "slow\n");
@@ -401,7 +444,7 @@ fn a_vault_with_plain_values_in_its_metadata_is_reported_until_it_is_changed() {
     let get = with(&["vault", "get", "-n", "A"]);
     let output = lab.run(&get);
     let message = String::from_utf8(output.stderr).unwrap();
-    assert!(message.starts_with("Warning: v.slv.yaml contains the values of a Kubernetes secret"));
+    assert!(message.starts_with("warning: v.slv.yaml contains the values of a Kubernetes secret"));
     assert_eq!(output.stdout, b"1\n");
     lab.ok(&with(&["vault", "update"]));
     assert!(!lab.read("v.slv.yaml").contains("last-applied"));
@@ -494,7 +537,7 @@ fn options_can_be_written_in_every_way_that_worked_before() {
     }
 
     let text = lab.ok(&[&service[..], &["--tags", "a,b", "-t", " c ,", "--ecc"]].concat());
-    assert!(text.contains("Tags:        [a b c]\n"), "{text}");
+    assert!(text.contains("Tags:            a, b, c\n"), "{text}");
 
     lab.ok(&["vault", "new", "-v", "v.slv.yaml", "-k", &keys]);
     let accessors = lab.ok(&["vault", "-v", "v.slv.yaml"]);
@@ -570,11 +613,8 @@ fn options_can_be_written_in_every_way_that_worked_before() {
             "x",
         ]);
     }
-    let message = lab.ok(&["vault", "rm", "-v", "v.slv.yaml", "-n", "A,B"]);
-    assert_eq!(
-        message,
-        "Successfully deleted secrets [A B] from vault v.slv.yaml\n"
-    );
+    let message = lab.done(&["vault", "rm", "-v", "v.slv.yaml", "-n", "A,B"]);
+    assert_eq!(message, "Removed A and B from v.slv.yaml\n");
     assert_eq!(
         lab.ok(&["vault", "get", "-v", "v.slv.yaml", "--format", "envar"]),
         "C=\"x\"\n"
@@ -591,7 +631,7 @@ fn options_can_be_written_in_every_way_that_worked_before() {
         "false",
         "--force=true",
     ];
-    assert!(lab.ok(&run).contains("\n-q false --force=true\n"));
+    assert_eq!(lab.ok(&run), "-q false --force=true\n");
 
     // In front of the command, they are for SLV, also without a space.
     for options in [
@@ -602,11 +642,11 @@ fn options_can_be_written_in_every_way_that_worked_before() {
         &["-v", "v.slv.yaml", "--", "echo", "-v=x", "-cy"],
     ] {
         let output = lab.ok(&[&["vault", "run"], options].concat());
-        assert!(output.contains("\n-v=x -cy\n"), "{options:?}: {output}");
+        assert_eq!(output, "-v=x -cy\n", "{options:?}");
     }
-    let message = lab.fails(&["vault", "run", "-v", "v.slv.yaml", "--quiet", "echo"]);
+    let message = lab.ends_with(2, &["vault", "run", "-v", "v.slv.yaml", "--nope", "echo"]);
     assert!(
-        message.contains("unexpected argument '--quiet'"),
+        message.contains("unexpected argument '--nope'"),
         "{message}"
     );
 
@@ -615,7 +655,7 @@ fn options_can_be_written_in_every_way_that_worked_before() {
         help.contains("--force  ") && !help.contains("--force["),
         "{help}"
     );
-    let message = lab.fails(&["vault", "put", "-v", "v.slv.yaml", "--force=maybe"]);
+    let message = lab.ends_with(2, &["vault", "put", "-v", "v.slv.yaml", "--force=maybe"]);
     assert!(message.contains("use true or false"), "{message}");
 }
 
@@ -673,7 +713,7 @@ fn values_are_printed_as_they_are() {
     let (values, warning) = get(&["--format", "env", "--with-metadata"]);
     assert_eq!(values, expected);
     assert!(
-        warning.starts_with("Warning: --with-metadata only"),
+        warning.starts_with("warning: --with-metadata only"),
         "{warning}"
     );
     let json = |args: &[&str]| get(&[&["-n", "TEXT", "--format"], args].concat()).0;
@@ -721,15 +761,17 @@ fn values_are_printed_as_they_are() {
     let time = items["TEXT"]["encryptedAt"].as_str().unwrap();
     assert!(cfg!(windows) || time.ends_with('Z'), "{time}");
 
-    // An unknown format has always been ignored.
-    let (value, warning) = get(&["-n", "TEXT", "--format", "bogus"]);
-    assert_eq!(value, "p\u{e4}ss\n".as_bytes());
-    assert!(
-        warning.starts_with("Warning: there is no format \"bogus\""),
-        "{warning}"
+    assert_eq!(
+        get(&["-n", "TEXT", "--format", ""]).0,
+        "p\u{e4}ss\n".as_bytes()
     );
-    let message = lab.fails(&["vault", "get", "-v", "v.slv.yaml", "-n", "NOPE"]);
-    assert_eq!(message, "item NOPE not found\n");
+    let args = ["vault", "get", "-v", "v.slv.yaml", "--format", "bogus"];
+    assert_eq!(
+        lab.ends_with(2, &args),
+        "error: there is no format \"bogus\"\n  Use json, yaml or envar.\n"
+    );
+    let message = lab.ends_with(3, &["vault", "get", "-v", "v.slv.yaml", "-n", "NOPE"]);
+    assert_eq!(message, "error: there is no secret NOPE in v.slv.yaml\n");
 }
 
 #[test]
@@ -751,19 +793,13 @@ fn nobody_can_control_the_terminal_with_a_name_or_a_value() {
         .lines()
         .filter(|line| line.contains("one") || line.contains("two"))
         .collect();
-    assert!(
-        lines[0].starts_with("\u{2502} PEM  \u{2502} one "),
-        "{table}"
-    );
-    assert!(
-        lines[1].starts_with("\u{2502}      \u{2502} two "),
-        "{table}"
-    );
+    assert!(lines[0].starts_with("PEM    one "), "{table}");
+    assert_eq!(lines[1], "       two", "{table}");
 
     let name = "x\x1b[31m\nPublic Key: FAKE";
     let text = lab.ok(&["env", "new", "service", "direct", "--ecc", "--name", name]);
     assert!(
-        text.contains("Name:        x\\u{1b}[31m\\nPublic Key: FAKE\n"),
+        text.contains("Name:            x\\u{1b}[31m\\nPublic Key: FAKE\n"),
         "{text}"
     );
     let definition = text
@@ -775,7 +811,10 @@ fn nobody_can_control_the_terminal_with_a_name_or_a_value() {
         !shown.contains('\x1b') && !shown.contains("\nPublic Key: FAKE"),
         "{shown}"
     );
-    let message = lab.fails(&["vault", "get", "-v", "\x1b[2J.slv.yaml", "-n", "\x1b[2J"]);
+    let message = lab.ends_with(
+        3,
+        &["vault", "get", "-v", "\x1b[2J.slv.yaml", "-n", "\x1b[2J"],
+    );
     assert!(!message.contains('\x1b'), "{message}");
 
     // Only a script can have a reason to want colors without a terminal.
@@ -785,6 +824,357 @@ fn nobody_can_control_the_terminal_with_a_name_or_a_value() {
         String::from_utf8(colored)
             .unwrap()
             .contains("\x1b[1mNAME\x1b[0m")
+    );
+}
+
+/// A script gets the result from stdout, and nothing else.
+#[test]
+fn only_results_go_to_stdout() {
+    let lab = Lab::new("streams");
+    lab.done(&["vault", "new", "-v", "v.slv.yaml", "-k", &lab.public_key]);
+    let vault = |args: &[&'static str]| [&["vault", "-v", "v.slv.yaml"], args].concat();
+    lab.write(".env", "B=1\nC=2\n");
+    lab.write("empty.env", "\n");
+    for (args, message) in [
+        (
+            &["put", "-n", "A", "--value", "1"][..],
+            "Added A to v.slv.yaml\n",
+        ),
+        (
+            &["put", "-n", "A", "--value", "2", "--force"],
+            "Replaced A in v.slv.yaml\n",
+        ),
+        (
+            &["put", "--file", ".env"],
+            "Imported 2 secrets from .env into v.slv.yaml\n",
+        ),
+        (
+            &["put", "--file", "empty.env"],
+            "There is nothing to import from empty.env.\n",
+        ),
+        (&["update", "--name", "shop"], "Updated v.slv.yaml\n"),
+        (&["update"], "There was nothing to change in v.slv.yaml.\n"),
+        // Whoever only wants to hear about problems doesn't even get this.
+        (
+            &["put", "-n", "A", "--value", "3", "--force", "--quiet"],
+            "",
+        ),
+        (&["rm", "-n", "B", "--quiet"], ""),
+    ] {
+        assert_eq!(lab.done(&vault(args)), message, "{args:?}");
+    }
+
+    // Nothing changes as long as something is wrong, and that is never quiet.
+    let before = lab.read("v.slv.yaml");
+    let message = lab.fails(&vault(&["put", "--file", ".env", "--quiet"]));
+    assert_eq!(
+        message,
+        "error: C is already in v.slv.yaml\n  Add --force to replace what is there.\n"
+    );
+    let message = lab.fails(&vault(&["put", "-n", "A", "--value", "4"]));
+    assert_eq!(
+        message,
+        "error: A is already in v.slv.yaml\n  Add --force to replace it.\n"
+    );
+    let message = lab.ends_with(3, &vault(&["rm", "-n", "A", "-n", "B", "--quiet"]));
+    assert_eq!(
+        message,
+        "error: there is no secret B in v.slv.yaml\n  So nothing was removed.\n"
+    );
+    assert_eq!(lab.read("v.slv.yaml"), before);
+    assert_eq!(lab.ok(&vault(&["get", "-n", "A", "--quiet"])), "3\n");
+
+    // Nobody is there who could answer, but a script can do it.
+    let put = vault(&["put", "-n", "A", "--value", "5"]);
+    assert!(lab.run_with_input(&put, b"yes\n").status.success());
+    assert_eq!(lab.run_with_input(&put, b"no\n").status.code(), Some(1));
+    assert_eq!(lab.ok(&vault(&["get", "-n", "A"])), "5\n");
+}
+
+#[test]
+fn an_empty_list_is_no_problem() {
+    let lab = Lab::new("empty-lists");
+    for (args, message) in [
+        (
+            &["vault", "list"][..],
+            "There are no vaults in this folder. With -r, SLV also looks below.\n",
+        ),
+        (
+            &["vault", "list", "-r", "-d", "."],
+            "There are no vaults in . and below.\n",
+        ),
+        (
+            &["profile", "list"],
+            "There are no profiles yet. Add one with `slv profile new`.\n",
+        ),
+    ] {
+        assert_eq!(lab.done(args), message);
+        assert_eq!(lab.ok(&[args, &["--format", "json"]].concat()), "[]\n");
+    }
+    let (url, _) = serve(answer_with("environments: {}\n"));
+    lab.done(&["profile", "new", "http", "--name", "team", "--url", &url]);
+    let message = lab.done(&["env", "ls"]);
+    assert_eq!(message, "The profile team has no environments yet.\n");
+    assert_eq!(lab.ok(&["env", "ls", "--format", "json"]), "[]\n");
+
+    // But whoever wants to give access to somebody has to know that there is nobody.
+    let message = lab.ends_with(3, &["vault", "new", "-v", "v.slv.yaml", "-s", "bob"]);
+    assert!(
+        message.starts_with("error: no environment of the profile team fits \"bob\"\n"),
+        "{message}"
+    );
+    assert!(!lab.path("v.slv.yaml").exists());
+}
+
+/// Scripts can tell the problems apart without reading the message.
+#[test]
+fn every_kind_of_problem_has_an_exit_code() {
+    let lab = lab_with_vault("codes", &[("A", b"1")]);
+    lab.write("values.yaml", "a: b\n");
+    let key = lab.public_key.clone();
+    let exists = ["vault", "new", "-v", "v.slv.yaml", "-k", &key];
+    for (code, args, message) in [
+        (
+            2,
+            &["vault", "get"][..],
+            "error: this command needs a vault\n  Name it with -v, such as -v shop.slv.yaml.\n",
+        ),
+        (
+            2,
+            &["vault", "new", "-v", "x"],
+            "error: this command needs an environment\n",
+        ),
+        (
+            2,
+            &["vault", "new", "-v", "x", "-k", "SLV_ESK_X"],
+            "error: --env-pubkey: this is not a public key of SLV\n",
+        ),
+        (
+            2,
+            &["env", "new", "service", "direct"],
+            "error: the new environment needs a name\n",
+        ),
+        (
+            2,
+            &["env", "show"],
+            "error: this command needs an environment\n",
+        ),
+        (2, &["vault", "access"], "Change who can read a vault\n"),
+        // The other names of these commands would only confuse here.
+        (
+            2,
+            &["vault", "access", "-v", "v.slv.yaml"],
+            "error: 'slv vault access' requires a subcommand but one was not provided\n  \
+             [subcommands: grant, rm]\n",
+        ),
+        (2, &["nope"], "error: unrecognized subcommand 'nope'\n"),
+        (
+            2,
+            &["vault", "--format", "json", "get", "-v", "v.slv.yaml"],
+            "error: --format belongs behind the command\n",
+        ),
+        (
+            3,
+            &["vault", "-v", "v"],
+            "error: there is no vault v\n  Did you mean v.slv.yaml?\n",
+        ),
+        (
+            3,
+            &["vault", "put", "-v", "v.slv.yaml", "--file", "nope.env"],
+            "error: there is no file nope.env\n",
+        ),
+        (
+            3,
+            &["vault", "ref", "-v", "v.slv.yaml", "--file", "nope.yaml"],
+            "error: there is no file nope.yaml\n",
+        ),
+        (
+            3,
+            &["vault", "list", "-d", "nope"],
+            "error: there is no folder nope\n",
+        ),
+        (
+            3,
+            &["vault", "new", "-v", "x", "-k", &key, "--env-self"],
+            "error: this computer has no environment of its own\n",
+        ),
+        (
+            3,
+            &["env", "show", "self"],
+            "error: this computer has no environment of its own\n",
+        ),
+        (3, &["env", "ls"], "error: there is no active profile\n"),
+        (1, &exists, "error: v.slv.yaml exists already\n"),
+        (1, &["tui"], "error: `slv tui` needs a terminal\n"),
+        (1, &["web"], "error: `slv web` needs a terminal, "),
+        (
+            1,
+            &["vault", "-v", "values.yaml"],
+            "error: values.yaml is not a vault\n",
+        ),
+    ] {
+        let found = lab.ends_with(code, args);
+        assert!(found.starts_with(message), "{args:?}: {found}");
+    }
+    assert!(!lab.path("x.slv.yaml").exists());
+
+    let get = ["vault", "get", "-v", "v.slv.yaml", "-n", "A"];
+    for (key, problem) in [
+        (
+            "",
+            "error: SLV has no key on this computer\n  Create one with",
+        ),
+        (
+            "SLV_ESB_ABC",
+            "error: SLV_ENV_SECRET_KEY has something else in it than a secret key\n",
+        ),
+    ] {
+        let mut command = lab.command(&get);
+        let output = command.env("SLV_ENV_SECRET_KEY", key).output().unwrap();
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        let message = String::from_utf8(output.stderr).unwrap();
+        assert!(message.starts_with(problem), "{message}");
+    }
+}
+
+#[test]
+fn everything_that_scripts_look_at_can_be_data() {
+    let lab = lab_with_vault("data", &[("A", b"1")]);
+    let json = |args: &[&str]| -> serde_json::Value {
+        let mut command = lab.command(&[args, &["--format", "json"]].concat());
+        // Whoever only looks at something needs no key.
+        let output = command.env_remove("SLV_ENV_SECRET_KEY").output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert_eq!(output.stderr, b"", "{args:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    };
+    let args = [
+        "env",
+        "new",
+        "service",
+        "direct",
+        "-n",
+        "ci",
+        "-e",
+        "team@example.com",
+        "-t",
+        "a,b",
+        "--ecc",
+        "--quiet",
+    ];
+    let mut ci = json(&args);
+    let secret_key = ci["secretKey"].take();
+    assert!(secret_key.as_str().unwrap().starts_with("SLV_ESK_"));
+    let definition = ci["definition"].as_str().unwrap().to_string();
+    let key = ci["publicKey"].as_str().unwrap().to_string();
+    let mut expected = serde_json::json!({
+        "name": "ci",
+        "email": "team@example.com",
+        "type": "service",
+        "tags": ["a", "b"],
+        "publicKey": key,
+        "definition": definition,
+        "secretKey": null,
+    });
+    assert_eq!(ci, expected);
+    expected.as_object_mut().unwrap().remove("secretKey");
+    assert_eq!(json(&["env", "show", "-e", &definition]), expected);
+
+    let entry = format!("{{publicKey: {key}, name: ci, type: service}}");
+    let manifest = format!("root: {entry}\nenvironments:\n  {key}: {entry}\n");
+    let (url, _) = serve(move |_| (200, String::new(), manifest.clone()));
+    lab.done(&["profile", "new", "http", "--name", "team", "--url", &url]);
+    let ci = serde_json::json!({
+        "name": "ci", "email": "", "type": "service", "tags": [], "publicKey": key,
+    });
+    assert_eq!(json(&["env", "ls"]), serde_json::json!([ci]));
+    let mut profiles = json(&["profile", "list"]);
+    assert!(profiles[0]["syncedAt"].take().is_string());
+    let expected = serde_json::json!([{
+        "name": "team", "isActive": true, "type": "http", "address": url, "isReadOnly": true,
+        "syncedAt": null,
+    }]);
+    assert_eq!(profiles, expected);
+
+    lab.done(&["vault", "access", "grant", "-v", "v.slv.yaml", "-s", "ci"]);
+    let plain = ["-n", "REGION", "--value", "eu-west-1", "--plaintext"];
+    lab.done(&[&["vault", "put", "-v", "v.slv.yaml"], &plain[..]].concat());
+    let vault = json(&["vault", "-v", "v.slv.yaml"]);
+    let time = vault["secrets"][0]["encryptedAt"].clone();
+    assert!(time.is_string());
+    let expected = serde_json::json!({
+        "file": "v.slv.yaml",
+        "name": "v",
+        "publicKey": vault["publicKey"],
+        "secrets": [
+            {"name": "A", "isPlaintext": false, "encryptedAt": time},
+            {"name": "REGION", "isPlaintext": true},
+        ],
+        "readers": [
+            {"publicKey": lab.public_key, "isSelf": false, "isRoot": false},
+            {"publicKey": key, "name": "ci", "type": "service", "isSelf": false, "isRoot": true},
+        ],
+    });
+    assert_eq!(vault, expected);
+
+    // One that is broken is no reason to leave out the others.
+    fs::create_dir(lab.path("sub")).unwrap();
+    lab.write("sub/broken.slv.yaml", "a: b\n");
+    let vaults = json(&["vault", "list", "-r"]);
+    assert_eq!(vaults[1]["file"], "v.slv.yaml");
+    assert_eq!(vaults[1]["secrets"], vault["secrets"]);
+    let names = [&vaults[0]["file"], &vaults[0]["error"]];
+    assert_eq!(
+        names,
+        ["sub/broken.slv.yaml", "the vault has no public key"]
+    );
+    let version = json(&["version"]);
+    assert!(version["version"].as_str().unwrap().starts_with('v'));
+    let yaml = lab.ok(&["vault", "-v", "v.slv.yaml", "--format", "YAML"]);
+    assert!(yaml.starts_with("file: v.slv.yaml\nname: v\n"), "{yaml}");
+}
+
+#[test]
+fn a_vault_is_shown_with_its_values_and_readers() {
+    let lab = lab_with_vault("tables", &[("A", b"one\n")]);
+    let plain = ["put", "-n", "REGION", "--value", "eu", "--plaintext"];
+    lab.done(&[&["vault", "-v", "v.slv.yaml"], &plain[..]].concat());
+    let show = |key: &str| {
+        let mut command = lab.command(&["vault", "-v", "v.slv.yaml"]);
+        let output = command.env("SLV_ENV_SECRET_KEY", key).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        [output.stdout, output.stderr].map(|text| String::from_utf8(text).unwrap())
+    };
+    let [text, message] = show(&lab.secret_key);
+    assert_eq!(message, "");
+    let parts: Vec<&str> = text.split("\n\n").collect();
+    assert_eq!(parts[0], "v.slv.yaml    2 values, 1 reader");
+    let values = cells(parts[1]);
+    assert_eq!(values[0], ["NAME", "VALUE", "TYPE", "ENCRYPTED"]);
+    assert_eq!(values[1][..3], ["A", "one", "secret"]);
+    assert_eq!(values[2], ["REGION", "eu", "plain", ""]);
+    // Nobody knows the only reader, but a script gets its whole key.
+    let readers = parts[2].lines().nth(1).unwrap();
+    assert_eq!(readers, format!("(unknown)   {}", lab.public_key));
+
+    // Without a key, what isn't encrypted is still there.
+    let [text, message] = show("");
+    let values = cells(text.split("\n\n").nth(1).unwrap());
+    assert_eq!(values[1][..3], ["A", "(locked)", "secret"]);
+    assert_eq!(values[2][..3], ["REGION", "eu", "plain"]);
+    assert_eq!(
+        message,
+        "The values stay locked: SLV has no key on this computer.\n"
+    );
+    let list = cells(&lab.ok(&["vault", "ls", "--details", "-d", "."]));
+    assert_eq!(list[0], ["FILE", "NAME", "VALUES", "READERS"]);
+    assert_eq!(
+        list[1][0],
+        if cfg!(windows) {
+            ".\\v.slv.yaml"
+        } else {
+            "./v.slv.yaml"
+        }
     );
 }
 
@@ -823,7 +1213,10 @@ fn a_new_key_is_shown_even_if_the_profile_can_not_be_changed() {
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(output.stdout, b"");
     let message = String::from_utf8(output.stderr).unwrap();
-    assert!(message.contains("profile (web) does not support adding"));
+    assert!(
+        message.starts_with("error: the profile web can only be read\n"),
+        "{message}"
+    );
 
     // This one only fails when it is used.
     let folder = lab.dir.join("app/profiles/team");
@@ -837,11 +1230,11 @@ fn a_new_key_is_shown_even_if_the_profile_can_not_be_changed() {
     assert!(
         String::from_utf8(output.stdout)
             .unwrap()
-            .contains("Secret Key:\t SLV_ESK_")
+            .contains("\nSecret Key:      SLV_ESK_")
     );
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(
-        message.starts_with("the environment was not added to profile (team)"),
+        message.contains("\nerror: the environment was not added to the profile team: "),
         "{message}"
     );
 }
@@ -851,7 +1244,7 @@ fn access_is_only_taken_from_those_who_have_it() {
     let lab = Lab::new("access");
     let (bob, bob_key) = lab.new_env("bob");
     let (stranger, _) = lab.new_env("stranger");
-    let created = lab.ok(&[
+    let created = lab.done(&[
         "vault",
         "new",
         "-v",
@@ -861,41 +1254,51 @@ fn access_is_only_taken_from_those_who_have_it() {
         "-k",
         &bob,
     ]);
-    assert_eq!(created, "Created vault: shop.slv.yaml\n");
-    let access = |action: &str, key: &str| {
-        lab.run(&["vault", "access", action, "-v", "shop.slv.yaml", "-k", key])
+    let [own, bob_in_short, stranger_in_short] =
+        [&lab.public_key, &bob, &stranger].map(|key| short_key(key));
+    assert_eq!(
+        created,
+        format!("Created shop.slv.yaml for {own} and {bob_in_short}\n")
+    );
+    let access = |code: i32, action: &str, key: &str| {
+        let args = ["vault", "access", action, "-v", "shop.slv.yaml", "-k", key];
+        lab.ends_with(code, &args)
     };
     // Without a change, the file stays as it is, or there would be something to commit.
     let old_version = lab.read("shop.slv.yaml").replace("v777.77.77", "v0.1.0");
     lab.write("shop.slv.yaml", &old_version);
-    assert!(access("grant", &bob).status.success());
+    assert_eq!(
+        access(0, "grant", &bob),
+        format!("{bob_in_short} can already read shop.slv.yaml.\n")
+    );
     let before = lab.read("shop.slv.yaml");
     assert_eq!(before, old_version);
-    let output = access("rm", &stranger);
-    assert!(output.status.success());
-    let message = String::from_utf8(output.stdout).unwrap();
     assert_eq!(
-        message,
-        "Nobody of them had access to the vault shop.slv.yaml\n"
+        access(0, "rm", &stranger),
+        format!("{stranger_in_short} had no access to shop.slv.yaml.\n")
     );
     assert_eq!(lab.read("shop.slv.yaml"), before);
     assert_eq!(
-        access("rm", &bob).stdout,
-        b"Revoked vault access: shop.slv.yaml\n"
+        access(0, "grant", &stranger),
+        format!("{stranger_in_short} can read shop.slv.yaml now\n")
     );
+    access(0, "rm", &stranger);
+    let message = access(0, "rm", &bob);
+    let expected = format!("{bob_in_short} can't read shop.slv.yaml any more\n");
+    assert!(message.starts_with(&expected), "{message}");
     let mut command = lab.command(&["vault", "get", "-v", "shop.slv.yaml"]);
     let output = command.env("SLV_ENV_SECRET_KEY", bob_key).output().unwrap();
-    assert_eq!(
-        output.stderr,
-        b"vault is not accessible by the environment\n"
+    assert_eq!(output.status.code(), Some(4));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(
+        message.starts_with("error: this environment can't read the vault\n  Ask one of"),
+        "{message}"
     );
 
     let before = lab.read("shop.slv.yaml");
-    let output = access("rm", &lab.public_key);
-    assert_eq!(output.status.code(), Some(1));
-    let message = String::from_utf8(output.stderr).unwrap();
+    let message = access(1, "rm", &lab.public_key);
     assert!(
-        message.starts_with("nobody could open the vault any more"),
+        message.starts_with("error: nobody could open the vault any more"),
         "{message}"
     );
     assert_eq!(lab.read("shop.slv.yaml"), before);
@@ -935,7 +1338,7 @@ fn credentials_are_not_sent_without_encryption() {
     }
     for args in [&http[..], &[&http[..], &header, &["--allow-http"]].concat()] {
         let message = lab.fails(args);
-        assert!(message.starts_with("Warning: the profile x comes from http://slv.invalid"));
+        assert!(message.starts_with("warning: the profile x comes from http://slv.invalid"));
         assert!(!message.contains("--allow-http"), "{message}");
     }
     let wrong = ["--auth-header", "top-secret"];
@@ -1003,8 +1406,27 @@ fn a_command_gets_the_values_and_none_of_the_keys() {
     };
     assert_eq!(exit_code("exit 7"), Some(7));
     assert_eq!(exit_code("kill -9 $$"), Some(137));
-    let message = lab.fails(&["vault", "run", "-v", "v.slv.yaml", "--", "no-such-program"]);
-    assert!(message.starts_with("no-such-program: "), "{message}");
+    // SLV says nothing about itself, and a shell uses the same codes if a program doesn't start.
+    lab.write("no-program", "");
+    for (code, program, problem) in [
+        (
+            127,
+            "no-such-program",
+            "error: there is no program no-such-program\n",
+        ),
+        (
+            126,
+            "./no-program",
+            "error: ./no-program can't be started: ",
+        ),
+        (0, "true", ""),
+        (1, "false", ""),
+    ] {
+        let message = lab.ends_with(code, &["vault", "run", "-v", "v.slv.yaml", "--", program]);
+        assert!(message.starts_with(problem), "{message}");
+        assert_eq!(message.is_empty(), problem.is_empty(), "{message}");
+    }
+    lab.ends_with(125, &["vault", "run", "-v", "nope.slv.yaml", "--", "true"]);
 
     let put = [
         "vault",
@@ -1017,7 +1439,7 @@ fn a_command_gets_the_values_and_none_of_the_keys() {
         "-",
     ];
     lab.run_with_input(&put, b"a\0b");
-    let message = lab.fails(&["vault", "run", "-v", "v.slv.yaml", "--", "env"]);
+    let message = lab.ends_with(125, &["vault", "run", "-v", "v.slv.yaml", "--", "env"]);
     assert!(
         message.contains("the value of ZERO has a zero byte"),
         "{message}"
@@ -1044,7 +1466,8 @@ fn nobody_needs_access_to_put_something_into_a_vault() {
         ok(&["rm", "-n", "NEW"]);
 
         lab.write("c.yaml", "a: one # why\nb: '{{SLV.v.OLD}}'\n");
-        assert_eq!(ok(&["ref", "--file", "c.yaml", "--force"]), "");
+        let message = ok(&["ref", "--file", "c.yaml", "--force"]);
+        assert_eq!(message, "Moved 1 value from c.yaml into v.slv.yaml\n");
         let expected = "a: '{{SLV.v.a}}' # why\nb: '{{SLV.v.OLD}}'\n";
         assert_eq!(lab.read("c.yaml"), expected);
         lab.ok(&["vault", "deref", "-v", "v.slv.yaml", "--file", "c.yaml"]);
@@ -1074,7 +1497,7 @@ fn a_vault_opens_without_any_place_for_files_of_slv() {
         .unwrap();
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(
-        message.starts_with("SLV has no folder for its files"),
+        message.starts_with("error: SLV has no folder for its files"),
         "{message}"
     );
 }
@@ -1148,24 +1571,15 @@ fn a_vault_in_a_git_repository_has_a_history() {
     };
     let table = history(&["history"]);
     assert_eq!(history(&["log"]), table);
-    let rows: Vec<Vec<&str>> = table
-        .lines()
-        .filter(|line| line.starts_with('\u{2502}'))
-        .map(|line| {
-            let cells = line.trim_matches('\u{2502}').split('\u{2502}');
-            cells.map(str::trim).collect()
-        })
-        .collect();
-    let time = if cfg!(windows) {
-        rows[2][0]
-    } else {
-        "01-Jan-2026 12:02:00"
+    let rows = cells(&table);
+    let time = match cfg!(windows) {
+        true => &rows[2][0],
+        false => "01 Jan 2026, 12:02",
     };
-    let (key, his_key) = (&lab.public_key[..20], &bob[..20]);
-    let access = [key, his_key].map(|key| format!("Access for: {key}..."));
+    let access = [&lab.public_key, &bob].map(|key| format!("Access for: {}", short_key(key)));
     let expected = [
         ["WHEN", "WHO", "WHAT", "COMMIT", "MESSAGE"],
-        ["Not committed yet", "", "Added: PLAIN", "", ""],
+        ["not committed yet", "", "Added: PLAIN", "", ""],
         [
             time,
             "Eve\\u{1b}[2J",
@@ -1175,7 +1589,13 @@ fn a_vault_in_a_git_repository_has_a_history() {
         ],
         ["", "", "Changed: A", "", ""],
         ["", "", "Removed: GONE", "", ""],
-        [rows[5][0], "Alice", "Created", &first[..7], "Add the vault"],
+        [
+            &rows[5][0],
+            "Alice",
+            "Created",
+            &first[..7],
+            "Add the vault",
+        ],
         ["", "", &access[0], "", ""],
         ["", "", "Added: A, GONE, SAME", "", ""],
     ];
@@ -1217,10 +1637,16 @@ fn a_vault_in_a_git_repository_has_a_history() {
     let yaml = history(&["history", "--format", "yaml", "-n", "SAME"]);
     assert!(yaml.contains("type: secretAdded"), "{yaml}");
 
-    let message = lab.fails(&["vault", "history", "-v", "v.slv.yaml", "-n", "NOPE"]);
-    assert_eq!(message, "item NOPE not found\n");
-    let message = lab.fails(&["vault", "history", "-v", "nope.slv.yaml"]);
-    assert_eq!(message, "vault not found\n");
+    let message = lab.ends_with(3, &["vault", "history", "-v", "v.slv.yaml", "-n", "NOPE"]);
+    assert_eq!(
+        message,
+        "error: there is no secret NOPE in the history of v.slv.yaml\n"
+    );
+    let message = lab.ends_with(3, &["vault", "history", "-v", "nope.slv.yaml"]);
+    assert!(
+        message.starts_with("error: there is no vault nope.slv.yaml\n"),
+        "{message}"
+    );
     let url = "https://example.com/v.slv.yaml";
     let message = lab.fails(&["vault", "history", "-v", url]);
     assert!(message.contains("in no Git repository"), "{message}");
@@ -1256,11 +1682,20 @@ fn old_values_are_still_there() {
     let short = &second[..8];
     assert_eq!(
         get("GONE", short, own_key),
-        format!("item GONE not found at {short}, which has removed it. Use {short}~1\n")
+        format!(
+            "error: there is no secret GONE in the vault of {short}\n  \
+             That commit has removed it. The value is in the one before: {short}~1\n"
+        )
     );
     assert_eq!(
         get("A", "nope", own_key),
-        "there is no commit nope in this repository\n"
+        "error: there is no commit nope in this repository\n"
+    );
+    let args = ["vault", "get", "-v", "nope.slv.yaml", "--commit", "HEAD"];
+    let message = lab.ends_with(3, &args);
+    assert!(
+        message.starts_with("error: there is no vault nope.slv.yaml\n"),
+        "{message}"
     );
     let (_, json, _) = run(&["get", "--commit", &first, "--format", "json"], own_key);
     let values: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -1271,18 +1706,21 @@ fn old_values_are_still_there() {
     let restore = |args: &[&str], key| run(&[&["restore"], args].concat(), key);
     let args = ["-n", "GONE", "-n", "SAME", "--commit", &first];
     let (is_ok, text, message) = restore(&args, None);
-    assert!(is_ok && message.is_empty(), "{message}");
-    assert!(text.contains("restored GONE from"), "{text}");
+    assert!(is_ok && text.is_empty(), "{text}{message}");
+    assert_eq!(
+        message,
+        format!("Restored GONE in v.slv.yaml from {first}\n")
+    );
     let a_from_first = ["-n", "A", "--commit", &first];
     let (is_ok, _, message) = restore(&a_from_first, None);
-    assert!(!is_ok && message.contains("Use --force"), "{message}");
+    assert!(!is_ok && message.contains("Add --force"), "{message}");
     assert!(restore(&[&a_from_first[..], &["--force"]].concat(), None).0);
     let now = |key| run(&["get", "--format", "json"], key).1;
     assert_eq!(now(own_key), json);
-    let (is_ok, text, _) = restore(&a_from_first, None);
+    let (is_ok, _, message) = restore(&a_from_first, None);
     assert!(
-        is_ok && text.contains("has the same value already"),
-        "{text}"
+        is_ok && message.starts_with("A in v.slv.yaml is already as it was at "),
+        "{message}"
     );
 
     // Without Bob, there is a new key.
@@ -1290,18 +1728,21 @@ fn old_values_are_still_there() {
     lab.commit("Alice", 3, "Bob has left");
     let args = ["-n", "A", "--commit", &second, "--force"];
     let (is_ok, _, message) = restore(&args, None);
-    assert!(!is_ok && message.contains("not configured"), "{message}");
+    assert!(!is_ok && message.contains("has no key"), "{message}");
     let (is_ok, _, message) = restore(&args, own_key);
     assert!(is_ok, "{message}");
-    let warning = "Warning: whoever has lost access may still know what was restored";
-    assert!(message.starts_with(warning), "{message}");
-    assert!(message.contains(&bob[..20]), "{message}");
+    let warning = "\nwarning: whoever has lost access may still know what was restored: ";
+    assert!(
+        message.contains(&format!("{warning}{}", short_key(&bob))),
+        "{message}"
+    );
     assert_eq!(run(&["get", "-n", "A"], own_key).1, "two\n");
     assert!(!run(&["get", "-n", "A"], Some(&bob_key)).0);
     assert_eq!(get("A", &second, Some(&bob_key)), "two\n");
     let message = get("A", "HEAD", Some(&bob_key));
     assert_eq!(
         message,
-        "your environment can't read the vault as it was at HEAD\n"
+        "error: this environment can't read the vault as it was at HEAD\n  \
+         Ask somebody who could read it at that time.\n"
     );
 }

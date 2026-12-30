@@ -54,23 +54,23 @@ impl fmt::Display for KeyType {
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum CryptoError {
-    #[error("unsupported cryptography version")]
+    #[error("a newer version of SLV has made this")]
     UnsupportedCryptoVersion,
-    #[error("error generating a new secret key")]
+    #[error("a new secret key can't be made")]
     GeneratingSecretKey,
-    #[error("error deriving public key from the secret key")]
+    #[error("the public key can't be derived from the secret key")]
     DerivingPublicKey,
-    #[error("invalid public key format")]
+    #[error("this is not a public key of SLV")]
     InvalidPublicKeyFormat,
-    #[error("invalid secret key format")]
+    #[error("this is not a secret key of SLV")]
     InvalidSecretKeyFormat,
     #[error("encryption failed")]
     EncryptionFailed,
     #[error("decryption failed")]
     DecryptionFailed,
-    #[error("given secret key cannot decrypt the data")]
+    #[error("the secret key doesn't fit")]
     SecretKeyMismatch,
-    #[error("invalid ciphertext format")]
+    #[error("the encrypted text is damaged")]
     InvalidCiphertextFormat,
     #[error("{0}")]
     Other(String),
@@ -87,6 +87,16 @@ pub struct PublicKey {
     version: u8,
     key_type: KeyType,
     pub_key: xipher::PublicKey,
+}
+
+/// Leaves out the middle of a key, for places where nobody needs the whole.
+pub fn shorten_key(key: &str) -> String {
+    const BEGIN: usize = 12;
+    const END: usize = 4;
+    match key.is_ascii() && key.len() > BEGIN + END {
+        true => format!("{}…{}", &key[..BEGIN], &key[key.len() - END..]),
+        false => key.to_string(),
+    }
 }
 
 impl PublicKey {
@@ -164,6 +174,12 @@ impl PublicKey {
             PUBLIC_KEY_ABBREV,
             commons::encode(&bytes)
         ))
+    }
+
+    /// The beginning and the end of the key. The keys of all environments begin in the same way, so
+    /// it is the end that tells them apart.
+    pub fn short(&self) -> String {
+        shorten_key(&self.to_slv_string().unwrap_or_default())
     }
 
     pub fn from_string(value: &str) -> Result<Self, CryptoError> {

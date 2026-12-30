@@ -44,6 +44,8 @@ tempfile = "3"
 rustix = { version = "1", features = ["process", "termios"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# Also part of ratatui.
+crossterm = "0.29"
 keyring-core = "1"
 windows-native-keyring-store = { version = "1", default-features = false }
 

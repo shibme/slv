@@ -1,7 +1,15 @@
-//! Hidden/visible input, password policy, and confirmation prompts.
+//! What SLV asks a person: texts that stay hidden, new passwords, and whether to go on.
+//!
+//! Questions go to stderr, so that they never end up in a file with the result.
 
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// What the questions answer if nobody can see them.
+pub const NO_TERMINAL: &str = "there is no terminal to ask in";
+/// What they answer if somebody doesn't want to.
+const NO_ANSWER: &str = "nothing was entered";
 
 pub const PWD_SPECIAL_CHARSET: &str = "!@#$%^&*_-+=?:;,.|\\/[](){}<>";
 pub const PWD_DEFAULT_MIN_LENGTH: u8 = 10;
@@ -31,44 +39,93 @@ impl Default for PasswordPolicy {
     }
 }
 
+/// How many characters of each kind there are, or have to be.
+struct Characters {
+    all: usize,
+    uppercase: usize,
+    lowercase: usize,
+    digits: usize,
+    special: usize,
+}
+
 impl PasswordPolicy {
-    pub fn error(&self) -> String {
-        format!(
-            "password must be at least {} characters long, contain at least {} uppercase, {} lowercase, {} digits, and {} special characters",
-            self.min_length,
-            self.min_uppercase,
-            self.min_lowercase,
-            self.min_digits,
-            self.min_special_chars
-        )
+    /// Everything that a password needs.
+    pub fn rules(&self) -> String {
+        self.missing(&Characters {
+            all: 0,
+            uppercase: 0,
+            lowercase: 0,
+            digits: 0,
+            special: 0,
+        })
+        .unwrap_or_default()
     }
 
+    /// Says what the password doesn't have yet.
     pub fn validate(&self, password: &str) -> Result<(), String> {
-        if password.len() < usize::from(self.min_length) {
-            return Err(self.error());
+        let count =
+            |is_wanted: fn(char) -> bool| password.chars().filter(|ch| is_wanted(*ch)).count();
+        let is_special = |ch| PWD_SPECIAL_CHARSET.contains(ch);
+        let is_possible =
+            |ch: char| ch.is_uppercase() || ch.is_lowercase() || ch.is_numeric() || is_special(ch);
+        if let Some(ch) = password.chars().find(|ch| !is_possible(*ch)) {
+            let ch = match ch {
+                ' ' => "a space".to_string(),
+                _ => format!("{ch:?}"),
+            };
+            return Err(format!(
+                "{ch} can't be in a password. Besides letters and digits, only these can: {PWD_SPECIAL_CHARSET}"
+            ));
         }
-        let (mut upp, mut low, mut num, mut sym) = (0u8, 0u8, 0u8, 0u8);
-        for ch in password.chars() {
-            if ch.is_uppercase() {
-                upp = upp.saturating_add(1);
-            } else if ch.is_lowercase() {
-                low = low.saturating_add(1);
-            } else if ch.is_numeric() {
-                num = num.saturating_add(1);
-            } else if PWD_SPECIAL_CHARSET.contains(ch) {
-                sym = sym.saturating_add(1);
-            } else {
-                return Err(self.error());
-            }
-        }
-        if !(upp >= self.min_uppercase
-            && low >= self.min_lowercase
-            && num >= self.min_digits
-            && sym >= self.min_special_chars)
-        {
-            return Err(self.error());
-        }
-        Ok(())
+        let missing = self.missing(&Characters {
+            all: password.chars().count(),
+            uppercase: count(char::is_uppercase),
+            lowercase: count(char::is_lowercase),
+            digits: count(char::is_numeric),
+            special: count(is_special),
+        });
+        missing.map_or(Ok(()), |missing| {
+            Err(format!("the password still needs {missing}"))
+        })
+    }
+
+    fn missing(&self, found: &Characters) -> Option<String> {
+        let needs = [
+            (self.min_length, found.all, "", "characters"),
+            (
+                self.min_uppercase,
+                found.uppercase,
+                "an upper-case letter",
+                "upper-case letters",
+            ),
+            (
+                self.min_lowercase,
+                found.lowercase,
+                "a lower-case letter",
+                "lower-case letters",
+            ),
+            (self.min_digits, found.digits, "a digit", "digits"),
+            (
+                self.min_special_chars,
+                found.special,
+                "a special character such as ! or #",
+                "special characters such as ! or #",
+            ),
+        ];
+        let missing = needs
+            .into_iter()
+            .filter(|(needed, has, ..)| usize::from(*needed) > *has);
+        let missing = missing.map(|(needed, _, one, many)| match (needed, one) {
+            (_, "") => format!("at least {needed} {many}"),
+            (1, one) => one.to_string(),
+            _ => format!("{needed} {many}"),
+        });
+        let missing: Vec<_> = missing.collect();
+        let (last, others) = missing.split_last()?;
+        Some(match others {
+            [] => last.clone(),
+            _ => format!("{} and {last}", others.join(", ")),
+        })
     }
 }
 
@@ -91,42 +148,82 @@ fn asker() -> Option<Arc<dyn Asker>> {
     ASKER.lock().expect("asker lock").clone()
 }
 
+/// When somebody has answered a question with a single key.
+static ANSWERED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Many are used to `yes` and Enter. SLV goes on after the first letter, so what comes right after
+/// that must not become a part of the next answer, or even of a secret.
+fn is_rest_of_answer(line: &[u8]) -> bool {
+    let mut answered = ANSWERED.lock().expect("answer lock");
+    let is_rest = matches!(line, b"" | b"es")
+        && answered.is_some_and(|time| time.elapsed() < Duration::from_secs(1));
+    if is_rest {
+        *answered = None;
+    }
+    is_rest
+}
+
+fn explain(error: &io::Error) -> String {
+    let problem = match error.kind() {
+        io::ErrorKind::UnexpectedEof => NO_ANSWER,
+        _ => NO_TERMINAL,
+    };
+    problem.to_string()
+}
+
+fn show(text: &str) {
+    let mut out = io::stderr();
+    let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
+}
+
 /// Asks for a text that stays invisible.
 pub fn get_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
     if let Some(asker) = asker() {
         let answer = asker.hidden(prompt.trim_end().trim_end_matches(':'));
-        return answer.ok_or_else(|| "nothing was entered".to_string());
+        return answer.ok_or_else(|| NO_ANSWER.to_string());
     }
-    print!("{prompt}");
-    let _ = io::stdout().flush();
-    let password = rpassword::read_password().map_err(|e| e.to_string())?;
-    println!();
-    Ok(password.into_bytes())
+    show(prompt);
+    loop {
+        // This also ends the line of the question, but not after Ctrl+D.
+        let text = rpassword::read_password().map_err(|error| {
+            show("\n");
+            explain(&error)
+        })?;
+        if !is_rest_of_answer(text.as_bytes()) {
+            return Ok(text.into_bytes());
+        }
+        show(prompt);
+    }
 }
 
 /// Asks for a text of several lines that stays invisible. Two empty lines end it.
-pub fn get_multi_line_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
-    read_hidden_lines(|| {
-        if !prompt.is_empty() {
-            println!("{prompt}");
-        }
-        println!("Press enter/return twice after finishing your input to submit.");
-    })
-    .map_err(|e| e.to_string())
+pub fn get_multi_line_hidden_input(what: &str) -> Result<Vec<u8>, String> {
+    const END: &str = match cfg!(unix) {
+        true => "Press Enter three times to finish, or Ctrl+D:",
+        false => "Press Enter three times to finish:",
+    };
+    let prompt = || show(&format!("{what} (stays hidden). {END}\n"));
+    read_hidden_lines(prompt, is_rest_of_answer).map_err(|error| explain(&error))
 }
 
 #[cfg(unix)]
-use crate::hidden_text::read as read_hidden_lines;
+use crate::terminal::{read_answer, read_text as read_hidden_lines};
 
 /// Windows shows nothing that arrives between two lines, so they can come one by one.
 #[cfg(not(unix))]
-fn read_hidden_lines(prompt: impl FnOnce()) -> io::Result<Vec<u8>> {
+fn read_hidden_lines(
+    prompt: impl FnOnce(),
+    is_rest_of_answer: impl Fn(&[u8]) -> bool,
+) -> io::Result<Vec<u8>> {
     prompt();
     let mut input = Vec::new();
     let mut empty_lines = 0usize;
     loop {
         let line = rpassword::read_password()?;
         let line_bytes = line.into_bytes();
+        if input.is_empty() && empty_lines == 0 && is_rest_of_answer(&line_bytes) {
+            continue;
+        }
         if line_bytes.is_empty() {
             empty_lines += 1;
             if empty_lines == 2 {
@@ -144,43 +241,106 @@ fn read_hidden_lines(prompt: impl FnOnce()) -> io::Result<Vec<u8>> {
     Ok(input)
 }
 
-/// Asks for a single word. Everything after it is left out.
-pub fn get_visible_input(prompt: &str) -> Result<String, String> {
-    if !prompt.is_empty() {
-        print!("{prompt}");
-        let _ = io::stdout().flush();
+/// Asks with `question`, and waits for the key that answers it.
+#[cfg(not(unix))]
+fn read_answer(
+    question: impl FnOnce(),
+    is_rest_of_answer: impl Fn(&[u8]) -> bool,
+) -> io::Result<bool> {
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    let answer = || loop {
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        // Windows also tells when somebody lets go of a key.
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                return Ok(None);
+            }
+            KeyCode::Char('y' | 'Y') => return Ok(Some(true)),
+            KeyCode::Enter if is_rest_of_answer(b"") => {}
+            KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => return Ok(Some(false)),
+            _ => {}
+        }
+    };
+    enable_raw_mode()?;
+    // Nobody could know the question before it was there, so what was typed until now is no answer.
+    while event::poll(Duration::ZERO).unwrap_or(false) {
+        let _ = event::read();
     }
-    let mut line = String::new();
-    let stdin = io::stdin();
-    let mut lock = stdin.lock();
-    let bytes = lock.read_line(&mut line).map_err(|e| e.to_string())?;
-    if bytes == 0 {
-        return Err("EOF".to_string());
-    }
-    let token = line.split_whitespace().next().unwrap_or("").to_string();
-    if token.is_empty() {
-        return Err("unexpected newline".to_string());
-    }
-    Ok(token)
+    question();
+    let answer: io::Result<Option<bool>> = answer();
+    let _ = disable_raw_mode();
+    answer?.ok_or_else(|| {
+        show("\n");
+        std::process::exit(130)
+    })
 }
 
-/// Reads everything that is given to SLV.
-pub fn read_buffer_from_stdin(prompt: &str) -> Vec<u8> {
-    if !prompt.is_empty() {
-        println!("{prompt}");
+/// Reads everything that is given to SLV. If that is a person, `what` tells them what to type.
+pub fn read_buffer_from_stdin(what: &str) -> Vec<u8> {
+    const END: &str = match cfg!(windows) {
+        true => "Ctrl+Z and Enter end it",
+        false => "Ctrl+D ends it",
+    };
+    let mut stdin = io::stdin();
+    if stdin.is_terminal() {
+        show(&format!("{what}. {END}:\n"));
     }
     let mut input = Vec::new();
-    let _ = io::stdin().read_to_end(&mut input);
+    let _ = stdin.read_to_end(&mut input);
     input
 }
 
-/// Asks a question. Only `allow_for` means yes, in upper or lower case.
-pub fn get_confirmation(prompt: &str, allow_for: &str) -> Result<bool, String> {
+/// Asks a question. In a terminal, a single key is enough, and Enter means no. A script can give the
+/// answer as a line.
+pub fn confirm(question: &str) -> Result<bool, String> {
     if let Some(asker) = asker() {
-        return Ok(asker.confirm(prompt.trim_end().trim_end_matches("(y/n):").trim_end()));
+        return Ok(asker.confirm(question));
     }
-    let input = get_visible_input(prompt)?;
-    Ok(input.eq_ignore_ascii_case(allow_for))
+    if io::stdin().is_terminal() {
+        let ask = || show(&format!("{question} [y/N] "));
+        if let Ok(answer) = read_answer(ask, is_rest_of_answer) {
+            show(if answer { "y\n" } else { "n\n" });
+            *ANSWERED.lock().expect("answer lock") = Some(Instant::now());
+            return Ok(answer);
+        }
+    }
+    let answer = read_line()?;
+    Ok(["y", "yes"]
+        .iter()
+        .any(|yes| answer.eq_ignore_ascii_case(yes)))
+}
+
+/// Asks before something that nobody can undo, so a single key is not enough.
+pub fn confirm_with_yes(question: &str) -> Result<bool, String> {
+    if let Some(asker) = asker() {
+        return Ok(asker.confirm(question));
+    }
+    let is_terminal = io::stdin().is_terminal();
+    if is_terminal {
+        show(&format!("{question} Type yes to go on: "));
+    }
+    let answer = read_line();
+    if is_terminal && answer.is_err() {
+        // Ctrl+D doesn't end the line.
+        show("\n");
+    }
+    Ok(answer?.eq_ignore_ascii_case("yes"))
+}
+
+fn read_line() -> Result<String, String> {
+    let mut line = String::new();
+    let read = io::stdin().lock().read_line(&mut line);
+    match read.map_err(|error| error.to_string())? {
+        0 => Err(NO_ANSWER.to_string()),
+        _ => Ok(line.trim().to_string()),
+    }
 }
 
 /// True if a person can answer.
@@ -188,16 +348,76 @@ pub fn is_interactive() -> bool {
     asker().is_some() || io::stdin().is_terminal()
 }
 
-/// Asks for a new password, and once more to be sure.
+/// True if the user can simply try again, because SLV asks in the terminal itself.
+pub(crate) fn asks_in_terminal() -> bool {
+    asker().is_none() && io::stdin().is_terminal()
+}
+
+/// Asks for a new password, and once more to be sure, until it is as it has to be.
 pub fn new_password_from_user(policy: Option<&PasswordPolicy>) -> Result<Vec<u8>, String> {
-    let password = get_hidden_input("Enter a Password: ")?;
-    let password_str = String::from_utf8_lossy(&password).into_owned();
+    if !is_interactive() {
+        return Err("only a person in a terminal can choose a password".to_string());
+    }
     if let Some(policy) = policy {
-        policy.validate(&password_str)?;
+        show(&format!("Your password needs {}.\n", policy.rules()));
     }
-    let confirm = get_hidden_input("Confirm Password: ")?;
-    if password != confirm {
-        return Err("passwords do not match".to_string());
+    loop {
+        let password = get_hidden_input("New password: ")?;
+        if let Some(policy) = policy
+            && let Err(problem) = policy.validate(&String::from_utf8_lossy(&password))
+        {
+            show(&format!("Try again: {problem}.\n"));
+            continue;
+        }
+        if password == get_hidden_input("The same again: ")? {
+            return Ok(password);
+        }
+        show("Try again: the two were not the same.\n");
     }
-    Ok(password)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_password_that_is_not_good_enough_is_told_why() {
+        let policy = PasswordPolicy::default();
+        assert_eq!(
+            policy.rules(),
+            "at least 10 characters, an upper-case letter, a lower-case letter, a digit and a special character such as ! or #"
+        );
+        for password in ["Correct-Horse-1", "ÄÖÜ-äöü-123", "<Aa1>{}[]()"] {
+            assert_eq!(policy.validate(password), Ok(()), "{password}");
+        }
+        for (password, problem) in [
+            ("", policy.rules()),
+            ("Aa1!", "at least 10 characters".to_string()),
+            ("ää-ÄÄ-11", "at least 10 characters".to_string()),
+            ("correct-horse-1", "an upper-case letter".to_string()),
+            ("Correct Horse", String::new()),
+            (
+                "correcthorse",
+                "an upper-case letter, a digit and a special character such as ! or #".to_string(),
+            ),
+        ] {
+            let error = policy.validate(password).unwrap_err();
+            match problem.is_empty() {
+                true => assert!(
+                    error.starts_with("a space can't be in a password"),
+                    "{error}"
+                ),
+                false => assert_eq!(error, format!("the password still needs {problem}")),
+            }
+        }
+        let policy = PasswordPolicy {
+            min_length: 0,
+            min_digits: 3,
+            ..policy
+        };
+        assert_eq!(
+            policy.validate("Aa!1").unwrap_err(),
+            "the password still needs 3 digits"
+        );
+    }
 }

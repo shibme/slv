@@ -24,32 +24,50 @@ import termios
 import threading
 import time
 
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import keychain  # noqa: E402
+
 BIN = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/slv").resolve()
+SLV = keychain.command(BIN)
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
-def read_until(fd: int, needle: bytes, timeout: float = 5.0) -> str:
-    data = bytearray()
-    deadline = time.time() + timeout
+def talk(
+    args: list[str], steps: list[tuple[str, str]], cwd: pathlib.Path, env: dict[str, str], width: int = 120,
+) -> tuple[int, str]:
+    """Runs `slv` in a terminal, and presses the keys of a step as soon as its text is there. Returns the exit
+    code, or the negative number of a signal, and everything that was visible."""
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", 40, width, 0, 0))
+        os.execve(SLV[0], [*SLV, *args], env)
+    shown, position, steps = "", 0, list(steps)
+    deadline = time.time() + 30
     while time.time() < deadline:
-        ready, _, _ = select.select([fd], [], [], 0.1)
-        if not ready:
+        while steps and (place := shown.find(steps[0][0], position)) >= 0:
+            position = place + len(steps[0][0])
+            os.write(master, steps.pop(0)[1].encode())
+        if not select.select([master], [], [], 0.1)[0]:
             continue
         try:
-            chunk = os.read(fd, 65536)
-        except OSError:
+            chunk = os.read(master, 65536)
+        except OSError:  # That's how Linux says that nobody is there any more.
             break
         if not chunk:
             break
-        data.extend(chunk)
-        if needle in data:
-            return ANSI_RE.sub("", data.decode("utf-8", "replace"))
-    raise AssertionError(f"timed out waiting for {needle!r}; got: {data.decode('utf-8', 'replace')!r}")
+        shown = ANSI_RE.sub("", shown + chunk.decode("utf-8", "replace")).replace("\r\n", "\n")
+    else:
+        os.kill(pid, signal.SIGKILL)
+    _, status = os.waitpid(pid, 0)
+    os.close(master)
+    assert not steps, f"{args}: {steps[0][0]!r} is missing in {shown!r}"
+    return os.waitstatus_to_exitcode(status), shown
 
 
 def run_isolated(args: list[str], cwd: pathlib.Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
     proc = subprocess.run(
-        [str(BIN), *args],
+        [*SLV, *args],
         cwd=cwd,
         env=env,
         capture_output=True,
@@ -75,14 +93,14 @@ def check_unanswered_questions(work: pathlib.Path, env: dict[str, str], secret_k
     reader = {**env, "SLV_ENV_SECRET_KEY": secret_key}
     for args, given in ((["--value", "-"], "y\nnew value"), (["--value", "new value"], "")):
         proc = subprocess.run(
-            [str(BIN), "vault", "put", *vault, *args],
+            [*SLV, "vault", "put", *vault, *args],
             cwd=work, env=env, input=given, capture_output=True, text=True, timeout=30,
         )
         assert proc.returncode == 1, f"put {args} ended with {proc.returncode}: {proc.stdout}"
-        assert "already exists. Use --force" in proc.stderr, proc.stderr
+        assert "Add --force to replace it." in proc.stderr, proc.stderr
         assert run_isolated(["vault", "get", *vault], work, reader).stdout.strip() == "hidden-value-123"
     subprocess.run(
-        [str(BIN), "vault", "put", *vault, "--value", "-", "--force"],
+        [*SLV, "vault", "put", *vault, "--value", "-", "--force"],
         cwd=work, env=env, input="new value", check=True, capture_output=True, text=True, timeout=30,
     )
     assert run_isolated(["vault", "get", *vault], work, reader).stdout.strip() == "new value"
@@ -93,7 +111,7 @@ def paste(text: str, args: list[str], cwd: pathlib.Path, env: dict[str, str]) ->
     pid, master = pty.fork()
     if pid == 0:
         os.chdir(cwd)
-        os.execve(BIN, [str(BIN), *args], env)
+        os.execve(SLV[0], [*SLV, *args], env)
 
     def write(keys: bytes) -> None:
         with contextlib.suppress(OSError):
@@ -112,7 +130,7 @@ def paste(text: str, args: list[str], cwd: pathlib.Path, env: dict[str, str]) ->
         if not chunk:
             break
         shown += chunk
-        if keys and b"to submit." in shown:
+        if keys and b"or Ctrl+D:" in shown:
             if b"\x1b[?2004h" in shown:
                 keys = b"\x1b[200~" + keys + b"\x1b[201~"
             threading.Thread(target=write, args=(keys + b"\r\r\r",), daemon=True).start()
@@ -136,28 +154,153 @@ def check_pasted_texts(work: pathlib.Path, env: dict[str, str], secret_key: str)
     reader = {**env, "SLV_ENV_SECRET_KEY": secret_key}
     for name, (term, text) in texts.items():
         shown = paste(text, ["vault", "put", "-v", "pty.slv.yaml", "-n", name], work, {**env, "TERM": term})
-        shown, _, done = shown.partition("to submit.")[2].partition("Successfully")
+        shown, _, done = shown.partition("or Ctrl+D:")[2].partition("Added ")
         assert done, f"{name}: SLV doesn't come to an end: {shown[-300:]!r}"
         assert "secret" not in shown, f"{name}: a part of the secret is visible: {shown[-300:]!r}"
         got = run_isolated(["vault", "get", "-v", "pty.slv.yaml", "-n", name], work, reader).stdout
         assert got.removesuffix("\n") == text, f"{name}: {len(got)} characters instead of {len(text)}: {got[:300]!r}"
 
 
-def answer(args: list[str], keys: bytes, cwd: pathlib.Path, env: dict[str, str]) -> str:
-    """Answers a question with yes or no. Returns everything that was visible."""
-    pid, master = pty.fork()
-    if pid == 0:
-        os.chdir(cwd)
-        os.execve(BIN, [str(BIN), *args], env)
-    shown = read_until(master, b"(y/n)", 20)
-    os.write(master, keys)
-    with contextlib.suppress(OSError):
-        while chunk := os.read(master, 65536):
-            shown += chunk.decode("utf-8", "replace")
-    _, status = os.waitpid(pid, 0)
-    os.close(master)
-    assert status == 0, f"{args} ended with {status}: {shown}"
-    return shown
+def check_answers(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
+    """One key is an answer. Everything but `y` means no, or nothing."""
+    vault = ["-v", "pty.slv.yaml", "-n", "interactive_secret"]
+    question = "Replace interactive_secret in pty.slv.yaml? [y/N] "
+    reader = {**env, "SLV_ENV_SECRET_KEY": secret_key}
+
+    def value() -> str:
+        return run_isolated(["vault", "get", *vault], work, reader).stdout.removesuffix("\n")
+
+    def replace(keys: str, new: str) -> tuple[int, str]:
+        return talk(["vault", "put", *vault, "--value", new], [(question, keys)], work, env)
+
+    before = value()
+    for name, keys in (("n", "n"), ("Enter", "\r"), ("Esc", "\x1b"), ("Ctrl+D", "\x04"), ("up, x and n", "\x1b[Axn")):
+        code, shown = replace(keys, "not wanted")
+        assert (code, value()) == (1, before), f"{name}: {code}: {shown}"
+        assert shown == f"{question}n\nNothing was changed.\n", f"{name}: {shown!r}"
+    code, shown = replace("\x03", "not wanted")
+    assert (code, value()) == (-signal.SIGINT, before), f"Ctrl+C: {code}: {shown}"
+    # What somebody pastes here was meant for another place.
+    assert replace("\x1b[200~y\ry\r\x1b[201~n", "not wanted")[0] == 1 and value() == before
+    code, shown = replace("y", "by a single key")
+    assert (code, value()) == (0, "by a single key"), f"y: {code}: {shown}"
+    assert shown == f"{question}y\n✓ Replaced interactive_secret in pty.slv.yaml\n", repr(shown)
+
+    # Many write `yes` and Enter. The rest of that must never become a part of the secret.
+    prompt = "Value of interactive_secret (stays hidden). Press Enter three times to finish, or Ctrl+D:\n"
+    for habit in ("y", "y\r", "yes\r"):
+        steps = [(question, habit), (prompt, "line 1\rline 2\r\r\r")]
+        code, shown = talk(["vault", "put", *vault], steps, work, env)
+        assert (code, value()) == (0, "line 1\nline 2"), f"{habit!r}: {code}: {value()!r}: {shown!r}"
+        assert "line" not in shown, repr(shown)
+    code, shown = talk(["vault", "put", *vault], [(question, "y"), (prompt, "ended by Ctrl+D\x04")], work, env)
+    assert (code, value()) == (0, "ended by Ctrl+D"), f"{code}: {shown!r}"
+    code, shown = talk(["vault", "put", *vault, "--force"], [(prompt, "never mind\x03")], work, env)
+    assert (code, value()) == (-signal.SIGINT, "ended by Ctrl+D"), f"{code}: {shown!r}"
+    run_isolated(["vault", "put", *vault, "--force", "--value", before], work, env)
+
+    # Several names are one question, and it names all of them.
+    names = [f"IMPORTED_{number}" for number in range(8)]
+    (work / "many.env").write_text("".join(f"{name}=x\n" for name in names))
+    args = ["vault", "put", "-v", "pty.slv.yaml", "--file", "many.env"]
+    run_isolated(args, work, env)
+    code, shown = talk(args, [("[y/N] ", "y")], work, env)
+    assert code == 0 and all(name in shown for name in names), f"{code}: {shown}"
+
+
+def check_passwords(base: pathlib.Path, env: dict[str, str]) -> None:
+    """Whoever makes a mistake gets told what it is, and can try again."""
+    work, env = base / "work", {**env, "SLV_APP_DATA_DIR": str(base / "own")}
+    first, second, again = "New password: ", "The same again: ", "Try again: "
+    right = "Correct-Horse-1"
+    steps = [
+        (first, "short\r"), (again, ""), (first, right + "\r"), (second, "Correct-Horse-2\r"), (again, ""),
+        (first, right + "\r"), (second, right + "\r"),
+    ]
+    create = ["env", "new", "self", "-n", "alice", "--ecc"]
+    code, shown = talk(create, [(first, "\x04")], work, env)
+    assert code == 1 and shown.endswith(f"\n{first}\nerror: nothing was entered\n"), f"{code}: {shown}"
+    assert not list((base / "own").glob(".self")), "Ctrl+D has created an environment"
+    code, shown = talk(create, steps, work, env)
+    assert code == 0 and "✓ Created your environment alice" in shown, f"{code}: {shown}"
+    assert "Your password needs at least 10 characters, an upper-case letter" in shown, shown
+    assert "the password still needs at least 10 characters, an upper-case letter, a digit and" in shown, shown
+    assert "the two were not the same" in shown and "orse" not in shown, shown
+
+    # SLV doesn't offer to remember the password, because there is no keychain here.
+    run_isolated(["vault", "new", "-v", "own.slv.yaml", "--env-self"], work, env)
+    run_isolated(["vault", "put", "-v", "own.slv.yaml", "-n", "A", "--value", "mine"], work, env)
+    get, question = ["vault", "get", "-v", "own.slv.yaml", "-n", "A"], "Password of your environment: "
+    for wrong in ("wrong", ""):
+        code, shown = talk(get, [(question, wrong + "\r"), ("Try again.", ""), (question, right + "\r")], work, env)
+        assert code == 0 and shown.endswith("\nmine\n"), f"{wrong!r}: {code}: {shown}"
+    code, shown = talk(get, [(question, "\x04")], work, env)
+    assert (code, shown) == (1, f"{question}\nerror: nothing was entered\n"), f"{code}: {shown}"
+    code, shown = talk(get, [(question, "wrong\r")] * 3, work, env)
+    assert code == 4 and "error: the password is wrong" in shown, f"{code}: {shown}"
+    proc = subprocess.run([*SLV, *get], cwd=work, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True)
+    assert proc.returncode == 4 and "SLV_ENV_SECRET_PASSWORD" in proc.stderr, f"{proc.returncode}: {proc.stderr}"
+
+    # Nobody can undo these, so they take the whole word.
+    (own,), whole = (base / "own").glob(".self"), "Type yes to go on: "
+    before = own.read_text()
+    for args in (create, ["system", "reset"], ["system", "reset", "--yes"]):
+        for answer in ("y\r", "\r", "no\r", "\x04"):
+            code, shown = talk(args, [(whole, answer)], work, env)
+            assert code == 1 and own.read_text() == before, f"{args}, {answer!r}: {code}: {shown}"
+            assert "Secret Binding:  SLV_ESB_" in shown and shown.endswith("\nNothing was changed.\n"), shown
+    code, shown = talk(["system", "reset"], [(whole, "yes\r")], work, env)
+    assert code == 0 and not (base / "own").exists(), f"{code}: {shown}"
+    # Now there is nothing left, and that is what the command is for.
+    run_isolated(["system", "reset", "--yes"], work, env)
+
+    # The other way around, with a definition and a binding that nobody sees.
+    fields = dict(re.findall(r"^(Secret Binding|Env Definition): +(\S+)$", shown, re.MULTILINE))
+    use, prompt = ["env", "set-self", "-e", fields["Env Definition"]], "Secret binding (stays hidden): "
+    binding = fields["Secret Binding"]
+    code, shown = talk(use, [(prompt, binding[:-20] + "\r")], work, env)
+    assert code == 1 and "or only a part of one" in shown and not (base / "own/.self").exists(), f"{code}: {shown}"
+    code, shown = talk(use, [(prompt, binding + "\r")], work, env)
+    assert code == 0 and "✓ This computer uses the environment alice now" in shown, f"{code}: {shown}"
+    assert own.read_text() == before
+
+
+LOOK = """
+look.slv.yaml    3 values, 1 reader
+
+NAME        VALUE                    TYPE     ENCRYPTED
+API_KEY     pay-4fQ2m9LkVx7T         secret   01 Jan 2026, 12:00
+LOG_LEVEL   info                     plain
+MOTTO       Keep it in the open,     secret   01 Jan 2026, 12:00
+            but keep it closed.
+
+READER      PUBLIC KEY
+(unknown)   SLV_EPK_AEAU…WXYZ
+"""
+
+
+def check_look(work: pathlib.Path, env: dict[str, str]) -> None:
+    """In a terminal, everything fits into the window, and long keys are short."""
+    public_key, secret_key = new_environment("ci", work, env)
+    vault, reader = ["-v", "look.slv.yaml"], {**env, "SLV_ENV_SECRET_KEY": secret_key}
+    run_isolated(["vault", "new", *vault, "-k", public_key], work, env)
+    for name, value, *more in (
+        ("API_KEY", "pay-4fQ2m9LkVx7T"),
+        ("MOTTO", "Keep it in the open, but keep it closed."),
+        ("LOG_LEVEL", "info", "--plaintext"),
+    ):
+        run_isolated(["vault", "put", *vault, "-n", name, "--value", value, *more], work, env)
+    code, shown = talk(["vault", *vault], [], work, reader, 64)
+    same_every_time = re.sub(r"\d\d \w{3} \d{4}, \d\d:\d\d", "01 Jan 2026, 12:00", shown)
+    same_every_time = same_every_time.replace(f"…{public_key[-4:]}\n", "…WXYZ\n")
+    assert code == 0 and f"\n{same_every_time}" == LOOK, shown
+    code, shown = talk(["vault", *vault], [], work, env, 64)
+    assert code == 0 and shown.startswith("The values stay locked: "), shown
+    assert "(locked)" in shown and "info" in shown and "pay" not in shown, shown
+
+    code, shown = talk(["version"], [], work, env)
+    assert "▓▓▓" in shown and "SLV Version  : v" in shown, shown
+    assert "▓" not in run_isolated(["version"], work, env).stdout
 
 
 def check_restore(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
@@ -170,20 +313,21 @@ def check_restore(work: pathlib.Path, env: dict[str, str], secret_key: str) -> N
             git = ["git", "-c", "user.name=Alice", "-c", "user.email=alice@example.com", *args]
             subprocess.run(git, cwd=work, env=env, check=True, timeout=30)
 
-    def restore(keys: bytes, expected: str) -> str:
-        shown = answer(["vault", "restore", *vault, "--commit", "HEAD~1"], keys, work, env)
+    def restore(key: str, expected: str) -> str:
+        code, shown = talk(["vault", "restore", *vault, "--commit", "HEAD~1"], [("[y/N] ", key)], work, env)
         got = run_isolated(["vault", "get", *vault], work, reader).stdout.strip()
         assert got == expected, f"{got!r} instead of {expected!r}: {shown}"
+        assert code == (0 if key == "y" else 1), f"{key} ended with {code}: {shown}"
         return shown
 
     subprocess.run(["git", "init", "--quiet"], cwd=work, env=env, check=True, timeout=30)
     commit("Add a vault")
     run_isolated(["vault", "put", *vault, "--value", "second value", "--force"], work, env)
     commit("Change a secret")
-    assert "isn't in any commit" not in restore(b"n\n", "second value")
+    assert "is in no commit" not in restore("n", "second value")
     run_isolated(["vault", "put", *vault, "--value", "not committed", "--force"], work, env)
-    assert "isn't in any commit" in restore(b"n\n", "not committed")
-    restore(b"y\n", "new value")
+    assert "is in no commit" in restore("n", "not committed")
+    restore("y", "new value")
 
 
 def check_without_data_directory(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
@@ -194,7 +338,7 @@ def check_without_data_directory(work: pathlib.Path, env: dict[str, str], secret
     got = run_isolated(["vault", "get", "-v", "pty.slv.yaml", "-n", "interactive_secret"], work, env)
     assert got.stdout.strip() == "new value", got.stdout
     proc = subprocess.run(
-        [str(BIN), "profile", "new", "http", "--name", "x", "--url", "http://127.0.0.1:1"],
+        [*SLV, "profile", "new", "http", "--name", "x", "--url", "http://127.0.0.1:1"],
         cwd=work, env=env, capture_output=True, text=True, timeout=30,
     )
     assert proc.returncode == 1 and proc.stderr.strip(), f"{proc.returncode}: {proc.stdout}{proc.stderr}"
@@ -245,6 +389,7 @@ def main() -> int:
             "SLV_APP_DATA_DIR": str(base / "app"),
             "TERM": "xterm-256color",
             "NO_COLOR": "1",
+            **keychain.ENV,
         }
         work = base / "work"
         out = run_isolated(["env", "new", "service", "direct", "--name", "pty-test"], work, env).stdout
@@ -252,103 +397,21 @@ def main() -> int:
         sk = next(line.split(":", 1)[1].strip() for line in out.splitlines() if line.strip().startswith("Secret Key:"))
         run_isolated(["vault", "new", "-v", "pty.slv.yaml", "--env-pubkey", pk], work, env)
 
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-        def attach_tty() -> None:
-            os.setsid()
-            fcntl.ioctl(0, termios.TIOCSCTTY, 0)
-
-        proc = subprocess.Popen(
-            [str(BIN), "vault", "put", "-v", "pty.slv.yaml", "--name", "interactive_secret"],
-            cwd=work,
-            env=env,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            close_fds=True,
-            preexec_fn=attach_tty,
-        )
-        os.close(slave)
-        try:
-            prompt = read_until(master, b"Enter the secret value")
-            assert "interactive_secret" in prompt
-            os.write(master, b"hidden-value-123\n\n\n")
-            deadline = time.time() + 5
-            while time.time() < deadline and proc.poll() is None:
-                ready, _, _ = select.select([master], [], [], 0.1)
-                if ready:
-                    try:
-                        os.read(master, 65536)
-                    except OSError:
-                        break
-            proc.wait(timeout=5)
-            if proc.returncode != 0:
-                print(f"interactive put exited with {proc.returncode}", file=sys.stderr)
-                return 1
-        finally:
-            try:
-                os.close(master)
-            except OSError:
-                pass
-            if proc.poll() is None:
-                proc.kill()
-        get_env = dict(env)
-        get_env["SLV_ENV_SECRET_KEY"] = sk
+        put = ["vault", "put", "-v", "pty.slv.yaml", "--name", "interactive_secret"]
+        code, shown = talk(put, [("Value of interactive_secret", "hidden-value-123\n\n\n")], work, env)
+        assert code == 0 and "hidden-value" not in shown, f"{code}: {shown}"
         got = run_isolated(
-            ["vault", "get", "-v", "pty.slv.yaml", "-n", "interactive_secret"], work, get_env
+            ["vault", "get", "-v", "pty.slv.yaml", "-n", "interactive_secret"], work, {**env, "SLV_ENV_SECRET_KEY": sk}
         ).stdout.strip()
-        if got != "hidden-value-123":
-            print(f"unexpected secret value: {got!r}", file=sys.stderr)
-            return 1
-
-        # Overwrite prompt: answering "n" aborts without changing the stored value.
-        master, slave = pty.openpty()
-        fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-        proc = subprocess.Popen(
-            [str(BIN), "vault", "put", "-v", "pty.slv.yaml", "--name", "interactive_secret", "--value", "replacement"],
-            cwd=work,
-            env=env,
-            stdin=slave,
-            stdout=slave,
-            stderr=slave,
-            close_fds=True,
-            preexec_fn=attach_tty,
-        )
-        os.close(slave)
-        try:
-            prompt = read_until(master, b"overwrite")
-            assert "Secret already exists" in prompt
-            os.write(master, b"n\n")
-            deadline = time.time() + 5
-            while time.time() < deadline and proc.poll() is None:
-                ready, _, _ = select.select([master], [], [], 0.1)
-                if ready:
-                    try:
-                        os.read(master, 65536)
-                    except OSError:
-                        break
-            proc.wait(timeout=5)
-            if proc.returncode != 0:
-                print(f"overwrite prompt exited with {proc.returncode}", file=sys.stderr)
-                return 1
-        finally:
-            try:
-                os.close(master)
-            except OSError:
-                pass
-            if proc.poll() is None:
-                proc.kill()
-        got = run_isolated(
-            ["vault", "get", "-v", "pty.slv.yaml", "-n", "interactive_secret"], work, get_env
-        ).stdout.strip()
-        if got != "hidden-value-123":
-            print(f"value changed after declining overwrite: {got!r}", file=sys.stderr)
-            return 1
+        assert got == "hidden-value-123", f"unexpected secret value: {got!r}"
+        check_look(work, env)
+        check_answers(work, env, sk)
         check_unanswered_questions(work, env, sk)
         check_pasted_texts(work, env, sk)
         check_without_data_directory(work, env, sk)
         check_restore(work, env, sk)
         check_root_environment(base, env)
+        check_passwords(base, env)
     print("questions of slv: ok")
     return 0
 

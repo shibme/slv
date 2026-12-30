@@ -27,7 +27,7 @@ const STEPS: Step[] = [
     title: 'Create a vault',
     text: html`A vault is a file. When you create it, you say who can read it. Here, that is you and the pipeline, which is called <code>ci</code>.`,
     command: 'slv vault new -v shop.slv.yaml --env-self -s ci',
-    output: ['Created vault: shop.slv.yaml'],
+    output: ['✓ Created shop.slv.yaml for ci and alice'],
     scene: html`<p>Readers</p><ul>${row('person', 'You', 'with your own key')}${row('branch', 'ci', 'the pipeline')}</ul>`,
   },
   {
@@ -36,7 +36,7 @@ const STEPS: Step[] = [
     title: 'Anyone adds secrets',
     text: html`SLV encrypts each value with the public key in the file. So everyone in the team can add a secret, even those who can’t read any.`,
     command: 'slv vault put -v shop.slv.yaml -n API_KEY',
-    output: ['Enter the secret value for API_KEY:', 'Successfully added/updated secret API_KEY into the vault shop.slv.yaml'],
+    output: ['Value of API_KEY (stays hidden). Press Enter three times to finish, or Ctrl+D:', '✓ Added API_KEY to shop.slv.yaml'],
     scene: html`<p>A colleague types</p><div class="scene-value"><span>pay-4fQ2m9LkVx7T</span>${icon('arrow')}${icon('lock')}</div><small>Takes no key</small>`,
   },
   {
@@ -54,7 +54,7 @@ const STEPS: Step[] = [
     title: 'Let production in',
     text: html`Production is a reader like any other. SLV encrypts the key of the vault once more, for the cluster called <code>prod</code>. Nothing else in the file changes.`,
     command: 'slv vault access grant -v shop.slv.yaml -s prod',
-    output: ['Added vault access: shop.slv.yaml'],
+    output: ['✓ prod can read shop.slv.yaml now'],
     scene: html`<p>Readers</p><ul>${row('person', 'You', 'with your own key')}${row('branch', 'ci', 'the pipeline')}${row('cube', 'prod', 'the cluster')}</ul>`,
   },
   {
@@ -63,7 +63,7 @@ const STEPS: Step[] = [
     title: 'Start your program',
     text: html`Each reader opens the vault with its own key, and your program gets the values as environment variables. Nothing is written to disk.`,
     command: 'slv vault run -v shop.slv.yaml -- npm start',
-    output: ['Running command [npm start] with secrets loaded as environment variables from the vault shop.slv.yaml.', 'The shop is open.'],
+    output: ['The shop is open.'],
     scene: html`<p>Inside your program</p><div class="scene-env"><b>API_KEY</b><span>pay-4fQ2m9LkVx7T</span></div><small>Gone when it ends</small>`,
   },
 ];

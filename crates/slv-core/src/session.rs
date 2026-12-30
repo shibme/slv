@@ -3,7 +3,7 @@
 use crate::config;
 use crate::crypto::{CryptoError, SecretKey};
 use crate::environments::Environment;
-use crate::envproviders;
+use crate::envproviders::{self, ProviderError};
 use crate::profiles;
 use base64::Engine;
 use k8s_openapi::api::core::v1::{ConfigMap, Secret};
@@ -30,20 +30,20 @@ const TOKEN_FILE: &str = "/var/run/secrets/kubernetes.io/serviceaccount/token";
 
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum SessionError {
-    #[error("environment access not configured")]
+    #[error("SLV has no key on this computer")]
     NotConfigured,
+    #[error("{ENVAR_SLV_ENV_SECRET_KEY} has something else in it than a secret key")]
+    NoSecretKeyInVariable,
+    #[error("{ENVAR_SLV_ENV_SECRET_BINDING} has something else in it than a secret binding")]
+    NoBindingInVariable,
+    #[error(transparent)]
+    Provider(#[from] ProviderError),
     #[error("{0}")]
     Message(String),
 }
 
 impl From<CryptoError> for SessionError {
     fn from(error: CryptoError) -> Self {
-        SessionError::Message(error.to_string())
-    }
-}
-
-impl From<envproviders::ProviderError> for SessionError {
-    fn from(error: envproviders::ProviderError) -> Self {
         SessionError::Message(error.to_string())
     }
 }
@@ -141,11 +141,15 @@ fn initialize_session_with(
     if let Some(value) = secret_key_str
         && !value.is_empty()
     {
-        let key = SecretKey::from_string(value)?;
+        let key = SecretKey::from_string(value).map_err(|error| match error {
+            CryptoError::InvalidSecretKeyFormat => SessionError::NoSecretKeyInVariable,
+            error => error.into(),
+        })?;
         session.secret_key = Some(key);
     }
     if session.secret_key.is_none() {
         let mut binding = binding_str.unwrap_or("").to_string();
+        let is_from_variable = !binding.is_empty();
         if binding.is_empty()
             && let Some(env) = self_env
         {
@@ -154,7 +158,13 @@ fn initialize_session_with(
             session.initialized = true;
         }
         if !binding.is_empty() {
-            let key = envproviders::get_secret_key_from_secret_binding(&binding)?;
+            let key = envproviders::get_secret_key_from_secret_binding(&binding);
+            let key = key.map_err(|error| match error {
+                ProviderError::InvalidBindingFormat if is_from_variable => {
+                    SessionError::NoBindingInVariable
+                }
+                error => error.into(),
+            })?;
             session.secret_key = Some(key);
         }
     }
@@ -258,7 +268,7 @@ fn block_on<F: Future>(future: F) -> F::Output {
 async fn kube_client() -> Result<kube::Client, SessionError> {
     let config = kube::Config::infer()
         .await
-        .map_err(|e| SessionError::Message(format!("failed to get kubeconfig: {e}")))?;
+        .map_err(|e| SessionError::Message(format!("the kubeconfig can't be read: {e}")))?;
     kube::Client::try_from(config).map_err(|e| SessionError::Message(e.to_string()))
 }
 
@@ -434,7 +444,7 @@ async fn get_public_key_from_k8s_with_client(
 ) -> Result<String, SessionError> {
     let Some(config_map) = get_config_map_json(client, namespace, SLV_K8S_CONFIG_MAP).await? else {
         return Err(SessionError::Message(format!(
-            "configmap {SLV_K8S_CONFIG_MAP} not found"
+            "there is no config map {SLV_K8S_CONFIG_MAP}"
         )));
     };
     let key = if pq {
@@ -447,7 +457,7 @@ async fn get_public_key_from_k8s_with_client(
         .map(str::to_string)
         .ok_or_else(|| {
             SessionError::Message(format!(
-                "public key not found in configmap: {SLV_K8S_CONFIG_MAP}"
+                "the config map {SLV_K8S_CONFIG_MAP} has no public key"
             ))
         })
 }
@@ -485,7 +495,10 @@ pub fn get_k8s_cluster_info_from_kubeconfig(
         .iter()
         .find(|c| c.name == current_context)
         .ok_or_else(|| {
-            SessionError::Message(format!("context {current_context} not found in kubeconfig"))
+            SessionError::Message(match current_context.as_str() {
+                "" => "the kubeconfig has no current context".to_string(),
+                context => format!("there is no context {context} in the kubeconfig"),
+            })
         })?;
     let context_details = context.context.clone().unwrap_or_default();
     let cluster_name = context_details.cluster.clone();
@@ -494,7 +507,9 @@ pub fn get_k8s_cluster_info_from_kubeconfig(
         .iter()
         .find(|c| c.name == cluster_name)
         .ok_or_else(|| {
-            SessionError::Message(format!("cluster {cluster_name} not found in kubeconfig"))
+            SessionError::Message(format!(
+                "there is no cluster {cluster_name} in the kubeconfig"
+            ))
         })?;
     let cluster_details = cluster.cluster.clone().unwrap_or_default();
     Ok((
@@ -506,7 +521,7 @@ pub fn get_k8s_cluster_info_from_kubeconfig(
 
 pub fn get_k8s_cluster_info() -> Result<(String, String, String), SessionError> {
     let kubeconfig = Kubeconfig::read()
-        .map_err(|e| SessionError::Message(format!("failed to get raw kubeconfig: {e}")))?;
+        .map_err(|e| SessionError::Message(format!("the kubeconfig can't be read: {e}")))?;
     get_k8s_cluster_info_from_kubeconfig(&kubeconfig)
 }
 
@@ -566,7 +581,7 @@ mod tests {
             get_k8s_cluster_info_from_kubeconfig(&missing_ctx)
                 .unwrap_err()
                 .to_string(),
-            "context missing not found in kubeconfig"
+            "there is no context missing in the kubeconfig"
         );
         let missing_cluster: Kubeconfig = serde_json::from_value(serde_json::json!({
             "current-context": "ctx",
@@ -579,7 +594,7 @@ mod tests {
             get_k8s_cluster_info_from_kubeconfig(&missing_cluster)
                 .unwrap_err()
                 .to_string(),
-            "cluster nope not found in kubeconfig"
+            "there is no cluster nope in the kubeconfig"
         );
     }
 

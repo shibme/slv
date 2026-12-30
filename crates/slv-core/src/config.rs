@@ -113,7 +113,13 @@ pub fn get_app_data_dir() -> Result<PathBuf, String> {
 
 /// Deletes everything that SLV keeps on this computer.
 pub fn reset_app_data_dir() -> Result<(), String> {
-    std::fs::remove_dir_all(get_app_data_dir()?).map_err(|e| e.to_string())
+    let dir = get_app_data_dir()?;
+    match std::fs::remove_dir_all(&dir) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("{}: {error}", dir.display()))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Compiler version recorded for the Rust version-info line.

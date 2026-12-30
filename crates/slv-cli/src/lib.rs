@@ -3,31 +3,37 @@
 #![forbid(unsafe_code)]
 
 mod completion;
+mod failure;
 mod history;
 mod output;
+mod show;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use clap::error::{ContextKind, ContextValue};
 use clap::{ArgAction, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueHint};
 use completion::Shell;
+use failure::Failure;
 use output::{
-    TableCell, TableColumn, one_line, print_error, print_file, print_value, render_light_table,
-    say, write_out,
+    DataFormat, all, colors_enabled, count, done, list, note, one_line, print_failure, print_file,
+    print_value, print_warning, printable, say, write_error, write_out,
 };
+use show::{Cluster, EnvDetails};
 use slv_core::config;
-use slv_core::crypto::PublicKey;
-use slv_core::environments::{self, Environment};
-use slv_core::envproviders;
+use slv_core::crypto::{PublicKey, shorten_key};
+use slv_core::environments::{self, Environment, EnvironmentError};
+use slv_core::envproviders::{self, ProviderError, SecretBinding};
 use slv_core::export::{self, Entry, Format};
 use slv_core::helpers;
+use slv_core::history::Names;
 use slv_core::input;
 use slv_core::notices;
 use slv_core::profiles::{self, Profile, ProfileError};
 use slv_core::session;
-use slv_core::vaults::{Vault, VaultError};
+use slv_core::vaults::{Vault, VaultError, is_vault_file_name};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::IsTerminal;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::Duration;
 
@@ -43,6 +49,9 @@ struct Cli {
     /// Show version information
     #[arg(short = 'v', long = "version")]
     pub version: bool,
+    /// Only show results, questions and problems, but not what was done
+    #[arg(long = "quiet", global = true, display_order = 900)]
+    pub quiet: bool,
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
@@ -50,7 +59,11 @@ struct Cli {
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Show version information
-    Version,
+    Version {
+        /// Print it for scripts
+        #[arg(long = "format", value_enum, ignore_case = true)]
+        format: Option<DataFormat>,
+    },
     /// Manage what SLV keeps on this computer
     #[command(aliases = ["systems"])]
     System {
@@ -84,6 +97,9 @@ enum Commands {
             global = true
         )]
         vault: Option<String>,
+        /// Print what is in the vault for scripts, without the values. This takes no key
+        #[arg(long = "format", value_enum, ignore_case = true)]
+        format: Option<DataFormat>,
         #[command(subcommand)]
         command: Option<VaultCommands>,
     },
@@ -154,9 +170,12 @@ enum EnvCommands {
             value_delimiter = ','
         )]
         env_search: Vec<String>,
-        /// Show the definitions as well
+        /// Show the whole keys and the definitions as well
         #[arg(long = "show-env-def")]
         show_env_def: bool,
+        /// Print them for scripts
+        #[arg(long = "format", value_enum, ignore_case = true)]
+        format: Option<DataFormat>,
     },
     /// Remove environments from the active profile
     #[command(name = "rm", aliases = ["remove", "delete", "del"])]
@@ -183,6 +202,9 @@ enum EnvCommands {
         /// The environment of the current Kubernetes cluster
         #[arg(long = "env-k8s")]
         env_k8s: bool,
+        /// Don't ask
+        #[arg(short = 'y', long = "yes")]
+        yes: bool,
     },
     /// Use an existing environment on this computer
     #[command(
@@ -198,6 +220,9 @@ enum EnvCommands {
             required = true
         )]
         env_def: String,
+        /// Print it for scripts
+        #[arg(long = "format", value_enum, ignore_case = true)]
+        format: Option<DataFormat>,
     },
     /// Show one environment
     #[command(aliases = ["describe", "view", "display"])]
@@ -205,6 +230,9 @@ enum EnvCommands {
         /// Show what is in this definition, which starts with SLV_EDS_
         #[arg(short = 'e', long = "env-def", value_name = "DEFINITION")]
         env_def: Option<String>,
+        /// Print it for scripts
+        #[arg(long = "format", value_enum, ignore_case = true, global = true)]
+        format: Option<DataFormat>,
         #[command(subcommand)]
         sub: Option<EnvShowSub>,
     },
@@ -238,6 +266,9 @@ struct EnvNew {
     /// Use a classic key instead of a quantum-safe one
     #[arg(long = "ecc", global = true)]
     ecc: bool,
+    /// Print it for scripts
+    #[arg(long = "format", value_enum, ignore_case = true, global = true)]
+    format: Option<DataFormat>,
     #[command(subcommand)]
     sub: EnvNewSub,
 }
@@ -381,7 +412,11 @@ enum ProfileCommands {
     },
     /// List the profiles on this computer
     #[command(aliases = ["ls"])]
-    List,
+    List {
+        /// Print them for scripts, along with their addresses
+        #[arg(long = "format", value_enum, ignore_case = true)]
+        format: Option<DataFormat>,
+    },
     /// Update the copy of the active profile now
     #[command(aliases = ["pull"])]
     Sync,
@@ -473,9 +508,12 @@ struct VaultListArgs {
     /// Also look in all folders below
     #[arg(short = 'r', long = "recursive")]
     recursive: bool,
-    /// Show names, and how many secrets and readers there are
+    /// Show names, and how many values and readers there are
     #[arg(short = 'l', long = "details")]
     details: bool,
+    /// Print what is in them for scripts, without the values. This takes no key
+    #[arg(long = "format", value_enum, ignore_case = true)]
+    format: Option<DataFormat>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -589,8 +627,8 @@ enum VaultCommands {
         #[arg(short = 'n', long = "name")]
         name: Option<String>,
         /// Print it for scripts
-        #[arg(long = "format", value_enum)]
-        format: Option<history::Format>,
+        #[arg(long = "format", value_enum, ignore_case = true)]
+        format: Option<DataFormat>,
     },
     /// Bring secrets back as they were at a commit
     #[command(next_display_order = 1)]
@@ -690,7 +728,7 @@ enum VaultCommands {
         #[arg(long = "ecc", global = true)]
         ecc: bool,
         #[command(subcommand)]
-        sub: Option<VaultAccessSub>,
+        sub: VaultAccessSub,
     },
 }
 
@@ -704,248 +742,202 @@ enum VaultAccessSub {
     Remove,
 }
 
-const VERSION_ART: &str = r#" ▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓  
-▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
- ▓▓▓▓▓▓▓▓▓▓▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒
-   ▓▓▓▓▓▓▓▓▓▓▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒  
-    ▓▓▓▓▓▓▓▓▓▓▓   ░░░░░▒▒▒▒▒   
-      ▓▓▓▓▓▓▓▓▓▓ ░░░░░▒▒▒▒     
-       ▓▓▓▓▓▓▓▓▓▓░░░▒▒▒▒       
-         ▓▓▓▓▓▓▓▓▓▓▒▒▒▒        
-           ▓▓▓▓▓▓▓▓▓▓          
-         ░░░░░▓▓▓▓▓▓▓▓▓        
-        ░░░░░▒▒▒▓▓▓▓▓▓▓▓       
-      ░░░░░░▒▒▒  ▓▓▓▓▓▓▓▓▓     
-    ░░░░░░▒▒▒▒    ▓▓▓▓▓▓▓▓▓▓   
-   ░░░░░░▒▒▒▒▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓  
- ░░░░░░▒▒▒▒▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓▓
-░░░░░▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒
- ░░░▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒▒   "#;
-
-fn show_vault(vault: &Vault) -> Result<(), String> {
-    let items = vault.get_all_items().map_err(|e| e.to_string())?;
-    let hash_found = items.values().any(|item| !item.hash().is_empty());
-    let mut headers: Vec<&str> = vec!["Name", "Value", "Type", "Encrypted At"];
-    if hash_found {
-        headers.push("Hash");
-    }
-    let mut data_rows = Vec::new();
-    for (name, item) in &items {
-        let value = if vault.is_locked() {
-            "(Locked)".to_string()
-        } else {
-            item.value_string()
-                .map_err(|e| format!("error getting value for {name}: {e}"))?
-        };
-        let item_type = if item.is_plaintext() {
-            "Plain Text"
-        } else {
-            "Secret"
-        };
-        let encrypted_at = item
-            .encrypted_at()
-            .map(|dt| {
-                dt.with_timezone(&chrono::Local)
-                    .format("%d-%b-%Y %H:%M:%S")
-                    .to_string()
-            })
-            .unwrap_or_else(|| "N/A".to_string());
-        let mut row = vec![
-            TableCell::plain(name),
-            TableCell::plain(value),
-            TableCell::plain(item_type),
-            TableCell::plain(encrypted_at),
-        ];
-        if hash_found {
-            row.push(TableCell::plain(item.hash()));
-        }
-        data_rows.push(row);
-    }
-    say!("Vault Name: {}", vault.name());
-    say!("Vault Data:");
-    write_out(render_light_table(&headers, &data_rows, None).as_bytes());
-
-    let accessors = vault.list_accessors().map_err(|e| e.to_string())?;
-    let profile = profiles::get_active_profile().ok();
-    let root = profile.as_ref().and_then(|p| p.get_root().ok().flatten());
-    let self_env = Environment::get_self();
-    let mut access_rows = Vec::new();
-    for accessor in accessors {
-        let pub_key = accessor.to_slv_string().map_err(|e| e.to_string())?;
-        let (kind, name) = if self_env
-            .as_ref()
-            .is_some_and(|env| env.public_key == pub_key)
-        {
-            ("Self".to_string(), self_env.as_ref().unwrap().name.clone())
-        } else if root.as_ref().is_some_and(|env| env.public_key == pub_key) {
-            ("Root".to_string(), root.as_ref().unwrap().name.clone())
-        } else if let Some(profile) = &profile
-            && let Ok(Some(env)) = profile.get_env(&pub_key)
-        {
-            (
-                if env.env_type == environments::USER {
-                    "User".to_string()
-                } else {
-                    "Service".to_string()
-                },
-                env.name,
-            )
-        } else {
-            ("Unknown".to_string(), String::new())
-        };
-        access_rows.push(vec![
-            TableCell::plain(pub_key),
-            TableCell::plain(kind),
-            TableCell::plain(name),
-        ]);
-    }
-    say!("Accessible by:");
-    let table = render_light_table(&["Public Key", "Type", "Name"], &access_rows, None);
-    write_out(table.as_bytes());
-    Ok(())
-}
-
-pub fn version_info() -> String {
-    let committed_at = chrono::DateTime::parse_from_rfc3339(config::COMMIT_DATE)
-        .ok()
-        .map(|dt| {
-            dt.with_timezone(&chrono::Local)
-                .format("%d %b %Y %I:%M:%S %p %Z")
-                .to_string()
-        })
-        .unwrap_or_default();
-    format!(
-        "{VERSION_ART}\n\
-SLV (Secure Local Vault) : Securely store, share, and access secrets alongside the codebase.\n\
--------------------------------------------------\n\
-SLV Version  : {}\n\
-Built At     : {}\n\
-Release      : {}\n\
-Git Commit   : {}\n\
-Web          : {}\n\
-Platform     : {}/{}\n\
-Rust Version : {}",
-        config::VERSION,
-        committed_at,
-        config::RELEASE_URL,
-        config::FULL_COMMIT,
-        config::WEBSITE,
-        config::os_name(),
-        config::arch_name(),
-        config::RUST_VERSION
-    )
-}
-
-fn show_env(env: &Environment, include_eds: bool, omit_binding_from_eds: bool) {
-    show_env_with_def(env, include_eds, omit_binding_from_eds, None);
-}
-
-fn show_env_with_def(
-    env: &Environment,
-    include_eds: bool,
-    omit_binding_from_eds: bool,
-    original_def: Option<&str>,
-) {
-    let mut rows: Vec<(&str, String)> = vec![
-        ("Public Key:", env.public_key.clone()),
-        ("Name:", env.name.clone()),
-        ("Email:", env.email.clone()),
-        ("Tags:", format!("[{}]", env.tags.join(" "))),
-        ("Type:", env.env_type.clone()),
-    ];
-    if !env.binding.is_empty() {
-        rows.push(("Secret Binding:", env.binding.clone()));
-    }
-    let width = rows.iter().map(|(l, _)| l.len()).max().unwrap_or(0) + 2;
-    for (label, value) in rows {
-        say!("{label:<width$}{}", one_line(&value));
-    }
-    let generated_def = env.to_def_str(omit_binding_from_eds).ok();
-    let def = original_def.or(generated_def.as_deref());
-    if include_eds && let Some(def) = def {
-        say!("------------------------------------------------------------");
-        say!("{:<17}{}", "Env Definition:", def);
-    }
-}
-
 fn bool_flag(value: Option<bool>) -> bool {
     value.unwrap_or(true)
-}
-
-fn require_vault(vault: &Option<String>) -> Result<String, String> {
-    vault
-        .clone()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| "required flag(s) \"vault\" not set".to_string())
-}
-
-fn unlock_vault(vault: &mut Vault) -> Result<(), String> {
-    if vault.is_locked() {
-        let key = session::get_secret_key().map_err(|e| e.to_string())?;
-        vault.unlock(&key).map_err(|e| e.to_string())?;
-    }
-    Ok(())
 }
 
 /// Notices go where they don't mix with the output that a script reads.
 fn show_notices() {
     for notice in notices::take() {
-        print_error(&format!("Warning: {notice}"));
+        print_warning(&notice);
     }
 }
 
-/// Asks before something is replaced or deleted. A person may decline, which is no error.
-/// If nobody is at the terminal, a script has to learn that nothing has happened.
-fn confirm(question: &str, expected: &str, otherwise: &str) -> Result<bool, String> {
-    let confirmed = input::get_confirmation(question, expected).unwrap_or(false);
-    if !confirmed && !input::is_interactive() {
-        say!();
-        return Err(otherwise.to_string());
-    }
-    Ok(confirmed)
+/// Asks before something is replaced or deleted. If nobody can answer, a script has to learn that
+/// nothing has happened, and how it could.
+fn confirm(question: &str, otherwise: Failure) -> Result<(), Failure> {
+    check_answer(input::confirm(&printable(question)), otherwise)
 }
 
-fn resolve_public_keys(
+/// The same for what nobody can undo, so a single key is not enough.
+fn confirm_with_yes(question: &str, otherwise: Failure) -> Result<(), Failure> {
+    check_answer(input::confirm_with_yes(&printable(question)), otherwise)
+}
+
+fn check_answer(answer: Result<bool, String>, otherwise: Failure) -> Result<(), Failure> {
+    match answer {
+        Ok(true) => Ok(()),
+        _ if !input::is_interactive() => Err(otherwise),
+        _ => Err(Failure::declined("Nothing was changed.")),
+    }
+}
+
+/// Asks for a text that stays hidden, or says how to pass it if there is nobody to ask.
+fn ask_for(what: &str, otherwise: &str) -> Result<Vec<u8>, Failure> {
+    let answer = input::get_multi_line_hidden_input(&printable(what));
+    answer.map_err(|error| {
+        let advice = match error == input::NO_TERMINAL {
+            true => otherwise,
+            false => "",
+        };
+        Failure::from(error).with_advice(advice)
+    })
+}
+
+fn read_file(file: &str) -> Result<Vec<u8>, Failure> {
+    check_file(file)?;
+    std::fs::read(file).map_err(|error| format!("{file}: {error}").into())
+}
+
+fn check_file(file: &str) -> Result<(), Failure> {
+    match Path::new(file).exists() {
+        true => Ok(()),
+        false => Err(Failure::not_found(format!("there is no file {file}"))),
+    }
+}
+
+/// The vault behind `-v`, which has to be there.
+fn required(vault: Option<String>) -> Result<String, Failure> {
+    vault.filter(|file| !file.is_empty()).ok_or_else(|| {
+        Failure::wrong_use("this command needs a vault")
+            .with_advice("Name it with -v, such as -v shop.slv.yaml.")
+    })
+}
+
+fn open_vault(file: &str) -> Result<Vault, Failure> {
+    Vault::open(file).map_err(|error| explain(error, file))
+}
+
+/// Says which vault has the problem.
+fn explain(error: VaultError, file: &str) -> Failure {
+    match error {
+        VaultError::NotFound => {
+            let mut files = [".slv.yaml", ".slv.yml", ".slv"].map(|end| format!("{file}{end}"));
+            let meant = files.iter_mut().find(|file| Path::new(file).is_file());
+            let advice = match meant {
+                Some(file) => format!("Did you mean {file}?"),
+                None => "`slv vault list -r` shows those in this folder and below.".to_string(),
+            };
+            Failure::not_found(format!("there is no vault {file}")).with_advice(advice)
+        }
+        VaultError::NotFoundAt(commit) => {
+            Failure::not_found(format!("there was no vault {file} at {commit}"))
+        }
+        VaultError::Exists => format!("{file} exists already").into(),
+        VaultError::PublicKeyNotFound => format!("{file} is not a vault").into(),
+        VaultError::Message(text) => format!("{file}: {text}").into(),
+        error => error.into(),
+    }
+}
+
+fn unlock_vault(vault: &mut Vault) -> Result<(), Failure> {
+    if vault.is_locked() {
+        vault.unlock(&session::get_secret_key()?)?;
+    }
+    Ok(())
+}
+
+/// A vault that is about to change. Nobody should answer questions first, just to learn then that
+/// this isn't possible.
+fn open_to_change(file: &str) -> Result<Vault, Failure> {
+    let vault = open_vault(file)?;
+    match vault.is_writable() {
+        true => Ok(vault),
+        false => Err(VaultError::NotWritable.into()),
+    }
+}
+
+/// Says which of these secrets aren't there.
+fn missing_secrets(names: &[impl AsRef<str>], place: &str) -> Failure {
+    let what = match names.len() {
+        1 => "is no secret",
+        _ => "are no secrets",
+    };
+    Failure::not_found(format!("there {what} {} in {place}", list(names)))
+}
+
+/// The environments that somebody has named with the options of a command.
+fn find_public_keys(
     pubkeys: &[String],
-    searches: &[String],
-    self_flag: bool,
-    k8s_flag: bool,
-    root: bool,
-    pq: bool,
-) -> Result<Vec<PublicKey>, String> {
-    if pubkeys.is_empty() && searches.is_empty() && !self_flag && !k8s_flag {
-        return Err("specify at least one of the following flags:\n --env-search [search keyword]\n --env-pubkey [env public key]\n --env-self\n --env-k8s".to_string());
-    }
+    words: &[String],
+    is_self: bool,
+    is_cluster: bool,
+    quantum_safe: bool,
+) -> Result<Vec<PublicKey>, Failure> {
     let mut keys = Vec::new();
-    for pk_str in pubkeys {
-        keys.push(PublicKey::from_string(pk_str).map_err(|e| e.to_string())?);
+    for key in pubkeys {
+        keys.push(PublicKey::from_string(key).map_err(|error| {
+            let advice = "It starts with SLV_EPK_, and `slv env show self` shows your own.";
+            Failure::wrong_use(format!("--env-pubkey: {error}")).with_advice(advice)
+        })?);
     }
-    if !searches.is_empty() {
-        let profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
-        let queries: Vec<&str> = searches.iter().map(String::as_str).collect();
-        let envs = profile.search_envs(&queries).map_err(|e| e.to_string())?;
-        for env in envs {
-            keys.push(PublicKey::from_string(&env.public_key).map_err(|e| e.to_string())?);
+    let mut words = words.iter().filter(|word| !word.is_empty()).peekable();
+    if words.peek().is_some() {
+        let profile = profiles::get_active_profile()?;
+        let envs = profile.list_envs()?;
+        for word in words {
+            let found: Vec<_> = envs.iter().filter(|env| env.search(word)).collect();
+            if found.is_empty() {
+                let text = format!(
+                    "no environment of the profile {} fits {word:?}",
+                    profile.name()
+                );
+                let advice = "`slv env ls` shows them, and `slv profile sync` gets the newest.";
+                return Err(Failure::not_found(text).with_advice(advice));
+            }
+            for env in found {
+                keys.push(env.get_public_key()?);
+            }
         }
     }
-    if self_flag && let Some(self_env) = Environment::get_self() {
-        keys.push(PublicKey::from_string(&self_env.public_key).map_err(|e| e.to_string())?);
+    if is_self {
+        keys.push(own_environment()?.get_public_key()?);
     }
-    if k8s_flag {
-        let pk = session::get_cluster_public_key(pq).map_err(|e| e.to_string())?;
-        keys.push(PublicKey::from_string(&pk).map_err(|e| e.to_string())?);
+    if is_cluster {
+        let key = session::get_cluster_public_key(quantum_safe)?;
+        keys.push(PublicKey::from_string(&key)?);
     }
-    if keys.is_empty() {
-        return Err("no matching environments found".to_string());
+    match keys.is_empty() {
+        true => Err(Failure::wrong_use("this command needs an environment")
+            .with_advice("Name it with -s, -k, --env-self or --env-k8s.")),
+        false => Ok(keys),
     }
-    if root {
-        let root_env = profiles::get_active_root()
-            .map_err(|error| format!("the root environment can't be read: {error}"))?;
-        if let Some(root_env) = root_env {
-            keys.push(PublicKey::from_string(&root_env.public_key).map_err(|e| e.to_string())?);
-        }
+}
+
+/// The root environment of the profile gets access along with others.
+fn with_root(mut keys: Vec<PublicKey>) -> Result<Vec<PublicKey>, Failure> {
+    let root = profiles::get_active_root()
+        .map_err(|error| format!("the root environment can't be read: {error}"))?;
+    if let Some(root) = root {
+        keys.push(root.get_public_key()?);
     }
     Ok(keys)
+}
+
+/// What people call these environments.
+fn names_of(readers: &[PublicKey]) -> String {
+    let known = Names::of(readers.to_vec());
+    let mut names: Vec<String> = Vec::new();
+    for name in readers.iter().map(|reader| known.name_of(reader)) {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    list(&names)
+}
+
+fn name_of(env: &Environment) -> String {
+    match env.name.is_empty() {
+        true => shorten_key(&env.public_key),
+        false => env.name.clone(),
+    }
+}
+
+fn own_environment() -> Result<Environment, Failure> {
+    Environment::get_self().ok_or_else(|| {
+        Failure::not_found("this computer has no environment of its own")
+            .with_advice("Create one with `slv env new self`.")
+    })
 }
 
 /// The words that every version so far takes for yes and no.
@@ -1018,29 +1010,45 @@ where
     })
 }
 
-fn run_inner(cli: Cli) -> Result<(), String> {
+/// Whoever has forgotten a part of the command gets to know what it can be, but not every other name
+/// that it ever had.
+fn without_aliases(mut error: clap::Error) -> clap::Error {
+    if let Some(ContextValue::String(words)) = error.get(ContextKind::InvalidSubcommand)
+        && error.get(ContextKind::ValidSubcommand).is_some()
+    {
+        let mut command = Cli::command();
+        for word in words.split(' ').skip(1) {
+            command = command.find_subcommand(word).cloned().unwrap_or(command);
+        }
+        let names = command.get_subcommands().map(|sub| sub.get_name().into());
+        let names = ContextValue::Strings(names.collect());
+        error.insert(ContextKind::ValidSubcommand, names);
+    }
+    error
+}
+
+/// Returns the exit code, which only differs from 0 if another program has it.
+fn run_command(cli: Cli) -> Result<i32, Failure> {
     if cli.version {
-        say!("{}", version_info());
-        return Ok(());
+        show::version(None)?;
+        return Ok(0);
     }
     let Some(command) = cli.command else {
-        let _ = Cli::command().print_help();
-        say!();
-        return Ok(());
+        let help = Cli::command().render_help();
+        let help = match colors_enabled(&std::io::stdout()) {
+            true => help.ansi().to_string(),
+            false => help.to_string(),
+        };
+        write_out(help.as_bytes());
+        return Ok(0);
     };
     match command {
-        Commands::Version => {
-            say!("{}", version_info());
-            Ok(())
-        }
+        Commands::Version { format } => show::version(format)?,
         Commands::Completion {
             shell,
             no_descriptions,
-        } => {
-            write_out(completion::script(shell, !no_descriptions).as_bytes());
-            Ok(())
-        }
-        Commands::Tui => slv_tui::run().map_err(|e| e.to_string()),
+        } => write_out(completion::script(shell, !no_descriptions).as_bytes()),
+        Commands::Tui => slv_tui::run().map_err(|error| error.to_string())?,
         Commands::Web {
             port,
             no_open,
@@ -1049,578 +1057,473 @@ fn run_inner(cli: Cli) -> Result<(), String> {
             port,
             opens_browser: !no_open,
             idle: timeout,
-        }),
-        Commands::System { command } => match command {
-            SystemCommands::Reset { yes } => {
-                let self_env = Environment::get_self();
-                let mut confirmed = yes;
-                if !confirmed || self_env.is_some() {
-                    if let Some(env) = &self_env {
-                        say!(
-                            "You have a registered environment. Consider backing it up before continuing:"
-                        );
-                        show_env(env, true, true);
-                    }
-                    confirmed = confirm(
-                        "Are you sure you wish to proceed? (yes/no): ",
-                        "yes",
-                        "nothing was reset, because nobody has confirmed it",
-                    )?;
-                }
-                if confirmed {
-                    config::reset_app_data_dir().map_err(|e| e.to_string())?;
-                    say!("System reset successful");
-                } else {
-                    say!("System reset aborted");
-                }
-                Ok(())
+        })?,
+        Commands::System {
+            command: SystemCommands::Reset { yes },
+        } => reset(yes)?,
+        Commands::Env { command } => handle_env(command)?,
+        Commands::Profile { command } => handle_profile(command)?,
+        Commands::Vault {
+            vault,
+            format,
+            command,
+        } => match command {
+            None => show_vault(&required(vault)?, format)?,
+            Some(_) if format.is_some() => {
+                let advice = "For example: slv vault get -v shop.slv.yaml --format json";
+                let failure = Failure::wrong_use("--format belongs behind the command");
+                return Err(failure.with_advice(advice));
             }
+            Some(VaultCommands::Run {
+                prefix,
+                command,
+                args,
+            }) => return run_program(vault, prefix, command, args),
+            Some(command) => handle_vault(vault, command)?,
         },
-        Commands::Env { command } => handle_env(command),
-        Commands::Profile { command } => handle_profile(command),
-        Commands::Vault { vault, command } => handle_vault(vault, command),
     }
+    Ok(0)
 }
 
-fn handle_env(command: EnvCommands) -> Result<(), String> {
+fn reset(yes: bool) -> Result<(), Failure> {
+    let own = Environment::get_self();
+    let otherwise =
+        Failure::from("nothing was deleted, because nobody has confirmed it".to_string());
+    if let Some(env) = &own {
+        show_for_the_last_time(env)?;
+        let question = format!(
+            "This deletes your environment {} and all profiles on this computer.",
+            name_of(env)
+        );
+        confirm_with_yes(&question, otherwise.with_advice("Run this in a terminal."))?;
+    } else if !yes {
+        let advice = "Run this in a terminal, or add --yes.";
+        let question = "This deletes all profiles on this computer.";
+        confirm_with_yes(question, otherwise.with_advice(advice))?;
+    }
+    config::reset_app_data_dir()?;
+    done!("Deleted everything that SLV has kept on this computer");
+    Ok(())
+}
+
+/// Before the own environment goes away, there is a last chance to keep what brings it back.
+fn show_for_the_last_time(env: &Environment) -> Result<(), Failure> {
+    write_error(&own_details(env)?.to_text());
+    write_error(
+        "Only this secret binding, together with your password, can bring the environment back.",
+    );
+    Ok(())
+}
+
+/// The own environment has its binding in a line of its own. The definition is for others.
+fn own_details(env: &Environment) -> Result<EnvDetails, Failure> {
+    Ok(EnvDetails::of(env).with_definition(env.to_def_str(true)?))
+}
+
+fn confirm_other_self(own: &Environment) -> Result<(), Failure> {
+    show_for_the_last_time(own)?;
+    let name = name_of(own);
+    let otherwise =
+        format!("the environment {name} was not replaced, because nobody has confirmed it");
+    confirm_with_yes(
+        &format!("The new environment takes the place of {name} on this computer."),
+        Failure::from(otherwise).with_advice("Run this in a terminal."),
+    )
+}
+
+fn handle_env(command: EnvCommands) -> Result<(), Failure> {
     match command {
         EnvCommands::New(new) => {
             let pq = bool_flag(new.quantum_safe) && !new.ecc;
             match new.sub {
-                EnvNewSub::Service(service) => {
-                    let add_to_profile = service.add;
-                    if service.name.is_empty() {
-                        return Err("required flag(s) \"name\" not set".to_string());
-                    }
-                    match service.sub {
-                        EnvNewServiceSub::Direct => {
-                            let profile = profile_to_change(add_to_profile, "adding")?;
-                            let (mut env, secret_key) =
-                                Environment::new(&service.name, environments::SERVICE, pq)
-                                    .map_err(|e| e.to_string())?;
-                            env.set_email(&service.email);
-                            env.add_tags(&service.tags);
-                            show_env(&env, true, false);
-                            // The only copy of the key must not get lost if something fails now.
-                            say!("\nSecret Key:\t {}", secret_key.to_slv_string());
-                            add_to_profile_if_wanted(profile, env)?;
-                        }
-                        EnvNewServiceSub::Aws { arn, rsa_pubkey } => {
-                            let mut inputs = BTreeMap::new();
-                            inputs.insert("arn".to_string(), arn);
-                            if let Some(v) = rsa_pubkey {
-                                inputs.insert("rsa-pubkey".to_string(), v);
-                            }
-                            create_provider_env(
-                                "aws",
-                                &service.name,
-                                &service.email,
-                                &service.tags,
-                                inputs,
-                                pq,
-                                add_to_profile,
-                            )?;
-                        }
-                        EnvNewServiceSub::Gcp {
-                            resource_name,
-                            rsa_pubkey,
-                        } => {
-                            let mut inputs = BTreeMap::new();
-                            inputs.insert("resource-name".to_string(), resource_name);
-                            if let Some(v) = rsa_pubkey {
-                                inputs.insert("rsa-pubkey".to_string(), v);
-                            }
-                            create_provider_env(
-                                "gcp",
-                                &service.name,
-                                &service.email,
-                                &service.tags,
-                                inputs,
-                                pq,
-                                add_to_profile,
-                            )?;
-                        }
-                        EnvNewServiceSub::Azure {
-                            vault_url,
-                            key_name,
-                            key_version,
-                            rsa_pubkey,
-                        } => {
-                            let mut inputs = BTreeMap::new();
-                            inputs.insert("vault-url".to_string(), vault_url);
-                            inputs.insert("key-name".to_string(), key_name);
-                            if let Some(v) = key_version {
-                                inputs.insert("key-version".to_string(), v);
-                            }
-                            if let Some(v) = rsa_pubkey {
-                                inputs.insert("rsa-pubkey".to_string(), v);
-                            }
-                            create_provider_env(
-                                "azure",
-                                &service.name,
-                                &service.email,
-                                &service.tags,
-                                inputs,
-                                pq,
-                                add_to_profile,
-                            )?;
-                        }
-                    }
-                }
-                EnvNewSub::User(user) => {
-                    let self_env = Environment::get_self();
-                    if let Some(env) = &self_env {
-                        show_env(env, true, true);
-                        if !confirm(
-                            "You are already registered as an environment, this will replace the existing environment. Proceed? (yes/no): ",
-                            "yes",
-                            "the existing environment was not replaced, because nobody has confirmed it",
-                        )? {
-                            say!("Operation aborted");
-                            return Ok(());
-                        }
-                    }
-                    let profile = profile_to_change(user.add, "adding")?;
-                    let policy = input::PasswordPolicy::default();
-                    let password = input::new_password_from_user(Some(&policy))?;
-                    let mut inputs = BTreeMap::new();
-                    inputs.insert(
-                        "password".to_string(),
-                        String::from_utf8_lossy(&password).into_owned(),
-                    );
-                    let mut env = envproviders::new_env(
-                        "password",
-                        &user.name,
-                        environments::USER,
-                        &inputs,
-                        pq,
-                    )
-                    .map_err(|e| e.to_string())?;
-                    env.set_email(&user.email);
-                    env.add_tags(&user.tags);
-                    env.set_as_self().map_err(|e| e.to_string())?;
-                    show_env(&env, true, true);
-                    say!("Successfully registered as self environment");
-                    say!(
-                        "Please save the Secret Binding somewhere safe — it is required to access this environment and cannot be recovered if lost."
-                    );
-                    add_to_profile_if_wanted(profile, env)?;
-                }
+                EnvNewSub::Service(service) => create_service_env(service, pq, new.format),
+                EnvNewSub::User(user) => create_own_env(user, pq, new.format),
             }
-            Ok(())
         }
         EnvCommands::Add { env_def, root } => {
-            let mut profile = writable_profile("adding")?;
-            let env = Environment::from_def_str(&env_def).map_err(|e| e.to_string())?;
+            let env = Environment::from_def_str(&env_def)?;
+            let mut profile = profile_to_change()?;
+            let name = name_of(&env);
             if root {
-                let name = env.name.clone();
-                profile.set_root(env).map_err(|e| e.to_string())?;
-                say!(
-                    "Successfully set {} as root environment for profile {}",
-                    name,
+                profile.set_root(env)?;
+                done!(
+                    "{name} is the root environment of the profile {} now",
                     profile.name()
                 );
-            } else {
-                profile.put_env(env).map_err(|e| e.to_string())?;
-                say!(
-                    "Successfully added environment to profile ({})",
-                    profile.name()
-                );
+                return Ok(());
+            }
+            let known = profile.list_known_envs().unwrap_or_default();
+            let is_known = known.iter().any(|known| known.public_key == env.public_key);
+            profile.put_env(env)?;
+            match is_known {
+                true => done!("Updated {name} in the profile {}", profile.name()),
+                false => done!("Added {name} to the profile {}", profile.name()),
             }
             Ok(())
         }
         EnvCommands::List {
             env_search,
             show_env_def,
+            format,
         } => {
-            let profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
-            let envs = if env_search.is_empty() {
-                profile.list_envs().map_err(|e| e.to_string())?
-            } else {
-                let queries: Vec<&str> = env_search.iter().map(String::as_str).collect();
-                profile.search_envs(&queries).map_err(|e| e.to_string())?
-            };
-            for (i, env) in envs.iter().enumerate() {
-                show_env(env, show_env_def, false);
-                if i + 1 < envs.len() {
-                    say!();
+            let profile = profiles::get_active_profile()?;
+            let mut envs = profile.list_envs()?;
+            let has_envs = !envs.is_empty();
+            let words: Vec<_> = env_search.iter().filter(|word| !word.is_empty()).collect();
+            envs.retain(|env| words.is_empty() || words.iter().any(|word| env.search(word)));
+            if envs.is_empty() && format.is_none() {
+                match has_envs {
+                    true => note!("No environment of the profile {} fits.", profile.name()),
+                    false => note!("The profile {} has no environments yet.", profile.name()),
                 }
+                return Ok(());
             }
-            Ok(())
+            let details = envs.iter().map(|env| {
+                Ok::<_, String>(match show_env_def {
+                    true => EnvDetails::of(env).with_definition(env.to_def_str(false)?),
+                    false => EnvDetails::of(env),
+                })
+            });
+            show::environments(&details.collect::<Result<Vec<_>, _>>()?, format)
         }
         EnvCommands::LsRemove {
             env_pubkey,
             env_search,
             env_self,
             env_k8s,
+            yes,
         } => {
-            let mut profile = writable_profile("deleting")?;
+            let mut profile = profile_to_change()?;
             let mut envs: Vec<Environment> = Vec::new();
-            for key in
-                resolve_public_keys(&env_pubkey, &env_search, env_self, env_k8s, false, true)?
-            {
-                let key = key.to_slv_string().map_err(|e| e.to_string())?;
-                if let Some(env) = profile.get_env(&key).map_err(|e| e.to_string())?
-                    && !envs.iter().any(|known| known.public_key == env.public_key)
-                {
+            for key in find_public_keys(&env_pubkey, &env_search, env_self, env_k8s, true)? {
+                let env = profile.get_env(&key.to_slv_string()?)?.ok_or_else(|| {
+                    let name = names_of(std::slice::from_ref(&key));
+                    let place = profile.name();
+                    Failure::not_found(format!("{name} is not in the profile {place}"))
+                })?;
+                if !envs.iter().any(|known| known.public_key == env.public_key) {
                     envs.push(env);
                 }
             }
-            if envs.is_empty() {
-                return Err("no matching environments found".to_string());
+            if !yes {
+                // Two of them can have the same name.
+                let who = envs.iter().map(|env| match env.email.is_empty() {
+                    true => name_of(env),
+                    false => format!("{} ({})", name_of(env), env.email),
+                });
+                let who: Vec<_> = who.collect();
+                let question = format!("Remove {} from the profile {}?", all(&who), profile.name());
+                let otherwise = "nothing was removed, because nobody has confirmed it".to_string();
+                let advice = "Run this in a terminal, or add --yes.";
+                confirm(&question, Failure::from(otherwise).with_advice(advice))?;
             }
             for env in &envs {
-                show_env(env, false, false);
-                say!();
+                profile.delete_env(&env.public_key)?;
+                done!(
+                    "Removed {} from the profile {}",
+                    name_of(env),
+                    profile.name()
+                );
             }
-            if !confirm(
-                "Delete the above environment(s)? (yes/no): ",
-                "yes",
-                "no environment was deleted, because nobody has confirmed it",
-            )? {
-                say!("Operation aborted");
-                return Ok(());
-            }
-            for env in envs {
-                profile
-                    .delete_env(&env.public_key)
-                    .map_err(|e| e.to_string())?;
-                say!("Environment {} deleted successfully", env.name);
-            }
+            note!("This doesn't change who can read a vault. `slv vault access rm` does.");
             Ok(())
         }
-        EnvCommands::SetSelf { env_def } => {
-            let mut env = Environment::from_def_str(&env_def).map_err(|e| e.to_string())?;
+        EnvCommands::SetSelf { env_def, format } => {
+            let mut env = Environment::from_def_str(&env_def)?;
             if env.env_type != environments::USER {
-                return Err("only user environments can be registered as self".to_string());
+                return Err(EnvironmentError::MarkingSelfNonUserEnv.into());
+            }
+            if let Some(own) = Environment::get_self()
+                && own.public_key != env.public_key
+                && input::is_interactive()
+            {
+                confirm_other_self(&own)?;
             }
             if env.binding.is_empty() {
-                env.binding = input::get_visible_input("Enter the secret binding: ")?;
+                let binding = match input::is_interactive() {
+                    true => input::get_hidden_input("Secret binding (stays hidden): ")?,
+                    false => input::read_buffer_from_stdin(""),
+                };
+                env.binding = String::from_utf8_lossy(&binding).trim().to_string();
             }
-            env.set_as_self().map_err(|e| e.to_string())?;
-            show_env(&env, true, true);
-            say!("Successfully registered self environment");
+            SecretBinding::from_string(&env.binding)
+                .map_err(|_| ProviderError::InvalidBindingFormat)?;
+            env.set_as_self()?;
+            own_details(&env)?.print(format)?;
+            done!("This computer uses the environment {} now", name_of(&env));
             Ok(())
         }
-        EnvCommands::Show { env_def, sub } => {
-            if let Some(sub) = sub {
-                match sub {
-                    EnvShowSub::Root => {
-                        let profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
-                        match profile.get_root().map_err(|e| e.to_string())? {
-                            Some(env) => show_env(&env, true, false),
-                            None => say!("No environment registered as root."),
-                        }
-                    }
-                    EnvShowSub::SelfEnv => match Environment::get_self() {
-                        Some(env) => show_env(&env, true, true),
-                        None => say!("No environment registered as self."),
-                    },
-                    EnvShowSub::K8s { quantum_safe, ecc } => {
-                        let (name, address, user) =
-                            session::get_k8s_cluster_info().map_err(|e| e.to_string())?;
-                        let pq = bool_flag(quantum_safe) && !ecc;
-                        let pk = session::get_cluster_public_key(pq).map_err(|e| e.to_string())?;
-                        let mut shown = false;
-                        if let Ok(profile) = profiles::get_active_profile()
-                            && let Ok(Some(env)) = profile.get_env(&pk)
-                        {
-                            show_env(&env, false, false);
-                            shown = true;
-                        }
-                        if !shown {
-                            say!("Public Key: {pk}");
-                        }
-                        say!("\nK8s Cluster Info:");
-                        say!("Name   : {name}");
-                        say!("Address: {address}");
-                        say!("User   : {user}");
-                    }
-                }
-            } else {
-                let env_def =
-                    env_def.ok_or_else(|| "required flag(s) \"env-def\" not set".to_string())?;
-                let env = Environment::from_def_str(&env_def).map_err(|e| e.to_string())?;
-                show_env_with_def(&env, true, false, Some(&env_def));
+        EnvCommands::Show {
+            env_def,
+            format,
+            sub,
+        } => match sub {
+            None => {
+                let env_def = env_def.ok_or_else(|| {
+                    Failure::wrong_use("this command needs an environment")
+                        .with_advice("Add root, self or k8s, or a definition with -e.")
+                })?;
+                let env = Environment::from_def_str(&env_def)?;
+                EnvDetails::of(&env).with_definition(env_def).print(format)
             }
-            Ok(())
-        }
+            Some(EnvShowSub::Root) => {
+                let profile = profiles::get_active_profile()?;
+                let env = profile.get_root()?.ok_or_else(|| {
+                    let name = profile.name();
+                    Failure::not_found(format!("the profile {name} has no root environment"))
+                        .with_advice("Add one with `slv env add --root`.")
+                })?;
+                let definition = env.to_def_str(false)?;
+                EnvDetails::of(&env)
+                    .with_definition(definition)
+                    .print(format)
+            }
+            Some(EnvShowSub::SelfEnv) => own_details(&own_environment()?)?.print(format),
+            Some(EnvShowSub::K8s { quantum_safe, ecc }) => {
+                let (name, address, user) = session::get_k8s_cluster_info()?;
+                let pq = bool_flag(quantum_safe) && !ecc;
+                let public_key = session::get_cluster_public_key(pq)?;
+                let profile = profiles::get_active_profile().ok();
+                let known = profile.and_then(|profile| profile.get_env(&public_key).ok()?);
+                let env = known.unwrap_or_else(|| Environment {
+                    public_key,
+                    ..Default::default()
+                });
+                let cluster = Cluster {
+                    name,
+                    address,
+                    user,
+                };
+                EnvDetails::of(&env).with_cluster(cluster).print(format)
+            }
+        },
     }
 }
 
-fn create_provider_env(
-    provider_id: &str,
-    name: &str,
-    email: &str,
-    tags: &[String],
-    inputs: BTreeMap<String, String>,
+fn create_service_env(
+    service: EnvNewService,
     pq: bool,
-    add_to_profile: bool,
-) -> Result<(), String> {
-    let profile = profile_to_change(add_to_profile, "adding")?;
-    let mut env = envproviders::new_env(provider_id, name, environments::SERVICE, &inputs, pq)
-        .map_err(|e| e.to_string())?;
-    env.set_email(email);
-    env.add_tags(tags);
-    show_env(&env, true, false);
-    add_to_profile_if_wanted(profile, env)
+    format: Option<DataFormat>,
+) -> Result<(), Failure> {
+    if service.name.is_empty() {
+        let failure = Failure::wrong_use("the new environment needs a name");
+        return Err(failure.with_advice("Give it one with -n, such as -n ci."));
+    }
+    let profile = service.add.then(profile_to_change).transpose()?;
+    let provider = match service.sub {
+        EnvNewServiceSub::Direct => None,
+        EnvNewServiceSub::Aws { arn, rsa_pubkey } => Some((
+            "aws",
+            settings([("arn", Some(arn)), ("rsa-pubkey", rsa_pubkey)]),
+        )),
+        EnvNewServiceSub::Gcp {
+            resource_name,
+            rsa_pubkey,
+        } => Some((
+            "gcp",
+            settings([
+                ("resource-name", Some(resource_name)),
+                ("rsa-pubkey", rsa_pubkey),
+            ]),
+        )),
+        EnvNewServiceSub::Azure {
+            vault_url,
+            key_name,
+            key_version,
+            rsa_pubkey,
+        } => Some((
+            "azure",
+            settings([
+                ("vault-url", Some(vault_url)),
+                ("key-name", Some(key_name)),
+                ("key-version", key_version),
+                ("rsa-pubkey", rsa_pubkey),
+            ]),
+        )),
+    };
+    let (mut env, secret_key) = match provider {
+        None => {
+            let (env, secret_key) = Environment::new(&service.name, environments::SERVICE, pq)?;
+            (env, secret_key.to_slv_string())
+        }
+        Some((id, inputs)) => {
+            let env = envproviders::new_env(id, &service.name, environments::SERVICE, &inputs, pq);
+            (env?, String::new())
+        }
+    };
+    env.set_email(&service.email);
+    env.add_tags(&service.tags);
+    let is_secret_shown = !secret_key.is_empty();
+    // The only copy of the key must not get lost if something fails now.
+    EnvDetails::of(&env)
+        .with_definition(env.to_def_str(false)?)
+        .with_secret_key(secret_key)
+        .print(format)?;
+    done!("Created the environment {}", service.name);
+    if is_secret_shown {
+        note!(
+            "Keep the secret key in a safe place. SLV doesn't store it, so nobody can show it again."
+        );
+    }
+    add_to_profile(profile, env)
+}
+
+fn create_own_env(user: EnvNewUser, pq: bool, format: Option<DataFormat>) -> Result<(), Failure> {
+    if let Some(own) = Environment::get_self() {
+        confirm_other_self(&own)?;
+    }
+    let profile = user.add.then(profile_to_change).transpose()?;
+    let policy = input::PasswordPolicy::default();
+    let password = input::new_password_from_user(Some(&policy))?;
+    let password = String::from_utf8_lossy(&password).into_owned();
+    let inputs = settings([("password", Some(password))]);
+    let env = envproviders::new_env("password", &user.name, environments::USER, &inputs, pq);
+    let mut env = env?;
+    env.set_email(&user.email);
+    env.add_tags(&user.tags);
+    env.set_as_self()?;
+    own_details(&env)?.print(format)?;
+    done!("Created your environment {} on this computer", user.name);
+    note!(
+        "Keep the secret binding in a safe place, such as a password manager. Without it, nobody can bring the environment back."
+    );
+    add_to_profile(profile, env)
+}
+
+/// Only what somebody has chosen.
+fn settings<const N: usize>(all: [(&str, Option<String>); N]) -> BTreeMap<String, String> {
+    let chosen = all.into_iter();
+    let chosen = chosen.filter_map(|(name, value)| Some((name.to_string(), value?)));
+    chosen.collect()
 }
 
 /// The active profile, if it is possible to change it.
-fn writable_profile(change: &str) -> Result<Profile, String> {
-    let profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
+fn profile_to_change() -> Result<Profile, Failure> {
+    let profile = profiles::get_active_profile()?;
     match profile.is_push_supported() {
         true => Ok(profile),
-        false => Err(format!(
-            "profile ({}) does not support {change} environments",
-            profile.name()
-        )),
+        false => {
+            let text = format!("the profile {} can only be read", profile.name());
+            let advice = "It is on a web server, or somebody has added it with --read-only.";
+            Err(Failure::from(text).with_advice(advice))
+        }
     }
 }
 
-fn profile_to_change(wanted: bool, change: &str) -> Result<Option<Profile>, String> {
-    wanted.then(|| writable_profile(change)).transpose()
-}
-
-fn add_to_profile_if_wanted(profile: Option<Profile>, env: Environment) -> Result<(), String> {
+fn add_to_profile(profile: Option<Profile>, env: Environment) -> Result<(), Failure> {
     let Some(mut profile) = profile else {
         return Ok(());
     };
-    profile.put_env(env).map_err(|e| {
-        format!(
-            "the environment was not added to profile ({}): {e}",
-            profile.name()
-        )
+    let name = name_of(&env);
+    profile.put_env(env).map_err(|error| {
+        let profile = profile.name();
+        format!("the environment was not added to the profile {profile}: {error}")
     })?;
-    say!(
-        "Successfully added the environment to profile ({})",
-        profile.name()
-    );
+    done!("Added {name} to the profile {}", profile.name());
     Ok(())
 }
 
-fn parse_interval(value: &str) -> Result<Duration, String> {
-    profiles::parse_duration(value)
-}
-
-fn handle_profile(command: ProfileCommands) -> Result<(), String> {
-    match command {
-        ProfileCommands::New { sub } => match sub {
-            ProfileNewSub::Http {
-                name,
-                read_only,
-                sync_interval,
-                url,
-                auth_header,
-                allow_http,
-            } => {
-                let mut config_map = BTreeMap::new();
-                config_map.insert("url".to_string(), url);
-                if let Some(header) = auth_header {
-                    config_map.insert("auth-header".to_string(), header);
-                }
-                profiles::new(
-                    &name,
-                    "http",
-                    read_only,
-                    parse_interval(&sync_interval)?,
-                    config_map,
-                    allow_http,
-                )
-                .map_err(|error| match error {
-                    ProfileError::ExposedCredentials => {
-                        format!("{error}, or --allow-http if that is no problem")
-                    }
-                    error => error.to_string(),
-                })?;
-                say!("Created profile {name} from remote (http)");
-                Ok(())
-            }
-            ProfileNewSub::Git {
-                name,
-                read_only,
-                sync_interval,
-                repo,
-                branch,
-                committer_email,
-                committer_name,
-                username,
-                token,
-                ssh_key,
-                allow_http,
-            } => {
-                let mut config_map = BTreeMap::new();
-                config_map.insert("repo".to_string(), repo);
-                if let Some(v) = branch {
-                    config_map.insert("branch".to_string(), v);
-                }
-                if let Some(v) = committer_email {
-                    config_map.insert("committer-email".to_string(), v);
-                }
-                if let Some(v) = committer_name {
-                    config_map.insert("committer-name".to_string(), v);
-                }
-                if let Some(v) = username {
-                    config_map.insert("username".to_string(), v);
-                }
-                if let Some(v) = token {
-                    config_map.insert("token".to_string(), v);
-                }
-                if let Some(v) = ssh_key {
-                    config_map.insert("ssh-key".to_string(), v);
-                }
-                profiles::new(
-                    &name,
-                    "git",
-                    read_only,
-                    parse_interval(&sync_interval)?,
-                    config_map,
-                    allow_http,
-                )
-                .map_err(|error| match error {
-                    ProfileError::ExposedCredentials => {
-                        format!("{error}, or --allow-http if that is no problem")
-                    }
-                    error => error.to_string(),
-                })?;
-                say!("Created profile {name} from remote (git)");
-                Ok(())
-            }
-        },
-        ProfileCommands::Activate { name } => {
-            profiles::list().map_err(|e| e.to_string())?;
-            if !profiles::list().map_err(|e| e.to_string())?.contains(&name) {
-                return Err(format!("profile {name} not found"));
-            }
-            profiles::set_active_profile(&name).map_err(|e| e.to_string())?;
-            say!("Successfully set {name} as the active profile");
-            Ok(())
+fn handle_profile(command: ProfileCommands) -> Result<(), Failure> {
+    let explain = |error: ProfileError, name: &str| match error {
+        ProfileError::ProfileNotFound if !name.is_empty() => {
+            let failure = Failure::not_found(format!("there is no profile {name}"));
+            failure.with_advice("`slv profile list` shows those that you have.")
         }
-        ProfileCommands::List => {
-            let profiles_list = profiles::list().map_err(|e| e.to_string())?;
-            let active = profiles::get_active_profile_name().unwrap_or_default();
-            for profile_name in profiles_list {
-                match std::io::stdout().is_terminal() && profile_name == active {
-                    // A script only wants names.
-                    true => say!("{profile_name} (active)"),
-                    false => say!("{profile_name}"),
-                }
-            }
-            Ok(())
-        }
-        ProfileCommands::Sync => {
-            let mut profile = profiles::get_active_profile().map_err(|e| e.to_string())?;
-            profile.pull().map_err(|e| e.to_string())?;
-            say!(
-                "Profile {} is updated from remote successfully",
-                profile.name()
-            );
-            Ok(())
-        }
-        ProfileCommands::Delete { name } => {
-            profiles::delete(&name).map_err(|e| e.to_string())?;
-            say!("Deleted profile:  {name}");
-            Ok(())
-        }
-    }
-}
-
-fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> Result<(), String> {
-    let Some(command) = command else {
-        let vault_file = require_vault(&vault_flag)?;
-        let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
-        if let Ok(secret_key) = session::get_secret_key() {
-            let _ = vault.unlock(&secret_key);
-        }
-        return show_vault(&vault);
+        ProfileError::ProfileExistsAlready => format!("there is a profile {name} already").into(),
+        error => error.into(),
     };
     match command {
-        VaultCommands::List(args) => {
-            let dir = match args.dir {
-                Some(d) => d,
-                None => std::env::current_dir()
-                    .map_err(|e| e.to_string())?
-                    .to_string_lossy()
-                    .into_owned(),
+        ProfileCommands::New { sub } => {
+            let (name, kind, read_only, sync_interval, settings, allow_http) = match sub {
+                ProfileNewSub::Http {
+                    name,
+                    read_only,
+                    sync_interval,
+                    url,
+                    auth_header,
+                    allow_http,
+                } => {
+                    let settings = settings([("url", Some(url)), ("auth-header", auth_header)]);
+                    (name, "http", read_only, sync_interval, settings, allow_http)
+                }
+                ProfileNewSub::Git {
+                    name,
+                    read_only,
+                    sync_interval,
+                    repo,
+                    branch,
+                    committer_email,
+                    committer_name,
+                    username,
+                    token,
+                    ssh_key,
+                    allow_http,
+                } => {
+                    let settings = settings([
+                        ("repo", Some(repo)),
+                        ("branch", branch),
+                        ("committer-email", committer_email),
+                        ("committer-name", committer_name),
+                        ("username", username),
+                        ("token", token),
+                        ("ssh-key", ssh_key),
+                    ]);
+                    (name, "git", read_only, sync_interval, settings, allow_http)
+                }
             };
-            let vault_files = helpers::list_vault_files(&dir, args.recursive)?;
-            if vault_files.is_empty() {
-                say!("No vaults found in the specified directory.");
-                return Ok(());
-            }
-            say!("Found {} vault(s):\n", vault_files.len());
-            if args.details {
-                let columns = [
-                    TableColumn {
-                        min_width: 20,
-                        max_width: Some(35),
-                        align_right: false,
-                    },
-                    TableColumn {
-                        min_width: 10,
-                        max_width: Some(20),
-                        align_right: false,
-                    },
-                    TableColumn {
-                        min_width: 10,
-                        max_width: Some(15),
-                        align_right: false,
-                    },
-                    TableColumn {
-                        min_width: 8,
-                        max_width: Some(8),
-                        align_right: true,
-                    },
-                    TableColumn {
-                        min_width: 10,
-                        max_width: Some(10),
-                        align_right: true,
-                    },
-                ];
-                let mut rows = Vec::new();
-                for vault_file in &vault_files {
-                    let full_path = Path::new(&dir).join(vault_file);
-                    match Vault::open(full_path.to_str().unwrap_or("")) {
-                        Ok(vault) => {
-                            let accessors = vault.list_accessors().map(|a| a.len()).unwrap_or(0);
-                            let name = if vault.name().is_empty() {
-                                "-".to_string()
-                            } else {
-                                vault.name()
-                            };
-                            let namespace = if vault.namespace().is_empty() {
-                                "-".to_string()
-                            } else {
-                                vault.namespace()
-                            };
-                            rows.push(vec![
-                                TableCell::plain(vault_file.clone()),
-                                TableCell::plain(name),
-                                TableCell::plain(namespace),
-                                TableCell::plain(vault.get_item_names().len().to_string()),
-                                TableCell::plain(accessors.to_string()),
-                            ]);
-                        }
-                        Err(_) => rows.push(vec![
-                            TableCell::plain(vault_file.clone()),
-                            TableCell::red("(Error loading)"),
-                            TableCell::plain("-"),
-                            TableCell::plain("-"),
-                            TableCell::plain("-"),
-                        ]),
-                    }
+            let interval = profiles::parse_duration(&sync_interval)?;
+            profiles::new(&name, kind, read_only, interval, settings, allow_http)
+                .map_err(|error| explain(error, &name))?;
+            match profiles::get_active_profile_name().is_ok_and(|active| active == name) {
+                true => done!("Added the profile {name}, which is active now"),
+                false => {
+                    done!("Added the profile {name}");
+                    note!("Another profile is active. `slv profile activate` changes that.");
                 }
-                let headers = ["Vault File", "Name", "Namespace", "Secrets", "Accessors"];
-                write_out(render_light_table(&headers, &rows, Some(&columns)).as_bytes());
-                say!();
-            } else {
-                for vault_file in vault_files {
-                    say!("  • {vault_file}");
-                }
-                say!("\nUse 'slv vault list --details' to see more information.");
             }
-            Ok(())
         }
+        ProfileCommands::Activate { name } => {
+            profiles::set_active_profile(&name).map_err(|error| explain(error, &name))?;
+            done!("{name} is the active profile now");
+        }
+        ProfileCommands::List { format } => {
+            let names = profiles::list()?;
+            if names.is_empty() && format.is_none() {
+                note!("There are no profiles yet. Add one with `slv profile new`.");
+            }
+            show::profiles(names, format)?;
+        }
+        ProfileCommands::Sync => {
+            let mut profile = profiles::get_active_profile()?;
+            profile.pull()?;
+            done!("Updated the profile {}", profile.name());
+        }
+        ProfileCommands::Delete { name } => {
+            profiles::delete(&name).map_err(|error| explain(error, &name))?;
+            done!("Removed the profile {name} from this computer");
+        }
+    }
+    Ok(())
+}
+
+fn show_vault(file: &str, format: Option<DataFormat>) -> Result<(), Failure> {
+    let mut vault = open_vault(file)?;
+    if format.is_none()
+        && let Err(Failure { text, .. }) = unlock_vault(&mut vault)
+    {
+        note!("The values stay locked: {text}.");
+    }
+    show::vault(&vault, file, format)
+}
+
+fn handle_vault(vault: Option<String>, command: VaultCommands) -> Result<(), Failure> {
+    // Only one of the commands needs no vault.
+    let vault_file = match &command {
+        VaultCommands::List(_) => String::new(),
+        _ => required(vault)?,
+    };
+    match command {
+        VaultCommands::List(args) => return list_vaults(args),
         VaultCommands::New {
             env_pubkey,
             env_search,
@@ -1632,30 +1535,18 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             quantum_safe,
             ecc,
         } => {
-            let vault_file = require_vault(&vault_flag)?;
             let pq = bool_flag(quantum_safe) && !ecc;
-            let public_keys =
-                resolve_public_keys(&env_pubkey, &env_search, env_self, env_k8s, true, pq)?;
-            let resolved_name = name.unwrap_or_default();
-            let mut final_file = vault_file;
-            if !final_file.ends_with(".slv")
-                && !final_file.ends_with(".slv.yaml")
-                && !final_file.ends_with(".slv.yml")
-            {
-                final_file.push_str(".slv.yaml");
-            }
+            let readers = find_public_keys(&env_pubkey, &env_search, env_self, env_k8s, pq)?;
+            let readers = with_root(readers)?;
+            let file = match is_vault_file_name(&vault_file) {
+                true => vault_file,
+                false => format!("{vault_file}.slv.yaml"),
+            };
+            let name = name.unwrap_or_default();
             let namespace = k8s_namespace.unwrap_or_default();
-            let _ = Vault::new(
-                &final_file,
-                &resolved_name,
-                &namespace,
-                hash,
-                pq,
-                &public_keys,
-            )
-            .map_err(|e| e.to_string())?;
-            say!("Created vault: {final_file}");
-            Ok(())
+            Vault::new(&file, &name, &namespace, hash, pq, &readers)
+                .map_err(|error| explain(error, &file))?;
+            done!("Created {file} for {}", names_of(&readers));
         }
         VaultCommands::Update {
             name,
@@ -1663,37 +1554,31 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             k8s_secret,
             k8s_secret_type,
         } => {
-            let vault_file = require_vault(&vault_flag)?;
-            let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
-            let k8s_data = match k8s_secret {
-                Some(path) => {
-                    if path.ends_with(".yaml") || path.ends_with(".yml") || path.ends_with(".json")
-                    {
-                        Some(std::fs::read(&path).map_err(|e| e.to_string())?)
-                    } else if path == "-" {
-                        Some(input::read_buffer_from_stdin(
-                            "Enter the Kubernetes Secret as YAML/JSON: ",
-                        ))
-                    } else {
-                        return Err("invalid Kubernetes Secret resource file (expected .yaml/.yml/.json or '-')".to_string());
-                    }
-                }
+            let mut vault = open_to_change(&vault_file)?;
+            let secret = match k8s_secret.as_deref() {
                 None => None,
+                Some("-") => Some(input::read_buffer_from_stdin(
+                    "Enter the Kubernetes secret as YAML or JSON",
+                )),
+                Some(file) if [".yaml", ".yml", ".json"].iter().any(|e| file.ends_with(e)) => {
+                    Some(read_file(file)?)
+                }
+                Some(_) => {
+                    let text = "--k8s-secret needs a .yaml, .yml or .json file, or - for the input";
+                    return Err(Failure::wrong_use(text));
+                }
             };
-            vault
-                .update(
-                    name.as_deref().unwrap_or(""),
-                    k8s_namespace.as_deref().unwrap_or(""),
-                    k8s_secret_type.as_deref().unwrap_or(""),
-                    k8s_data.as_deref(),
-                )
-                .map_err(|e| e.to_string())?;
-            say!(
-                "Vault {} transformed to K8s resource {}",
-                vault_file,
-                vault.name()
-            );
-            Ok(())
+            let before = std::fs::read(&vault_file).ok();
+            vault.update(
+                name.as_deref().unwrap_or(""),
+                k8s_namespace.as_deref().unwrap_or(""),
+                k8s_secret_type.as_deref().unwrap_or(""),
+                secret.as_deref(),
+            )?;
+            match std::fs::read(&vault_file).ok() == before {
+                true => note!("There was nothing to change in {vault_file}."),
+                false => done!("Updated {vault_file}"),
+            }
         }
         VaultCommands::Put {
             name,
@@ -1703,70 +1588,18 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             plaintext,
             force,
         } => {
-            let vault_file = require_vault(&vault_flag)?;
+            let mut vault = open_to_change(&vault_file)?;
             if secret.is_some() {
-                print_error("Flag --secret has been deprecated, use --value instead");
+                notices::add("--secret is called --value now");
             }
-            let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
-            let mut item_value = value
-                .filter(|v| !v.is_empty())
-                .or(secret)
-                .unwrap_or_default();
-            let item_name = name;
-            if let Some(item_name) = item_name.clone() {
-                if !force && vault.item_exists(&item_name) {
-                    let exists =
-                        format!("the name {item_name} already exists. Use --force to replace it");
-                    // The question would take a value from the input for the answer.
-                    if item_value == "-" {
-                        return Err(exists);
-                    }
-                    if !confirm(
-                        "Secret already exists. Do you wish to overwrite it? (y/n): ",
-                        "y",
-                        &exists,
-                    )? {
-                        say!("Operation aborted");
-                        return Ok(());
-                    }
-                }
-                let secret_bytes = match item_value.as_str() {
-                    "" => input::get_multi_line_hidden_input(&format!(
-                        "Enter the secret value for {item_name}: "
-                    ))?,
-                    "-" => input::read_buffer_from_stdin(""),
-                    _ => item_value.clone().into_bytes(),
-                };
-                if item_value.is_empty() {
-                    item_value.clear();
-                }
-                vault
-                    .put(&item_name, &secret_bytes, !plaintext)
-                    .map_err(|e| e.to_string())?;
-                say!("Successfully added/updated secret {item_name} into the vault {vault_file}");
+            let value = value.filter(|value| !value.is_empty()).or(secret);
+            let value = value.unwrap_or_default();
+            if let Some(name) = &name {
+                put(&mut vault, &vault_file, name, &value, plaintext, force)?;
             }
-            if file.is_none() && item_name.is_some() {
-                return Ok(());
+            if name.is_none() || file.is_some() {
+                import(&mut vault, &vault_file, file.as_deref(), force)?;
             }
-            let (import_data, source) = match &file {
-                Some(file) => {
-                    let data = std::fs::read(file).map_err(|e| format!("{file}: {e}"))?;
-                    (data, format!(" from {file}"))
-                }
-                None => {
-                    let prompt = "Enter the YAML/JSON/ENV data to import: ";
-                    (input::get_multi_line_hidden_input(prompt)?, String::new())
-                }
-            };
-            let count = vault
-                .import(&import_data, force, true)
-                .map_err(|e| e.to_string())?;
-            if count == 0 {
-                say!("There is nothing to import{source}");
-            } else {
-                say!("Successfully imported secrets{source} into the vault {vault_file}");
-            }
-            Ok(())
         }
         VaultCommands::Get {
             name,
@@ -1775,31 +1608,25 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             format,
             commit,
         } => {
-            let vault_file = require_vault(&vault_flag)?;
-            let mut vault = match commit {
-                Some(commit) => history::open_at(&vault_file, &commit, name.as_deref())?,
-                None => Vault::open(&vault_file).map_err(|e| e.to_string())?,
-            };
             let format = match format.as_deref() {
                 None | Some("") => None,
-                Some(text) => {
-                    let format = Format::from_name(text);
-                    if format.is_none() {
-                        notices::add(format!(
-                            "there is no format {text:?}. Use json, yaml or envar"
-                        ));
-                    }
-                    format
-                }
+                Some(text) => Some(Format::from_name(text).ok_or_else(|| {
+                    Failure::wrong_use(format!("there is no format {text:?}"))
+                        .with_advice("Use json, yaml or envar.")
+                })?),
+            };
+            let mut vault = match commit {
+                Some(commit) => history::open_at(&vault_file, &commit, name.as_deref())?,
+                None => open_vault(&vault_file)?,
             };
             if with_metadata && !matches!(format, Some(Format::Json | Format::Yaml)) {
                 notices::add("--with-metadata only has an effect along with --format json or yaml");
             }
             if format.is_none() && name.is_none() {
                 unlock_vault(&mut vault)?;
-                return show_vault(&vault);
+                return show::vault(&vault, &vault_file, None);
             }
-            let mut entries = read_entries(&mut vault, name.as_deref())?;
+            let mut entries = read_entries(&mut vault, &vault_file, name.as_deref())?;
             if base64 {
                 for entry in &mut entries {
                     entry.value = STANDARD.encode(&entry.value).into_bytes();
@@ -1813,119 +1640,35 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
                 output.push(b'\n');
             }
             print_value(&output);
-            Ok(())
         }
         VaultCommands::History { name, format } => {
-            history::show(&require_vault(&vault_flag)?, name.as_deref(), format)
+            history::show(&vault_file, name.as_deref(), format)?;
         }
         VaultCommands::Restore {
             names,
             commit,
             force,
-        } => history::restore(&require_vault(&vault_flag)?, &names, &commit, force),
-        VaultCommands::Run {
-            prefix,
-            command,
-            args,
-        } => {
-            let vault_file = require_vault(&vault_flag)?;
-            let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
-            unlock_vault(&mut vault)?;
-            let prefix = prefix.unwrap_or_default();
-            let variables =
-                export::command_environment(&vault, &prefix).map_err(|e| e.to_string())?;
-            let (shell, command_name, command_args) = if !args.is_empty() {
-                (false, args[0].clone(), args[1..].to_vec())
-            } else {
-                let explicit_command = command.as_deref().filter(|cmd| !cmd.is_empty());
-                let shell_mode = explicit_command.is_none();
-                let cmd_line = match explicit_command {
-                    Some(cmd) => cmd.to_string(),
-                    None => {
-                        let env_shell = std::env::var("SHELL").unwrap_or_default();
-                        if env_shell.is_empty() {
-                            if cfg!(windows) {
-                                "cmd".to_string()
-                            } else {
-                                return Err(
-                                    "No supported shell found (set SHELL or pass --command)"
-                                        .to_string(),
-                                );
-                            }
-                        } else {
-                            env_shell
-                        }
-                    }
-                };
-                let parts: Vec<String> = cmd_line.split_whitespace().map(str::to_string).collect();
-                if parts.len() == 1 {
-                    (shell_mode, parts[0].clone(), Vec::new())
-                } else if parts.is_empty() {
-                    return Err(
-                        "No supported shell found (set SHELL or pass --command)".to_string()
-                    );
-                } else {
-                    (shell_mode, parts[0].clone(), parts[1..].to_vec())
-                }
-            };
-            let mut cmd = std::process::Command::new(&command_name);
-            cmd.args(&command_args);
-            cmd.env_clear().envs(variables);
-            cmd.stdin(std::process::Stdio::inherit())
-                .stdout(std::process::Stdio::inherit())
-                .stderr(std::process::Stdio::inherit());
-            let full_command = if command_args.is_empty() {
-                command_name.clone()
-            } else {
-                format!("{} {}", command_name, command_args.join(" "))
-            };
-            if shell {
-                say!(
-                    "Initialized SLV session with secrets loaded as environment variables from the vault {vault_file}."
-                );
-            } else {
-                say!(
-                    "Running command [{full_command}] with secrets loaded as environment variables from the vault {vault_file}."
-                );
-            }
-            if !prefix.is_empty() {
-                say!("Please note that the secret names are prefixed with {prefix}");
-            }
-            show_notices();
-            let status = cmd
-                .status()
-                .map_err(|error| format!("{command_name}: {error}"))?;
-            if !status.success() {
-                let code = exit_code(status);
-                if shell {
-                    say!("SLV session for the vault {vault_file} terminated with exit code {code}");
-                } else {
-                    say!("Command [{full_command}] terminated with exit code {code}");
-                }
-                std::process::exit(code);
-            }
-            if shell {
-                say!("SLV session for the vault {vault_file} ended successfully");
-            } else {
-                say!("Command [{full_command}] ended successfully");
-            }
-            Ok(())
-        }
+        } => history::restore(&vault_file, &names, &commit, force)?,
+        VaultCommands::Run { .. } => unreachable!("it has an exit code of its own"),
         VaultCommands::Delete { names } => {
-            let vault_file = require_vault(&vault_flag)?;
-            let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
+            let mut vault = open_to_change(&vault_file)?;
             // Several names can be in one text, unless there is an old item that is called so.
             let split = |name: &String| match vault.item_exists(name) {
                 true => vec![name.clone()],
                 false => name.split(',').map(str::to_string).collect(),
             };
             let names: Vec<String> = names.iter().flat_map(split).collect();
-            vault.delete_items(&names).map_err(|e| e.to_string())?;
-            say!(
-                "Successfully deleted secrets [{}] from vault {vault_file}",
-                names.join(" ")
-            );
-            Ok(())
+            let missing = names.iter().filter(|name| !vault.item_exists(name));
+            let missing: Vec<_> = missing.collect();
+            if !missing.is_empty() {
+                let advice = match missing.len() < names.len() {
+                    true => "So nothing was removed.",
+                    false => "",
+                };
+                return Err(missing_secrets(&missing, &vault_file).with_advice(advice));
+            }
+            vault.delete_items(&names)?;
+            done!("Removed {} from {vault_file}", list(&names));
         }
         VaultCommands::Ref {
             file,
@@ -1933,43 +1676,41 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             preview,
             force,
         } => {
-            let vault_file = require_vault(&vault_flag)?;
-            let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
+            check_file(&file)?;
+            let mut vault = open_to_change(&vault_file)?;
             let name = name.unwrap_or_default();
-            let result = vault
-                .ref_file(&file, &name, force, true, preview)
-                .map_err(|error| match error {
-                    VaultError::ItemNameRequired => {
-                        "please provide --name since the file is neither json nor yaml".to_string()
+            let result = vault.ref_file(&file, &name, force, true, preview);
+            let result = result.map_err(|error| {
+                let advice = match error {
+                    VaultError::ItemNameRequired => "Give it one with -n.",
+                    VaultError::ItemExistsAlready => {
+                        "Choose another name with -n, or replace the value with --force."
                     }
-                    VaultError::ItemExistsAlready => "conflict found. please use the --name flag to set a different name or --force flag to overwrite them.".to_string(),
-                    error => error.to_string(),
-                })?;
-            if preview {
-                print_file(result.content.as_bytes());
-            } else if result.count == 0 {
-                say!("There is no text to move in {file}");
-            } else if result.format.is_empty() {
-                say!("Auto referenced {file} with vault {vault_file}");
-            } else {
-                say!(
-                    "Auto referenced {file} ({}) with vault {vault_file}",
-                    result.format
-                );
+                    _ => "",
+                };
+                Failure::from(error).with_advice(advice)
+            })?;
+            match (preview, result.count, result.format) {
+                (true, ..) => print_file(result.content.as_bytes()),
+                (_, 0, _) => note!("There is nothing to move in {file}."),
+                (_, _, "") => done!("Moved {file} into {vault_file} as {name}"),
+                (_, values, _) => {
+                    done!(
+                        "Moved {} from {file} into {vault_file}",
+                        count(values, "value")
+                    );
+                }
             }
-            Ok(())
         }
         VaultCommands::Deref { file, preview } => {
-            let vault_file = require_vault(&vault_flag)?;
-            let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
+            check_file(&file)?;
+            let mut vault = open_vault(&vault_file)?;
             unlock_vault(&mut vault)?;
-            let result = vault.deref(&file, preview).map_err(|e| e.to_string())?;
-            if preview {
-                print_file(&result);
-            } else {
-                say!("Dereferenced {file} with the vault {vault_file}");
+            let result = vault.deref(&file, preview)?;
+            match preview {
+                true => print_file(&result),
+                false => done!("Put the values of {vault_file} into {file}"),
             }
-            Ok(())
         }
         VaultCommands::Access {
             env_pubkey,
@@ -1980,41 +1721,216 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             ecc,
             sub,
         } => {
-            let Some(sub) = sub else {
-                let mut cmd = Cli::command();
-                if let Some(vault) = cmd.find_subcommand_mut("vault")
-                    && let Some(access) = vault.find_subcommand_mut("access")
-                {
-                    let help = access.render_long_help().to_string();
-                    write_out(help.as_bytes());
-                }
-                return Ok(());
-            };
-            let vault_file = require_vault(&vault_flag)?;
+            let mut vault = open_to_change(&vault_file)?;
             let pq = bool_flag(quantum_safe) && !ecc;
-            // The root environment gets access along with others, but never loses it along with them.
-            let root = matches!(sub, VaultAccessSub::Grant);
-            let keys = resolve_public_keys(&env_pubkey, &env_search, env_self, env_k8s, root, pq)?;
-            let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
-            let secret_key = session::get_secret_key().map_err(|e| e.to_string())?;
-            vault.unlock(&secret_key).map_err(|e| e.to_string())?;
+            let named = find_public_keys(&env_pubkey, &env_search, env_self, env_k8s, pq)?;
             match sub {
+                // The root environment gets access along with others, but never loses it along with
+                // them.
                 VaultAccessSub::Grant => {
-                    for public_key in keys {
-                        vault.share(&public_key).map_err(|e| e.to_string())?;
+                    let named = with_root(named)?;
+                    unlock_vault(&mut vault)?;
+                    let mut new = Vec::new();
+                    for reader in &named {
+                        if vault.share(reader)? {
+                            new.push(reader.clone());
+                        }
                     }
-                    say!("Added vault access: {vault_file}");
+                    match new.is_empty() {
+                        true => note!("{} can already read {vault_file}.", names_of(&named)),
+                        false => done!("{} can read {vault_file} now", names_of(&new)),
+                    }
                 }
                 VaultAccessSub::Remove => {
-                    match vault.revoke(&keys, pq).map_err(|e| e.to_string())? {
-                        0 => say!("Nobody of them had access to the vault {vault_file}"),
-                        _ => say!("Revoked vault access: {vault_file}"),
+                    let mut readers = vault.list_accessors()?;
+                    readers.retain(|reader| named.iter().any(|key| key.has_same_owner(reader)));
+                    if readers.is_empty() {
+                        note!("{} had no access to {vault_file}.", names_of(&named));
+                        return Ok(());
                     }
+                    unlock_vault(&mut vault)?;
+                    vault.revoke(&named, pq)?;
+                    done!("{} can't read {vault_file} any more", names_of(&readers));
+                    note!(
+                        "Whoever has read a value before may still know it. A new value is safer."
+                    );
                 }
             }
-            Ok(())
         }
     }
+    Ok(())
+}
+
+fn list_vaults(args: VaultListArgs) -> Result<(), Failure> {
+    let folder = args.dir.unwrap_or_default();
+    if !folder.is_empty() && !Path::new(&folder).is_dir() {
+        return Err(Failure::not_found(format!("there is no folder {folder}")));
+    }
+    let files = helpers::list_vault_files(&folder, args.recursive)?;
+    // With the folder in front, other commands can use them as they are.
+    let files = files.into_iter().map(|file| {
+        let file = Path::new(&folder).join(file);
+        file.to_string_lossy().into_owned()
+    });
+    let files: Vec<String> = files.collect();
+    if files.is_empty() && args.format.is_none() {
+        let place = match folder.as_str() {
+            "" => "this folder",
+            folder => folder,
+        };
+        match args.recursive {
+            true => note!("There are no vaults in {place} and below."),
+            false => note!("There are no vaults in {place}. With -r, SLV also looks below."),
+        }
+        return Ok(());
+    }
+    if args.details || args.format.is_some() {
+        return show::vaults(files, args.format);
+    }
+    for file in files {
+        say!("{}", one_line(&file));
+    }
+    Ok(())
+}
+
+fn put(
+    vault: &mut Vault,
+    vault_file: &str,
+    name: &str,
+    value: &str,
+    plaintext: bool,
+    force: bool,
+) -> Result<(), Failure> {
+    let is_known = vault.item_exists(name);
+    if is_known && !force {
+        let otherwise = Failure::from(format!("{name} is already in {vault_file}"));
+        let otherwise = otherwise.with_advice("Add --force to replace it.");
+        // The question would take a value from the input for the answer.
+        if value == "-" {
+            return Err(otherwise);
+        }
+        confirm(&format!("Replace {name} in {vault_file}?"), otherwise)?;
+    }
+    let value = match value {
+        "" => {
+            let advice = "Pass the value with --value, or --value - to read it from the input.";
+            ask_for(&format!("Value of {name}"), advice)?
+        }
+        "-" => input::read_buffer_from_stdin(&printable(&format!("Enter the value of {name}"))),
+        value => value.as_bytes().to_vec(),
+    };
+    vault.put(name, &value, !plaintext)?;
+    match is_known {
+        true => done!("Replaced {name} in {vault_file}"),
+        false => done!("Added {name} to {vault_file}"),
+    }
+    Ok(())
+}
+
+fn import(
+    vault: &mut Vault,
+    vault_file: &str,
+    file: Option<&str>,
+    force: bool,
+) -> Result<(), Failure> {
+    let (data, source) = match file {
+        Some(file) => (read_file(file)?, format!(" from {file}")),
+        None => {
+            let advice = "Name a file with --file, or a secret with -n.";
+            let data = ask_for("YAML, JSON or NAME=value lines to import", advice)?;
+            (data, String::new())
+        }
+    };
+    let mut existing = vault.names_in_import(&data)?;
+    existing.retain(|name| vault.item_exists(name));
+    if !existing.is_empty() && !force {
+        let verb = if existing.len() == 1 { "is" } else { "are" };
+        let otherwise = Failure::from(format!(
+            "{} {verb} already in {vault_file}",
+            list(&existing)
+        ));
+        let otherwise = otherwise.with_advice("Add --force to replace what is there.");
+        // A script has never been asked here, so it may not expect that SLV reads its input.
+        if !input::is_interactive() {
+            return Err(otherwise);
+        }
+        confirm(
+            &format!("Replace {} in {vault_file}?", all(&existing)),
+            otherwise,
+        )?;
+    }
+    match vault.import(&data, true, true)? {
+        0 => note!("There is nothing to import{source}."),
+        values => done!(
+            "Imported {}{source} into {vault_file}",
+            count(values, "secret")
+        ),
+    }
+    Ok(())
+}
+
+/// What went wrong before the program has even started, as other programs say it that start one.
+const RUN_FAILED: i32 = 125;
+const CAN_NOT_START: i32 = 126;
+const NO_SUCH_PROGRAM: i32 = 127;
+
+/// Starts a program with the secrets, and returns its exit code. SLV itself says nothing then, so
+/// the output is that of the program alone.
+fn run_program(
+    vault: Option<String>,
+    prefix: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+) -> Result<i32, Failure> {
+    let failed = |failure: Failure| Failure {
+        code: RUN_FAILED,
+        ..failure
+    };
+    let vault_file = required(vault).map_err(failed)?;
+    let variables = || {
+        let mut vault = open_vault(&vault_file)?;
+        unlock_vault(&mut vault)?;
+        let prefix = prefix.unwrap_or_default();
+        Ok(export::command_environment(&vault, &prefix)?)
+    };
+    let variables = variables().map_err(failed)?;
+    let command = command.filter(|command| !command.trim().is_empty());
+    let is_shell = args.is_empty() && command.is_none();
+    let words = match (args.is_empty(), command) {
+        (false, _) => args,
+        (true, Some(command)) => command.split_whitespace().map(str::to_string).collect(),
+        (true, None) => {
+            let shell = std::env::var("SHELL").unwrap_or_default();
+            match shell.split_whitespace().map(str::to_string).collect() {
+                words if words != Vec::<String>::new() => words,
+                _ if cfg!(windows) => vec!["cmd".to_string()],
+                _ => {
+                    let failure = Failure::from("SLV doesn't know your shell".to_string());
+                    let advice = "Set SHELL, or name a program: slv vault run -v FILE -- PROGRAM";
+                    return Err(failed(failure.with_advice(advice)));
+                }
+            }
+        }
+    };
+    let (program, args) = words.split_first().expect("at least one word");
+    let mut command = std::process::Command::new(program);
+    command.args(args).env_clear().envs(variables);
+    if is_shell {
+        note!(
+            "This shell has the secrets of {vault_file} as environment variables. `exit` ends it."
+        );
+    }
+    show_notices();
+    let status = command.status().map_err(|error| match error.kind() {
+        ErrorKind::NotFound => {
+            Failure::new(NO_SUCH_PROGRAM, format!("there is no program {program}"))
+        }
+        _ => Failure::new(
+            CAN_NOT_START,
+            format!("{program} can't be started: {error}"),
+        ),
+    })?;
+    Ok(exit_code(status))
 }
 
 /// The exit code of a command, or what a shell reports if a signal has ended it.
@@ -2027,16 +1943,20 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 }
 
 /// Reads one item, which is an error if it doesn't exist, or all of them.
-fn read_entries(vault: &mut Vault, name: Option<&str>) -> Result<Vec<Entry>, String> {
+fn read_entries(
+    vault: &mut Vault,
+    vault_file: &str,
+    name: Option<&str>,
+) -> Result<Vec<Entry>, Failure> {
     let items = match name {
         None => {
             unlock_vault(vault)?;
-            vault.get_all_items().map_err(|e| e.to_string())?
+            vault.get_all_items()?
         }
         Some(name) => {
             let item = vault.get(name).map_err(|error| match error {
-                VaultError::ItemNotFound => format!("item {name} not found"),
-                error => error.to_string(),
+                VaultError::ItemNotFound => missing_secrets(&[name], vault_file),
+                error => error.into(),
             })?;
             if !item.is_plaintext() {
                 unlock_vault(vault)?;
@@ -2045,7 +1965,8 @@ fn read_entries(vault: &mut Vault, name: Option<&str>) -> Result<Vec<Entry>, Str
         }
     };
     let entries = items.iter().map(|(name, item)| {
-        Entry::new(name, item).map_err(|e| format!("error getting value for {name}: {e}"))
+        let entry = Entry::new(name, item);
+        entry.map_err(|error| format!("the value of {name} can't be read: {error}").into())
     });
     entries.collect()
 }
@@ -2057,21 +1978,22 @@ pub fn run() -> i32 {
     }
     let cli = match parse_args(std::env::args_os()) {
         Ok(cli) => cli,
-        Err(err) => {
-            let exit_code = if err.use_stderr() { 1 } else { 0 };
-            let _ = err.print();
-            return exit_code;
+        // This is also how the help arrives, which has the exit code 0.
+        Err(error) => {
+            let error = without_aliases(error);
+            let _ = error.print();
+            return error.exit_code();
         }
     };
-    let result = run_inner(cli);
-    show_notices();
-    match result {
-        Ok(()) => 0,
-        Err(err) => {
-            print_error(&err);
-            1
-        }
+    if cli.quiet {
+        output::be_quiet();
     }
+    let result = run_command(cli);
+    show_notices();
+    result.unwrap_or_else(|failure| {
+        print_failure(&failure);
+        failure.code
+    })
 }
 
 #[cfg(test)]

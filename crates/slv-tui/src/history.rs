@@ -988,8 +988,7 @@ mod tests {
         lab.says("Bring back the value of 'REGION'");
         lab.hides(&["Whoever has lost access"]);
         lab.press("nkb");
-        let key = eve.to_slv_string().unwrap();
-        lab.says(&format!("may still know it: {}", &key[..20]));
+        lab.says(&format!("may still know it: {}", eve.short()));
         lab.press("y");
         let value = lab.vault().get("API_KEY").unwrap().value_string();
         assert_eq!(value.unwrap(), "known-to-eve");

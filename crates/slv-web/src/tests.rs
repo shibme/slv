@@ -496,7 +496,7 @@ fn a_vault_can_be_used_from_its_first_secret_to_its_end() {
             );
             assert_eq!(
                 slv.act("vault.new", new).unwrap_err()["text"],
-                "vault exists already"
+                "the vault exists already"
             );
 
             let put = |name: &str, value: Value, more: Value| {
@@ -815,8 +815,11 @@ fn old_values_can_be_seen_and_come_back() {
             act("secret.restore", with)
         };
         let preview = restore(first, json!({ "preview": true })).unwrap();
-        let known_to = preview["former"][0].as_str().unwrap();
-        assert!(eve.starts_with(known_to.trim_end_matches('.')), "{preview}");
+        let (start, end) = preview["former"][0]
+            .as_str()
+            .and_then(|key| key.split_once('…'))
+            .unwrap();
+        assert!(eve.starts_with(start) && eve.ends_with(end), "{preview}");
         assert_eq!(
             (&preview["isLost"], &preview["isNew"]),
             (&json!(true), &json!(false))
@@ -995,7 +998,11 @@ where
                 if let ToTerminal::Ask(question, sender) = slv.terminal.recv_timeout(SOON).unwrap()
                 {
                     questions.push(match question {
-                        Question::Secret { text, hint } => format!("{text}|{hint}"),
+                        Question::Secret {
+                            text,
+                            details,
+                            problem,
+                        } => format!("{text}|{details}|{problem}"),
                         Question::Confirm { text, .. } => text,
                     });
                     sender
@@ -1045,8 +1052,13 @@ fn passwords_are_only_entered_in_the_terminal() {
         let (result, questions) = create(&answers);
         assert_eq!(result["ok"]["environment"]["name"], "alice", "{result}");
         assert_eq!(result["ok"]["environment"]["isMe"], true);
+        let rules = "alice|It needs at least 10 characters, an upper-case letter";
         assert!(
-            questions[1].contains("password must be at least"),
+            questions[0].contains(rules) && questions[0].ends_with('|'),
+            "{questions:?}"
+        );
+        assert!(
+            questions[1].contains("|Try again: the password still needs at least 10 characters"),
             "{questions:?}"
         );
         assert!(questions[3].contains("not the same"), "{questions:?}");
