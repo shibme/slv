@@ -30,7 +30,7 @@ from playwright.sync_api import Browser, Locator, Page, expect, sync_playwright
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import gitserver  # noqa: E402
-from program import Program  # noqa: E402
+from program import Program, command  # noqa: E402
 
 # A busy computer without a graphics card takes its time.
 expect.set_options(timeout=15_000)
@@ -62,7 +62,7 @@ class Home:
 
     def slv(self, *arguments: str, given: str = "", **more: str) -> str:
         result = subprocess.run(
-            [str(BIN), *arguments], cwd=self.work, env={**self.env, **more}, input=given,
+            [*command(BIN), *arguments], cwd=self.work, env={**self.env, **more}, input=given,
             capture_output=True, text=True, timeout=60,
         )
         assert result.returncode == 0, f"{arguments}: {result.stdout}{result.stderr}"

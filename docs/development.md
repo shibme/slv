@@ -135,7 +135,8 @@ The demo takes the version from `SLV_ABOUT`, which is the output of `slv version
   only `html` makes elements, and browsers refuse everything else (Trusted Types).
 
 The tests in the crate cover the rules, and all ways around them that we could think of. The others use the
-real program with real browsers. They need [Playwright](https://playwright.dev/python/):
+real program with real browsers. On a Mac, they keep it away from the keychain. They need
+[Playwright](https://playwright.dev/python/):
 
 ```bash
 python3 -m pip install playwright==1.66.1

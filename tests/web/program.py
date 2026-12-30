@@ -21,6 +21,13 @@ import screen  # noqa: E402
 WIDTH, HEIGHT = 110, 34
 LINK = re.compile(r"http://127\.0\.0\.1:\d+/#[\w-]{43}(\.(light|dark))?")
 ID = re.compile(r"\b[A-HJ-NP-Z2-9]{4}-[A-HJ-NP-Z2-9]{4}\b")
+# On a Mac, SLV starts this program for everything that belongs into the keychain. Then macOS may open a window.
+NO_KEYCHAIN = '(version 1) (allow default) (deny process-exec* (literal "/usr/bin/security"))'
+
+
+def command(binary: pathlib.Path) -> list[str]:
+    """How to start SLV. The keychain is not for tests, so it keeps everything in its own folder, as without one."""
+    return ["/usr/bin/sandbox-exec", "-p", NO_KEYCHAIN, str(binary)] if sys.platform == "darwin" else [str(binary)]
 
 
 class Program:
@@ -30,7 +37,7 @@ class Program:
         # Without a window, nothing opens the browser of whoever runs this, or gets into their clipboard.
         env = {**env, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
         self.process = subprocess.Popen(
-            [str(binary), "web", "--no-open", *options],
+            [*command(binary), "web", "--no-open", *options],
             stdin=slave, stdout=slave, stderr=slave, cwd=folder, env=env, start_new_session=True,
         )
         os.close(slave)
