@@ -1,11 +1,13 @@
 //! The values of a vault in the formats that scripts read, and as the environment of a command.
 
 use crate::commons;
+use crate::history::{self, Change, Event, ItemChangeKind, Names, Setting};
 use crate::vaults::{Vault, VaultError, VaultItem};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, Local, SecondsFormat, Utc};
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 
@@ -140,6 +142,155 @@ fn to_yaml_with_bytes(
         text.push_str(&lines);
     }
     Ok(text)
+}
+
+/// What has happened to a vault. An entry has no `commit` if it isn't committed yet.
+pub fn export_history(
+    format: Format,
+    entries: &[history::Entry],
+    names: &Names,
+) -> Result<String, String> {
+    let entries = entries.iter().map(|entry| EntryDetails::new(entry, names));
+    let entries: Vec<_> = entries.collect();
+    match format {
+        Format::Json => commons::to_pretty_json(&entries),
+        Format::Yaml => commons::marshal_yaml_value(&to_value(&entries)?),
+        Format::Envar => Err("a history can only be JSON or YAML".to_string()),
+    }
+}
+
+/// The same for a single entry, as a value.
+pub fn describe_entry(entry: &history::Entry, names: &Names) -> Result<Value, String> {
+    to_value(&EntryDetails::new(entry, names))
+}
+
+fn to_value(details: &impl Serialize) -> Result<Value, String> {
+    serde_json::to_value(details).map_err(|error| error.to_string())
+}
+
+#[derive(Serialize)]
+struct EntryDetails {
+    #[serde(flatten)]
+    commit: Option<CommitDetails>,
+    changes: Vec<ChangeDetails>,
+}
+
+#[derive(Serialize)]
+struct CommitDetails {
+    commit: String,
+    author: String,
+    email: String,
+    date: String,
+    message: String,
+}
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ChangeDetails {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value: Option<String>,
+    /// The commit that still has the value of a secret
+    #[serde(skip_serializing_if = "Option::is_none")]
+    value_in: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_plaintext: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    is_current: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    same_as: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lost_in: Option<String>,
+}
+
+impl EntryDetails {
+    fn new(entry: &history::Entry, names: &Names) -> Self {
+        let commit = entry.commit.as_ref().map(|commit| CommitDetails {
+            commit: commit.id.clone(),
+            author: commit.author.clone(),
+            email: commit.email.clone(),
+            date: commit
+                .date
+                .with_timezone(&Local)
+                .to_rfc3339_opts(SecondsFormat::Secs, true),
+            message: commit.message.clone(),
+        });
+        let changes = entry.in_order(names).into_iter();
+        Self {
+            commit,
+            changes: changes
+                .map(|change| ChangeDetails::new(change, names))
+                .collect(),
+        }
+    }
+}
+
+impl ChangeDetails {
+    fn new(change: &Change, names: &Names) -> Self {
+        let mut details = Self {
+            lost_in: change.lost_in.clone(),
+            ..Self::default()
+        };
+        details.kind = match &change.event {
+            Event::Created => "created",
+            Event::Returned => "broughtBack",
+            Event::Deleted => "deleted",
+            Event::Moved { from } => {
+                details.from = Some(from.clone());
+                "moved"
+            }
+            Event::Unreadable(reason) => {
+                details.reason = Some(reason.clone());
+                "unreadable"
+            }
+            Event::Unknown(reason) => {
+                details.reason = Some(reason.clone());
+                "unknown"
+            }
+            Event::NewKey => "newKey",
+            Event::Setting { setting, value } => {
+                details.value = Some(value.clone());
+                match setting {
+                    Setting::Name => "name",
+                    Setting::Namespace => "namespace",
+                    Setting::Type => "type",
+                }
+            }
+            Event::Access { reader, is_given } => {
+                details.name = names.find(reader).cloned();
+                details.public_key = reader.to_slv_string().ok();
+                match is_given {
+                    true => "accessAdded",
+                    false => "accessRemoved",
+                }
+            }
+            Event::Item(item) => {
+                details.name = Some(item.name.clone());
+                details.is_plaintext = item.plaintext.is_some();
+                details.value = item.plaintext.clone();
+                details.value_in = item.commit.clone();
+                details.is_current = item.is_current;
+                details.same_as = item.same_as.clone();
+                match item.kind {
+                    ItemChangeKind::Added => "secretAdded",
+                    ItemChangeKind::Changed => "secretChanged",
+                    ItemChangeKind::Removed => "secretRemoved",
+                    ItemChangeKind::Encrypted => "secretEncrypted",
+                    ItemChangeKind::Decrypted => "secretDecrypted",
+                }
+            }
+        };
+        details
+    }
 }
 
 /// The environment of a command: that of SLV itself, without the keys, and the values of a vault.

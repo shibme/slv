@@ -2,8 +2,10 @@
 
 use crate::commons;
 use crate::config;
+use crate::crypto::PublicKey;
 use crate::download;
 use crate::environments::{EnvManifest, Environment};
+use crate::history;
 use crate::keystore;
 use crate::notices;
 use base64::Engine;
@@ -13,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 
 pub const PROFILES_DIR_NAME: &str = "profiles";
@@ -27,6 +29,7 @@ pub const PROFILE_CRYPTO_KEY_NAME: &[u8] = b"slv_profiles";
 pub const ENV_MANIFEST_FILE_NAMES: &[&str] = &[DEFAULT_ENV_MANIFEST_FILE_NAME, "environments.yml"];
 
 const PROFILE_SETUP_LOCK_FILE_NAME: &str = ".setup.lock";
+const PATIENCE_WITH_HISTORY: Duration = Duration::from_secs(1);
 const CONFIG_HTTP_URL_KEY: &str = "url";
 const CONFIG_HTTP_HEADER_KEY: &str = "auth-header";
 
@@ -939,6 +942,36 @@ impl Profile {
         Ok(manifest.search_envs(queries).into_iter().cloned().collect())
     }
 
+    /// Finds environments that somebody has removed from the profile. Only one in a Git repository
+    /// still knows them, and nobody waits long for it.
+    pub fn find_former_envs(&self, keys: &[PublicKey]) -> Vec<Environment> {
+        let deadline = Instant::now() + PATIENCE_WITH_HISTORY;
+        let mut wanted: BTreeSet<_> = keys.iter().filter_map(PublicKey::owner).collect();
+        let mut found = Vec::new();
+        for name in ENV_MANIFEST_FILE_NAMES {
+            if wanted.is_empty() || !self.data_dir.join(".git").exists() {
+                break;
+            }
+            // Without the names, everything else still works.
+            let _ = history::visit_versions(&self.data_dir, name, |content| {
+                let manifest = serde_yaml::from_slice::<EnvManifest>(content);
+                let manifest = manifest.unwrap_or_default();
+                for env in manifest
+                    .root
+                    .into_iter()
+                    .chain(manifest.environments.into_values())
+                {
+                    let owner = env.get_public_key().ok().and_then(|key| key.owner());
+                    if owner.is_some_and(|owner| wanted.remove(&owner)) {
+                        found.push(env);
+                    }
+                }
+                !wanted.is_empty() && Instant::now() < deadline
+            });
+        }
+        found
+    }
+
     fn get_env_manifest_to_write(&mut self) -> Result<EnvManifest, ProfileError> {
         if !self.is_push_supported() {
             return Err(ProfileError::RemotePushNotSupported);
@@ -1113,6 +1146,35 @@ pub fn get_active_profile() -> Result<Profile, ProfileError> {
     }
     let profile = get(&active)?;
     Ok(profile)
+}
+
+/// The environments of some keys, as far as this computer knows them. That includes those that have
+/// left the profile. Nobody asks a server for that.
+pub fn find_known_envs(keys: &[PublicKey]) -> Vec<Option<Environment>> {
+    let owner_of = |env: &Environment| env.get_public_key().ok()?.owner();
+    let profile = get_active_profile().ok();
+    let mut known: Vec<Environment> = Environment::get_self().into_iter().collect();
+    if let Some(profile) = &profile {
+        known.extend(profile.get_known_root().ok().flatten());
+        known.extend(profile.list_known_envs().unwrap_or_default());
+    }
+    let mut by_owner = BTreeMap::new();
+    for env in known {
+        if let Some(owner) = owner_of(&env) {
+            by_owner.entry(owner).or_insert(env);
+        }
+    }
+    let is_unknown = |key: &&PublicKey| key.owner().is_some_and(|key| !by_owner.contains_key(&key));
+    let unknown: Vec<_> = keys.iter().filter(is_unknown).cloned().collect();
+    let former = profile.map(|profile| profile.find_former_envs(&unknown));
+    by_owner.extend(
+        former
+            .into_iter()
+            .flatten()
+            .filter_map(|env| Some((owner_of(&env)?, env))),
+    );
+    let find = |key: &PublicKey| by_owner.get(&key.owner()?).cloned();
+    keys.iter().map(find).collect()
 }
 
 /// The root environment of the active profile, if there are both. If it can't be read, that is an
@@ -1305,6 +1367,50 @@ mod tests {
         assert_eq!(is_exposed("git", &[("repo", repo)]), (true, true));
         let repo = "git@example.com:x/y.git";
         assert!(!is_exposed("git", &[("repo", repo), ("ssh-key", "k")]).0);
+    }
+
+    #[test]
+    fn a_git_profile_remembers_who_has_left() {
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            name: "team".to_string(),
+            dir: temp.path().to_path_buf(),
+            data_dir: temp.path().join("data"),
+        };
+        let new_env = |name: &str| {
+            let (env, mut key) = Environment::new(name, "user", false).unwrap();
+            // The same environment, by its other key.
+            (env, key.public_key(true).unwrap())
+        };
+        let [(root, root_key), (bob, bob_key), (_, stranger)] =
+            ["Root", "Bob", "Stranger"].map(new_env);
+        let keys = [root_key, bob_key, stranger];
+        fs::create_dir(&profile.data_dir).unwrap();
+        assert!(profile.find_former_envs(&keys).is_empty());
+
+        let git = git2::Repository::init(&profile.data_dir).unwrap();
+        let file = profile.data_dir.join(DEFAULT_ENV_MANIFEST_FILE_NAME);
+        let commit = |content: &str| {
+            fs::write(&file, content).unwrap();
+            let mut index = git.index().unwrap();
+            let path = Path::new(DEFAULT_ENV_MANIFEST_FILE_NAME);
+            index.add_path(path).unwrap();
+            let tree = git.find_tree(index.write_tree().unwrap()).unwrap();
+            let who = git2::Signature::now("Alice", "alice@example.com").unwrap();
+            let parent = git.head().ok().map(|head| head.peel_to_commit().unwrap());
+            let parents = Vec::from_iter(&parent);
+            git.commit(Some("HEAD"), &who, &who, "x", &tree, &parents)
+                .unwrap();
+        };
+        let environments = BTreeMap::from([(bob.public_key.clone(), bob.clone())]);
+        let manifest = serde_json::json!({"root": root, "environments": environments});
+        commit(&manifest.to_string());
+        commit("nobody can read this: [");
+        commit("environments: {}\n");
+        let found = profile.find_former_envs(&keys);
+        let names: Vec<_> = found.iter().map(|env| &*env.name).collect();
+        assert_eq!(names, ["Root", "Bob"]);
+        assert!(profile.find_former_envs(&[]).is_empty());
     }
 
     #[cfg(unix)]

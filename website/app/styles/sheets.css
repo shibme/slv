@@ -201,6 +201,13 @@
   margin-top: 2px;
   color: var(--steel);
 }
+.note-line.amber {
+  border-color: color-mix(in srgb, var(--amber) 34%, transparent);
+  background: color-mix(in srgb, var(--amber) 9%, transparent);
+}
+.note-line.amber .icon {
+  color: var(--amber);
+}
 .group-title {
   margin-bottom: 10px;
   font-size: 1rem;

@@ -25,4 +25,4 @@ function __slv_suggest
     end
 end
 
-complete -c slv -f -a '(__slv_suggest)'
+complete -c slv -f -k -a '(__slv_suggest)'

@@ -4,6 +4,7 @@
 
 pub mod app;
 pub mod forms;
+pub mod history;
 pub mod logo;
 pub mod render;
 pub mod support;
@@ -707,6 +708,8 @@ mod tests {
             Page::Main,
             Page::Vaults,
             Page::VaultView,
+            Page::VaultHistory,
+            Page::VaultCommit,
             Page::Profiles,
             Page::Environments,
             Page::System,

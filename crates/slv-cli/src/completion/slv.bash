@@ -35,8 +35,11 @@ _slv() {
         descriptions+=("$line")
     done <<< "$answer"
     last=$((${#names[@]} - 1))
-    # Bash 3, which is part of macOS, can't turn off its own suggestions.
-    [[ ${names[last]} == :4 && $(type -t compopt) == builtin ]] && compopt +o default
+    # Bash 3, which is part of macOS, can't turn off its own suggestions, or keep the order.
+    if [[ $(type -t compopt) == builtin ]]; then
+        [[ ${names[last]} == :4 ]] && compopt +o default
+        compopt -o nosort 2> /dev/null
+    fi
 
     for ((i = 0; i < last; i++)); do
         text=$option${names[i]}

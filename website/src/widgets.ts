@@ -166,7 +166,7 @@ const references: Widget = (following) => {
 export const terminalDemo = (screens: Screens, address: string): Html => html`<figure class="tui" data-widget="tui" data-screens="${address}">
 <div class="window"><div class="window-bar" aria-hidden="true"><i></i><i></i><i></i><span>slv tui</span><span class="tui-leave">Shift+Tab leaves the window</span></div>
 <div class="screen" role="group" tabindex="0" aria-label="Terminal interface of SLV. Shift+Tab leaves it">${screenTable(screens, screens.first)}</div></div>
-<div class="tui-keys" role="group" aria-label="Keys">${[['1', 'Vaults'], ['2', 'Profiles'], ['3', 'Environments'], ['4', 'System'], ['5', 'Help'], ['Tab', 'Next'], ['j', 'Down'], ['k', 'Up'], ['Enter', 'Open'], ['x', 'Show a secret'], ['l', 'Lock'], ['m', 'Menu'], ['Escape', 'Back']].map(([key = '', label = '']) => html`<button type="button" data-key="${key}"><kbd>${key === 'Escape' ? 'Esc' : key}</kbd>${label}</button>`)}</div>
+<div class="tui-keys" role="group" aria-label="Keys">${[['1', 'Vaults'], ['2', 'Profiles'], ['3', 'Environments'], ['4', 'System'], ['5', 'Help'], ['Tab', 'Next'], ['j', 'Down'], ['k', 'Up'], ['Enter', 'Open'], ['x', 'Show a secret'], ['h', 'History'], ['l', 'Lock'], ['m', 'Menu'], ['Escape', 'Back']].map(([key = '', label = '']) => html`<button type="button" data-key="${key}"><kbd>${key === 'Escape' ? 'Esc' : key}</kbd>${label}</button>`)}</div>
 </figure>`;
 
 const alone = (markup: () => Html): Widget => () => ({ markup: markup(), used: 0 });

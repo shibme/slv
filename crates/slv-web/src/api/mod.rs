@@ -3,6 +3,7 @@
 
 mod environments;
 mod files;
+mod history;
 mod profiles;
 mod system;
 mod vaults;
@@ -181,10 +182,12 @@ fn run(shared: &Shared, action: &str, with: Value) -> Outcome {
         "vault.kubernetes" => vaults::take_kubernetes_secret(shared, read(with)?),
         "vault.ref" => vaults::reference(shared, read(with)?),
         "vault.deref" => vaults::dereference(shared, read(with)?),
+        "history" => history::list(shared, read(with)?),
         "secret.show" => vaults::show(shared, read(with)?),
         "secret.copy" => vaults::copy(shared, read(with)?),
         "secret.put" => vaults::put(shared, read(with)?),
         "secret.remove" => vaults::remove(shared, read(with)?),
+        "secret.restore" => history::restore(shared, read(with)?),
         "files" => files::list(shared, read(with)?),
 
         "environments" => environments::list(shared, read(with)?),

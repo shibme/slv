@@ -1,0 +1,344 @@
+/* What has happened to a vault: one card for each commit, along a line that goes back in time */
+.history-page {
+  container-type: inline-size;
+  container-name: history;
+}
+.history-page .advice {
+  margin-bottom: 20px;
+}
+.history-page .advice .cli-code {
+  width: fit-content;
+  max-width: 100%;
+}
+.timeline {
+  --who: 9.5rem;
+  --gap: 46px;
+  display: grid;
+}
+.moment {
+  position: relative;
+  display: grid;
+  grid-template-columns: minmax(0, var(--who)) var(--gap) minmax(0, 1fr);
+  padding-bottom: 14px;
+}
+.moment::before {
+  content: '';
+  position: absolute;
+  top: 23px;
+  bottom: -23px;
+  left: calc(var(--who) + var(--gap) / 2 - 1px);
+  width: 2px;
+  background: var(--line-strong);
+}
+.moment:last-child::before {
+  display: none;
+}
+/* There is more than the page shows. */
+.goes-on .moment:last-child::before {
+  bottom: 0;
+  display: block;
+  background: linear-gradient(var(--line-strong), transparent);
+}
+.moment-who {
+  display: grid;
+  align-content: start;
+  justify-items: end;
+  padding-top: 11px;
+  text-align: right;
+}
+.moment-who strong {
+  max-width: 100%;
+  overflow: hidden;
+  font-size: 0.96rem;
+  font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+  white-space: nowrap;
+}
+.moment-who time {
+  color: var(--faint);
+  font-size: 0.8rem;
+}
+.now .moment-who strong {
+  color: var(--amber);
+  font-size: 0.9rem;
+  white-space: normal;
+}
+.moment-dot {
+  position: relative;
+  justify-self: center;
+  width: 15px;
+  height: 15px;
+  margin-top: 16px;
+  border-radius: 50%;
+  background: var(--metal);
+  box-shadow:
+    inset 0 1px 1px rgb(255 255 255 / 0.34),
+    0 0 0 5px var(--bg);
+}
+.now .moment-dot {
+  border: 2px dashed var(--amber);
+  background: var(--bg);
+  box-shadow: 0 0 0 5px var(--bg);
+}
+.moment-card {
+  min-width: 0;
+  overflow: clip;
+  border: 1px solid var(--line);
+  border-radius: 17px;
+  background: var(--surface);
+}
+.now .moment-card {
+  border-color: color-mix(in srgb, var(--amber) 36%, transparent);
+}
+.moment-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 46px;
+  padding: 5px 8px 5px 17px;
+  background: linear-gradient(var(--bar-a), var(--bar-b));
+}
+.moment-title {
+  min-width: 0;
+  padding-block: 4px;
+  font-size: 0.95rem;
+  font-weight: 580;
+  line-height: 1.35;
+  unicode-bidi: isolate;
+  overflow-wrap: anywhere;
+}
+.moment-title.none {
+  color: var(--faint);
+  font-weight: 450;
+}
+.moment-more {
+  flex: none;
+  width: 30px;
+  height: 26px;
+  border-radius: 8px;
+}
+.moment-date {
+  margin-left: auto;
+  padding-left: 10px;
+  color: var(--faint);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.moment-id {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 9px;
+  border-radius: 9px;
+  color: var(--soft);
+  font-size: 0.8rem;
+  transition:
+    background 0.2s,
+    color 0.2s;
+}
+.moment-id:hover {
+  background: var(--wash);
+  color: var(--ruby);
+}
+.moment-id .icon {
+  width: 14px;
+  height: 14px;
+  opacity: 0.7;
+}
+.moment-message {
+  padding: 10px 17px 12px;
+  border-top: 1px solid var(--line);
+  color: var(--soft);
+  font-size: 0.9rem;
+  line-height: 1.5;
+  unicode-bidi: isolate;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+.change {
+  --tone: var(--steel);
+  display: grid;
+  grid-template-columns: 20px minmax(0, var(--what, 18rem)) minmax(4.3rem, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  min-height: 46px;
+  padding: 3px 8px 3px 17px;
+  border-top: 1px solid var(--line);
+  transition: background 0.2s;
+}
+.change.good {
+  --tone: var(--open);
+}
+.change.bad {
+  --tone: var(--ruby);
+}
+.change.amber {
+  --tone: var(--amber);
+}
+.change:hover {
+  background: light-dark(rgb(157 58 79 / 0.03), rgb(255 255 255 / 0.022));
+}
+:is(.change, .moment-head):focus-visible {
+  outline-offset: -2px;
+  border-radius: 11px;
+}
+.change:focus-visible:not(.shown) {
+  background: var(--wash);
+}
+.change-mark {
+  display: grid;
+  color: var(--tone);
+}
+.change-mark .icon {
+  width: 17px;
+  height: 17px;
+}
+.change-what {
+  overflow: hidden;
+  color: var(--soft);
+  font-size: 0.89rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.change-what b {
+  color: var(--text);
+  font-weight: 580;
+  unicode-bidi: isolate;
+}
+.change-what .exact {
+  font: 540 0.86rem/1.5 var(--mono);
+}
+/* There is nothing behind the dots, so they don't fade away. */
+.change .secret-value code {
+  -webkit-mask: none;
+  mask: none;
+  text-overflow: ellipsis;
+}
+.change .secret-value small {
+  overflow: hidden;
+  color: var(--faint);
+  font-size: 0.8rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.change-tags {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 5px;
+}
+.change-more {
+  display: block;
+  width: 100%;
+  padding: 11px 17px 12px;
+  border-top: 1px solid var(--line);
+  font-size: 0.89rem;
+  text-align: left;
+}
+.change-more[hidden] {
+  display: none;
+}
+.history-older {
+  margin: 4px 0 18px calc(9.5rem + 46px);
+}
+/* All changes are about the same secret, so there is no name in front of the values. */
+.of-one .change {
+  --what: 11.5rem;
+}
+
+@container history (max-width: 980px) {
+  .timeline {
+    --who: 7.2rem;
+    --gap: 38px;
+  }
+  .change {
+    --what: 14rem;
+  }
+  .of-one .change {
+    --what: 8rem;
+  }
+  .history-older {
+    margin-left: calc(7.2rem + 38px);
+  }
+}
+/* The line moves to the edge, and the names above the cards. A change takes two lines. */
+@container history (max-width: 720px) {
+  .timeline {
+    --who: 0px;
+    --gap: 26px;
+  }
+  .moment {
+    grid-template-columns: var(--gap) minmax(0, 1fr);
+    padding-bottom: 20px;
+  }
+  .moment::before {
+    top: 14px;
+    bottom: -14px;
+    left: 6px;
+  }
+  .moment-dot {
+    grid-area: 1 / 1;
+    justify-self: start;
+    margin-top: 6px;
+  }
+  .moment-who {
+    grid-area: 1 / 2;
+    display: flex;
+    align-items: baseline;
+    gap: 9px;
+    padding: 0 0 7px 2px;
+    text-align: left;
+  }
+  .moment-who time {
+    flex: none;
+  }
+  .moment-card {
+    grid-area: 2 / 2;
+  }
+  .moment-head {
+    flex-wrap: wrap;
+    gap: 0 8px;
+    padding-left: 14px;
+  }
+  .moment-title {
+    flex: 1;
+  }
+  .moment-date {
+    flex: 1 0 100%;
+    order: 1;
+    margin: -6px 0 5px;
+    padding: 0;
+  }
+  .change {
+    grid-template-columns: 20px minmax(0, 1fr) auto;
+    gap: 0 10px;
+    padding: 6px 6px 6px 14px;
+  }
+  .change-mark {
+    grid-area: 1 / 1;
+  }
+  .change-what {
+    grid-area: 1 / 2 / auto / -1;
+    padding-block: 3px;
+  }
+  .change .secret-value {
+    grid-area: 2 / 2;
+  }
+  .change .secret-actions {
+    grid-area: 2 / 3;
+    margin-block: -3px;
+  }
+  .change-tags {
+    grid-area: 3 / 2 / auto / -1;
+    justify-content: flex-start;
+  }
+  .change-tags:not(:empty) {
+    padding: 4px 0 3px;
+  }
+  .history-older {
+    margin-left: 26px;
+  }
+}

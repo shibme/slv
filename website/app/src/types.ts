@@ -43,6 +43,53 @@ export interface Vault {
   readers: Environment[];
 }
 
+/** Something that has happened to a secret, to a reader, or to the vault itself */
+export interface Change {
+  type: 'created' | 'broughtBack' | 'deleted' | 'moved' | 'unreadable' | 'unknown' | 'newKey' | 'name' | 'namespace' | 'type' | 'accessAdded' | 'accessRemoved' | 'secretAdded' | 'secretChanged' | 'secretRemoved' | 'secretEncrypted' | 'secretDecrypted';
+  name?: string;
+  reader?: Environment;
+  /** Of a detail of the vault, or of a secret that isn't encrypted */
+  value?: string;
+  isPlaintext?: boolean;
+  /** The commit that still has the value. Without one, it is only in the file. */
+  valueIn?: string;
+  canRead?: boolean;
+  /** It can come back, which may not take a key. */
+  canRestore?: boolean;
+  /** The vault has this value today. */
+  isCurrent?: boolean;
+  /** An older commit with the same value */
+  sameAs?: string;
+  /** The merge that has dropped this */
+  lostIn?: string;
+  /** Where the file was before */
+  from?: string;
+  reason?: string;
+}
+
+/** What somebody has changed with one commit. Without an ID, it isn't committed yet. */
+export interface Step {
+  commit?: string;
+  shortId?: string;
+  author?: string;
+  email?: string;
+  date?: string;
+  message?: string;
+  changes: Change[];
+}
+
+export interface History {
+  /** The state of the file that this belongs to */
+  version: string;
+  isInGit: boolean;
+  /** Why something is missing, and the command that gets it */
+  gap: { reason: string; remedy: string } | null;
+  /** The newest one comes first. */
+  entries: Step[];
+  /** The commit that has led to the value of today, for each secret. Nothing if it isn't committed yet. */
+  lastChanges: Record<string, string | null>;
+}
+
 export interface Summary {
   path: string;
   folder: string;

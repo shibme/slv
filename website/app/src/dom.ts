@@ -67,6 +67,8 @@ const drawn = new WeakMap<Element, string>();
 export interface Entry {
   key: string;
   markup: Html;
+  /** Brings a list inside of the entry up to date, which has entries of its own. */
+  fillIn?: (element: HTMLElement) => void;
 }
 
 /**
@@ -85,7 +87,7 @@ export function sync(list: Element, entries: Entry[], animated = true): void {
     return next;
   };
   let place: HTMLElement | undefined;
-  for (const { key, markup } of entries) {
+  for (const { key, markup, fillIn } of entries) {
     const known = old.get(key);
     let element = known;
     if (!known || drawn.get(known) !== markup.value) {
@@ -99,6 +101,7 @@ export function sync(list: Element, entries: Entry[], animated = true): void {
       }
       old.set(key, element);
     }
+    fillIn?.(element!);
     const next = after(place);
     if (element !== next) {
       const giveTo = handOver(element!);

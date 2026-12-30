@@ -4,7 +4,8 @@ SLV is implemented as a single Rust workspace at the repository root.
 
 ## Layout
 
-- `crates/slv-core` — formats, crypto, vaults, environments, profiles, keystore, session, cloud KMS.
+- `crates/slv-core` — formats, crypto, vaults and their history in Git, environments, profiles, keystore,
+  session, cloud KMS.
 - `crates/slv-cli` — the commands, their output, and what Tab suggests.
 - `crates/slv-tui` — interactive TUI.
 - `crates/slv-web` — the web interface: the server on `127.0.0.1`, the encrypted connection, what the page can

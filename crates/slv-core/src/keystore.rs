@@ -152,8 +152,8 @@ const SECURITY_BINARY: &str = "/usr/bin/security";
 #[cfg(target_os = "macos")]
 const MAX_SECURITY_LINE_LEN: usize = 4095;
 
-#[cfg(any(target_os = "macos", test))]
-fn shell_quote(value: &str) -> String {
+/// A text for a shell, with quotes if it needs them.
+pub(crate) fn shell_quote(value: &str) -> String {
     if value.is_empty() {
         return "''".to_string();
     }

@@ -9,11 +9,11 @@ import { count, quote } from '../format.ts';
 import { enliven, explain, piece } from '../guide.ts';
 import { commandLine, hotkey, nameOf, tag, time } from '../parts.ts';
 import { created, openNewVault } from '../new-vault.ts';
-import { addView, here, refreshView, type Route } from '../router.ts';
+import { addView, here, refreshView, vaultAt, type Route } from '../router.ts';
 import { ask, loadState, state, watchState } from '../session.ts';
 import { inTerminal } from '../terminal.ts';
 import { say } from '../toast.ts';
-import { forgetTree, wayUp } from '../tree.ts';
+import { forgetTree, toAllVaults, wayUp } from '../tree.ts';
 import { forgetVaults, knownVaults, loadVaults, rootName, stem, vaultList, watchVaults } from '../vault-list.ts';
 import type { Summary } from '../types.ts';
 
@@ -96,7 +96,7 @@ function showIdea(page: Element): void {
 const cards = (): Html => {
   const path = [state().folder, folder()].filter(Boolean).join('/');
   const { isComplete, onlyHere } = vaultList();
-  return html`<header class="page-head"><div class="page-title">${wayUp(folder() !== '')}<h1>${folder() ? nameIn(folder()) : 'Vaults'}</h1><p class="page-sub path-line" title="${path}">${icon('folder')}<code>‎${path}</code></p></div>
+  return html`<header class="page-head"><div class="page-title">${wayUp(folder() !== '' && toAllVaults())}<h1>${folder() ? nameIn(folder()) : 'Vaults'}</h1><p class="page-sub path-line" title="${path}">${icon('folder')}<code>‎${path}</code></p></div>
 <div class="actions">${knownVaults().length > 5 && html`<div class="filter-field">${icon('search')}<input type="search" name="filter" value="${filter}" aria-label="Filter vaults" placeholder="Filter by name or secret" autocomplete="off" spellcheck="false" ${hotkey('f', 'Filter')}></div>`}<button type="button" class="button primary" data-do="new-vault" ${hotkey('n', 'New vault')}>${icon('plus')}New vault</button></div></header>
 <div class="advice-place">${advice()}</div>
 <ul class="vault-grid" data-area="main"></ul>
@@ -150,7 +150,8 @@ addView('vaults', {
     if (isTour()) showIdea(main);
     else update(false);
     // Whoever comes back from a vault goes on at the same place.
-    const card = before?.view === 'vault' && main.querySelector<HTMLElement>(`[data-path="${CSS.escape(before.path)}"]`);
+    const from = before && vaultAt(before);
+    const card = from && main.querySelector<HTMLElement>(`[data-path="${CSS.escape(from)}"]`);
     if (!card) return;
     setStop(card);
     if (isKeyboardInUse()) queueMicrotask(() => focusOn(card));
@@ -172,8 +173,7 @@ watchState(() => update(false));
 when({
   // In the folder that somebody looks at, or next to the vault that is open
   'new-vault': () => {
-    const route = here();
-    const near = route?.view === 'vault' ? route.path.split('/').slice(0, -1).join('/') : folder();
+    const near = vaultAt()?.split('/').slice(0, -1).join('/') ?? folder();
     return openNewVault(near);
   },
   'open-environment': async () => {

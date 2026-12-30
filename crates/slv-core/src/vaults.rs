@@ -67,6 +67,8 @@ pub enum VaultError {
     LastReader,
     #[error("vault is not writable")]
     NotWritable,
+    #[error("the vault is in no Git repository, so it has no history")]
+    NoHistory,
     #[error("{0}")]
     Message(String),
 }
@@ -335,20 +337,7 @@ impl Vault {
             (contents, true)
         };
         let root = commons::parse_yaml_value(&contents).map_err(VaultError::Message)?;
-        let root_obj = root.as_object().cloned().unwrap_or_default();
-        let full_vault = root_obj.get("spec").is_some_and(|v| !v.is_null());
-        let mut vault = if full_vault {
-            vault_from_value(&root_obj)?
-        } else {
-            let spec = spec_from_value(&Value::Object(root_obj))?;
-            Vault {
-                api_version: String::new(),
-                kind: String::new(),
-                metadata: Map::new(),
-                vault_type: String::new(),
-                spec,
-            }
-        };
+        let mut vault = Self::from_file_value(root)?;
         vault.spec.path = vault_file_or_url.to_string();
         vault.spec.writable = writable;
         vault.validate_and_update()?;
@@ -360,6 +349,45 @@ impl Vault {
             ));
         }
         Ok(vault)
+    }
+
+    /// A file has either the layout of a Kubernetes resource, or only what would be its `spec`.
+    fn from_file_value(root: Value) -> Result<Self, VaultError> {
+        let root = root.as_object().cloned().unwrap_or_default();
+        if root.get("spec").is_some_and(|spec| !spec.is_null()) {
+            return vault_from_value(&root);
+        }
+        Ok(Vault {
+            api_version: String::new(),
+            kind: String::new(),
+            metadata: Map::new(),
+            vault_type: String::new(),
+            spec: spec_from_value(&Value::Object(root))?,
+        })
+    }
+
+    /// Reads an old version of a file as it is, without the additions of [`Self::open`]. The first
+    /// versions of SLV had other names for two of the fields.
+    pub(crate) fn from_old_file(contents: &[u8]) -> Result<Self, VaultError> {
+        let mut root = commons::parse_yaml_value(contents).map_err(VaultError::Message)?;
+        let rename = |object: &mut Value, old: &str, new: &str| {
+            if let Some(fields) = object.as_object_mut()
+                && !fields.contains_key(new)
+                && let Some(value) = fields.remove(old)
+            {
+                fields.insert(new.to_string(), value);
+            }
+        };
+        rename(&mut root, "vault", "spec");
+        rename(&mut root, "slvSecrets", "slvData");
+        if let Some(spec) = root.get_mut("spec") {
+            rename(spec, "slvSecrets", "slvData");
+        }
+        let vault = Self::from_file_value(root)?;
+        match vault.spec.config.public_key.is_empty() {
+            true => Err(VaultError::PublicKeyNotFound),
+            false => Ok(vault),
+        }
     }
 
     fn validate_and_update(&mut self) -> Result<(), VaultError> {
@@ -493,11 +521,20 @@ impl Vault {
     }
 
     pub fn unlock(&mut self, secret_key: &SecretKey) -> Result<(), VaultError> {
+        self.unlock_with(&self.spec.config.wrapped_keys, secret_key)
+    }
+
+    /// Opens the vault with wrapped keys that can also come from another version of it.
+    pub(crate) fn unlock_with<'a>(
+        &self,
+        wrapped_keys: impl IntoIterator<Item = &'a String>,
+        secret_key: &SecretKey,
+    ) -> Result<(), VaultError> {
         if !self.is_locked() {
             return Ok(());
         }
         let mut problem = None;
-        for wrapped_key in &self.spec.config.wrapped_keys {
+        for wrapped_key in wrapped_keys {
             let wrapped_key = WrappedKey::from_string(wrapped_key);
             match wrapped_key.and_then(|wrapped_key| secret_key.decrypt_key(&wrapped_key)) {
                 Ok(vault_key) => {
@@ -545,6 +582,38 @@ impl Vault {
 
     pub fn put(&mut self, name: &str, value: &[u8], encrypt: bool) -> Result<(), VaultError> {
         self.change(|vault| vault.put_without_commit(name, value, encrypt))
+    }
+
+    /// Whether an item of an old version can come back as it is, because it was encrypted for the
+    /// same key that the vault has today.
+    pub(crate) fn fits(&self, old: &VaultItem) -> bool {
+        let sealed = SealedSecret::from_string(&old.raw_value);
+        let own = PublicKey::from_string(&self.spec.config.public_key);
+        old.plaintext
+            || matches!((sealed, own), (Ok(sealed), Ok(own)) if sealed.is_encrypted_by(&own))
+    }
+
+    /// Gives items the values that they had in an old version of the vault, or brings them back. Who
+    /// can read the vault doesn't change. As long as it still has the same key, nobody needs one.
+    /// Otherwise the old version has to be open, and if it isn't, nothing has changed.
+    pub fn restore(&mut self, names: &[String], old: &Vault) -> Result<(), VaultError> {
+        self.change(|vault| {
+            for name in names {
+                let item = old.get(name)?;
+                let value = match vault.fits(&item) {
+                    true => item.raw_value,
+                    false => {
+                        let public_key = vault.get_public_key()?;
+                        let hash = vault.spec.config.hash;
+                        let sealed = public_key.encrypt_secret(&item.value()?, hash)?;
+                        sealed.to_slv_string()
+                    }
+                };
+                // The name was good enough before, even if it wouldn't be for a new item.
+                vault.spec.data.insert(name.clone(), value);
+            }
+            Ok(())
+        })
     }
 
     /// The names in a file that [`Self::import`] would add or replace.

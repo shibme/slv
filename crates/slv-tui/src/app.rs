@@ -1,5 +1,6 @@
 //! Application state, navigation, key handling, and page actions.
 
+use crate::history::Past;
 use crate::support::{clipboard, recent};
 use crate::theme::{Palette, motion_enabled};
 use slv_core::config;
@@ -20,6 +21,10 @@ pub enum Page {
     Main,
     Vaults,
     VaultView,
+    /// Everything that has happened to the vault, or to one of its secrets
+    VaultHistory,
+    /// What has changed with one commit
+    VaultCommit,
     VaultEdit,
     VaultNew,
     Profiles,
@@ -35,6 +40,8 @@ impl Page {
             Page::Main => "Main Menu",
             Page::Vaults => "Vault Management",
             Page::VaultView => "Vault Details",
+            Page::VaultHistory => "Vault History",
+            Page::VaultCommit => "Changes to the Vault",
             Page::VaultEdit => "Edit Vault",
             Page::VaultNew => "New Vault",
             Page::Profiles => "Profiles",
@@ -570,7 +577,9 @@ pub struct App {
     pub main_started: Instant,
     pub pending_command: Option<PendingCommand>,
     unread_notices: Vec<String>,
+    /// Tests don't use the environment and the profiles of this computer. Some bring their own key.
     pub isolated: bool,
+    pub isolated_key: Option<SecretKey>,
 
     pub recent: Vec<String>,
     pub recent_file: Option<PathBuf>,
@@ -596,6 +605,7 @@ pub struct App {
     pub vault_kept_locked: bool,
     /// Since when the selected secret is readable. All others are concealed.
     pub revealed_at: Option<Instant>,
+    pub past: Past,
 
     pub vault_form: Option<VaultFormState>,
     pub vault_form_interacted: bool,
@@ -660,6 +670,7 @@ impl App {
             pending_command: None,
             unread_notices: Vec::new(),
             isolated,
+            isolated_key: None,
             recent: Vec::new(),
             recent_file: recent_file.clone(),
             main_selected: 0,
@@ -680,6 +691,7 @@ impl App {
             vault_item_filter: String::new(),
             vault_kept_locked: false,
             revealed_at: None,
+            past: Past::default(),
             vault_form: None,
             vault_form_interacted: false,
             vault_form_help_active: false,
@@ -827,11 +839,19 @@ impl App {
         self.overlay = Some(Overlay::Form(form));
     }
 
+    /// The key that opens vaults.
+    pub(crate) fn secret_key(&self) -> Result<SecretKey, String> {
+        if self.isolated {
+            return self.isolated_key.clone().ok_or("isolated mode".to_string());
+        }
+        session::get_secret_key().map_err(|error| error.to_string())
+    }
+
     pub fn is_revealed(&self) -> bool {
         self.revealed_at.is_some()
     }
 
-    fn toggle_reveal(&mut self) {
+    pub(crate) fn toggle_reveal(&mut self) {
         self.revealed_at = match self.revealed_at {
             Some(_) => None,
             None => Some(Instant::now()),
@@ -858,6 +878,7 @@ impl App {
     }
 
     pub fn tick(&mut self) {
+        self.receive_history();
         self.unread_notices.extend(notices::take());
         // One after another, and only when nothing else needs an answer.
         if self.overlay.is_none() && !self.show_splash && !self.unread_notices.is_empty() {
@@ -892,6 +913,8 @@ impl App {
             Page::Main => "main",
             Page::Vaults => "vaults",
             Page::VaultView => "vault-details",
+            Page::VaultHistory => "vault-history",
+            Page::VaultCommit => "vault-commit",
             Page::VaultEdit => "vault-edit",
             Page::VaultNew => "new-vault",
             Page::Profiles => "profiles",
@@ -922,6 +945,12 @@ impl App {
                     "Vault Details".to_string()
                 }
             }
+            Page::VaultHistory | Page::VaultCommit => {
+                let path = self.vault.as_ref().map_or("", |(path, ..)| path);
+                let name = Path::new(path).file_name().unwrap_or_default();
+                let name = name.to_string_lossy();
+                format!("Vaults › {name} › {}", self.history_title())
+            }
             Page::VaultEdit => {
                 let path = self
                     .vault_form
@@ -946,7 +975,7 @@ impl App {
         }
     }
 
-    fn reveal_hint(&self) -> &'static str {
+    pub(crate) fn reveal_hint(&self) -> &'static str {
         if self.is_revealed() {
             "x: Hide"
         } else {
@@ -965,17 +994,26 @@ impl App {
                 }
             }
             Page::VaultView => {
-                let lock_action = if self.vault.as_ref().is_some_and(|(_, v, _)| v.is_locked()) {
-                    "Unlock"
+                let locked = self.vault.as_ref().is_some_and(|(_, v, _)| v.is_locked());
+                let lock_action = if locked { "Unlock" } else { "Lock" };
+                let history = if self.past.is_known() {
+                    " | h: History"
                 } else {
-                    "Lock"
+                    ""
+                };
+                // The line has to fit into a terminal with 120 columns.
+                let reveal = if locked {
+                    String::new()
+                } else {
+                    format!(" | {}", self.reveal_hint())
                 };
                 match self.vault_view_focus {
-                    0 => format!("Vault: ↑/↓ Navigate | Tab: Next | l: {lock_action} | r: Reload | e: Edit vault | m: Actions"),
-                    1 => format!("Accessors: ↑/↓ Navigate | Enter: Details | Tab: Next | l: {lock_action} | r: Reload | e: Edit vault | m: Actions"),
-                    _ => format!("Items: ↑/↓ | Enter: View | {} | c: Copy | a: Add | e: Edit | d: Delete | /: Filter | l: {lock_action} | m: Actions", self.reveal_hint()),
+                    0 => format!("Vault: ↑/↓ Navigate | Tab: Next | l: {lock_action} | r: Reload | e: Edit vault{history} | m: Actions"),
+                    1 => format!("Accessors: ↑/↓ Navigate | Enter: Details | Tab: Next | l: {lock_action} | r: Reload | e: Edit vault{history} | m: Actions"),
+                    _ => format!("Items: Enter: View{reveal} | c: Copy | a: Add | e: Edit | d: Delete{history} | /: Filter | l: {lock_action} | m: Actions"),
                 }
             }
+            Page::VaultHistory | Page::VaultCommit => self.history_help(),
             Page::VaultEdit => {
                 let unlocked = self.vault_form.as_ref().is_some_and(|f| f.unlocked);
                 if !self.vault_form_help_active {
@@ -1067,7 +1105,7 @@ impl App {
     }
 
     fn enter_page(&mut self, page: Page, clear_msg: bool) {
-        self.page = page;
+        let before = std::mem::replace(&mut self.page, page);
         self.overlay = None;
         if clear_msg {
             self.message.clear();
@@ -1079,6 +1117,8 @@ impl App {
                 self.vault_focus = 0;
                 self.refresh_vault_browser();
             }
+            // Whoever has looked at the history of a secret goes on with that one.
+            Page::VaultView if before == Page::VaultHistory => {}
             Page::VaultView => {
                 self.vault_view_focus = 0;
                 self.vault_detail_selected = 1;
@@ -1129,7 +1169,7 @@ impl App {
                     unlocked: true,
                 });
             }
-            Page::VaultEdit => {}
+            Page::VaultEdit | Page::VaultHistory | Page::VaultCommit => {}
             Page::System => {}
             Page::Help => self.help_scroll = 0,
             Page::Main => {
@@ -1152,9 +1192,8 @@ impl App {
         match Vault::open(path) {
             Ok(mut vault) => {
                 if vault.is_locked()
-                    && !self.isolated
                     && !self.vault_kept_locked
-                    && let Ok(key) = session::get_secret_key()
+                    && let Ok(key) = self.secret_key()
                 {
                     let _ = vault.unlock(&key);
                 }
@@ -1170,6 +1209,7 @@ impl App {
                 if self.vault_item_selected >= max_row {
                     self.vault_item_selected = max_row.saturating_sub(1);
                 }
+                self.read_history();
             }
             Err(error) => self.show_error(format!("Error reloading vault: {error}")),
         }
@@ -1200,6 +1240,8 @@ impl App {
         self.message.clear();
         self.is_error = false;
         self.message_at = None;
+        self.past = Past::default();
+        self.read_history();
         self.show_info(format!("✅ Success: {success_message}"));
     }
 
@@ -1208,8 +1250,7 @@ impl App {
         match Vault::open(path.to_str().unwrap_or("")) {
             Ok(mut vault) => {
                 if vault.is_locked()
-                    && !self.isolated
-                    && let Ok(key) = session::get_secret_key()
+                    && let Ok(key) = self.secret_key()
                 {
                     let _ = vault.unlock(&key);
                 }
@@ -1240,16 +1281,15 @@ impl App {
                 self.overlay = None;
                 self.message.clear();
                 self.is_error = false;
+                self.past = Past::default();
+                self.read_history();
             }
             Err(error) => self.show_error(format!("Error loading vault: {error}")),
         }
     }
 
     fn vault_accessible(&self, path: &Path) -> bool {
-        if self.isolated {
-            return false;
-        }
-        let Ok(key) = session::get_secret_key() else {
+        let Ok(key) = self.secret_key() else {
             return false;
         };
         Vault::open(path.to_str().unwrap_or(""))
@@ -1665,6 +1705,8 @@ impl App {
             Page::Main => self.handle_main_key(key),
             Page::Vaults => self.handle_vaults_key(key),
             Page::VaultView => self.handle_vault_view_key(key),
+            Page::VaultHistory => self.handle_history_key(key),
+            Page::VaultCommit => self.handle_commit_key(key),
             Page::VaultEdit | Page::VaultNew => self.handle_vault_form_key(key),
             Page::Profiles => self.handle_profiles_key(key),
             Page::Environments => self.handle_envs_key(key),
@@ -2434,6 +2476,10 @@ impl App {
             }
             return;
         }
+        if matches!(key.code, KeyCode::Char('h') | KeyCode::Char('H')) {
+            self.open_history();
+            return;
+        }
         if matches!(key.code, KeyCode::Char('m') | KeyCode::Char('M')) {
             self.vault_actions_menu();
             return;
@@ -2702,6 +2748,9 @@ impl App {
         if !item.hash.is_empty() {
             lines.push(format!("Hash: {}", item.hash));
         }
+        if let Some(change) = self.past.last_change(&item.name) {
+            lines.push(format!("Changed By: {change}"));
+        }
         lines.push("Value:".to_string());
         let secret = !item.plaintext && !item.error;
         self.show_details("Item Details", lines, item.value, secret);
@@ -2833,12 +2882,7 @@ impl App {
             .as_ref()
             .is_some_and(|(_, vault, _)| vault.is_locked());
         if is_locked {
-            let secret_key = if self.isolated {
-                Err("isolated mode".to_string())
-            } else {
-                session::get_secret_key().map_err(|e| e.to_string())
-            };
-            let secret_key = match secret_key {
+            let secret_key = match self.secret_key() {
                 Ok(key) => key,
                 Err(error) => {
                     self.show_error(format!("Error getting secret key: {error}"));
@@ -2988,6 +3032,12 @@ impl App {
                 .buttons(&["Cancel", "Export"]);
                 app.show_form(form);
             }),
+        });
+        items.push(ActionItem {
+            label: "Show history".to_string(),
+            description: "See who has changed what and when, and bring back old values".to_string(),
+            danger: false,
+            action: Box::new(|app| app.open_history()),
         });
         items.push(ActionItem {
             label: "Edit vault metadata & access".to_string(),
@@ -5324,7 +5374,15 @@ pub fn context_help(page: Page) -> (&'static str, &'static str) {
         ),
         Page::VaultView => (
             "Vault View Help",
-            "Vault View\n\nTab             Switch Metadata / Access / Items tables\n↑/↓            Navigate rows\nEnter          View secret or accessor details\nx              Show / hide selected secret\nc              Copy selected secret value\na              Add secret (Items table)\ne              Edit secret (Items table) / Edit vault (Metadata or Access)\nd              Delete selected secret (Items table)\nl              Lock / unlock vault\nr              Reload vault\n/              Filter secrets (Items table)\nm              Actions\n1–5            Jump to another section\nEsc or q       Back to vault browser",
+            "Vault View\n\nTab             Switch Metadata / Access / Items tables\n↑/↓            Navigate rows\nEnter          View secret or accessor details\nx              Show / hide selected secret\nc              Copy selected secret value\na              Add secret (Items table)\ne              Edit secret (Items table) / Edit vault (Metadata or Access)\nd              Delete selected secret (Items table)\nh              History of the selected secret (Items table) or the vault\nl              Lock / unlock vault\nr              Reload vault\n/              Filter secrets (Items table)\nm              Actions\n1–5            Jump to another section\nEsc or q       Back to vault browser",
+        ),
+        Page::VaultHistory => (
+            "Vault History Help",
+            "Vault History\n\n↑/↓            Navigate, the newest commit comes first\nEnter          Show the changes of a commit\nh              Only the selected secret / the whole vault\nc              Copy the ID of the commit\nr              Reload, for example after a commit\n1–5            Jump to another section\nEsc or q       Back to the vault",
+        ),
+        Page::VaultCommit => (
+            "Changes Help",
+            "Changes to the Vault\n\n↑/↓            Navigate\nEnter          View an old value or an accessor\nx              Show / hide the old value\nc              Copy the old value\nb              Bring back the old value\nh              History of the selected secret\n1–5            Jump to another section\nEsc or q       Back to the history",
         ),
         Page::VaultEdit => (
             "Vault Edit Help",
@@ -5400,11 +5458,20 @@ Vault View:
 - c: Copy selected secret value
 - a / e / d: Add / edit / delete secret (Items table)
 - e: Edit vault metadata and access (Metadata or Access table)
+- h: History of the selected secret (Items table) or of the whole vault
 - l: Lock / unlock vault      r: Reload vault
 - /: Filter secrets (Items table)
 - m: Actions (import, export vault/selected secret, update metadata, K8s secret
      transform, ref, deref, run, edit metadata & access, grant K8s access)
 - Esc / q: Back to vault browser
+
+Vault History (for a vault in a Git repository):
+- Enter: Show the changes of a commit
+- h: Only the selected secret / the whole vault
+- c: Copy the ID of the commit      r: Reload
+- x / c (changes): Show or hide / copy an old value
+- b (changes): Bring back an old value
+- h (changes): History of the selected secret
 
 Environments:
 - Tab: Switch panels and search box

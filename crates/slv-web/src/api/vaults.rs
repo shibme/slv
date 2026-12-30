@@ -2,7 +2,7 @@
 //! something old.
 
 use super::environments::{People, key_of, keys_of};
-use super::{Failure, Outcome, files, place, watch, with_slashes};
+use super::{Failure, Outcome, files, history, place, watch, with_slashes};
 use crate::browser;
 use crate::shared::Shared;
 use base64::Engine;
@@ -27,14 +27,14 @@ const CONCEALED: &str = "••••••••";
 
 #[derive(Deserialize)]
 pub struct Target {
-    path: String,
+    pub path: String,
     /// The state of the file that the page knows. If the file has another one, nothing is written.
     version: Option<String>,
 }
 
-struct Opened {
-    vault: Vault,
-    version: String,
+pub struct Opened {
+    pub vault: Vault,
+    pub version: String,
 }
 
 fn vault_place(shared: &Shared, path: &str) -> Result<PathBuf, Failure> {
@@ -52,8 +52,13 @@ fn text_of(place: &Path) -> Result<&str, Failure> {
         .ok_or_else(|| "SLV can't use this path, because it isn't UTF-8.".into())
 }
 
+/// The complete path of a vault.
+pub fn file_of(shared: &Shared, path: &str) -> Result<String, Failure> {
+    Ok(text_of(&vault_place(shared, path)?)?.to_string())
+}
+
 /// Reads a vault, and opens it if the environment of the user can do that.
-fn read(shared: &Shared, path: &str) -> Result<Opened, Failure> {
+pub fn read(shared: &Shared, path: &str) -> Result<Opened, Failure> {
     let place = vault_place(shared, path)?;
     let mut vault = Vault::open(text_of(&place)?)?;
     let digest = Sha256::digest(fs::read(&place)?);
@@ -68,7 +73,7 @@ fn read(shared: &Shared, path: &str) -> Result<Opened, Failure> {
 }
 
 /// The same, for a change.
-fn read_to_change(shared: &Shared, target: &Target) -> Result<Opened, Failure> {
+pub fn read_to_change(shared: &Shared, target: &Target) -> Result<Opened, Failure> {
     let opened = read(shared, &target.path)?;
     match &target.version {
         Some(version) if *version != opened.version => Err(Failure::changed()),
@@ -353,18 +358,39 @@ pub fn revoke(shared: &Shared, Readers { target, readers }: Readers) -> Outcome 
 #[derive(Deserialize)]
 pub struct Secret {
     #[serde(flatten)]
-    target: Target,
-    name: String,
+    pub target: Target,
+    pub name: String,
+    /// Its value at this commit. Without one, that of today.
+    pub commit: Option<String>,
 }
 
-fn value_of(shared: &Shared, secret: &Secret) -> Result<Vec<u8>, Failure> {
-    let vault = read(shared, &secret.target.path)?.vault;
-    Ok(vault.get_value(&secret.name)?)
+impl Secret {
+    fn value(&self, shared: &Shared) -> Result<Vec<u8>, Failure> {
+        let path = &self.target.path;
+        Ok(match &self.commit {
+            Some(commit) => {
+                let (_, vault) = history::open(shared, path, commit)?;
+                vault.get_value(&self.name).map_err(history::explain)?
+            }
+            None => read(shared, path)?.vault.get_value(&self.name)?,
+        })
+    }
+
+    /// For the terminal
+    fn label(&self) -> String {
+        match &self.commit {
+            Some(commit) => {
+                let commit: String = commit.chars().take(8).collect();
+                format!("{} from {commit}", self.name)
+            }
+            None => self.name.clone(),
+        }
+    }
 }
 
 pub fn show(shared: &Shared, secret: Secret) -> Outcome {
-    let value = value_of(shared, &secret)?;
-    shared.log("shown", &secret.name, &secret.target.path);
+    let value = secret.value(shared)?;
+    shared.log("shown", secret.label(), &secret.target.path);
     Ok(match String::from_utf8(value) {
         Ok(text) => json!({ "value": text, "isText": true }),
         Err(error) => json!({ "value": STANDARD.encode(error.as_bytes()), "isText": false }),
@@ -381,12 +407,12 @@ pub fn copy_text(text: &str) -> Value {
 }
 
 pub fn copy(shared: &Shared, secret: Secret) -> Outcome {
-    let value = value_of(shared, &secret)?;
+    let value = secret.value(shared)?;
     let Ok(text) = String::from_utf8(value) else {
         return Err("This value isn't text, so it can't be copied.".into());
     };
     let result = copy_text(&text);
-    shared.log("copied", &secret.name, &secret.target.path);
+    shared.log("copied", secret.label(), &secret.target.path);
     Ok(result)
 }
 
@@ -407,7 +433,7 @@ pub struct NewValue {
 
 pub fn put(shared: &Shared, new: NewValue) -> Outcome {
     let _files = shared.files();
-    let Secret { target, name } = &new.secret;
+    let Secret { target, name, .. } = &new.secret;
     let name = name.trim();
     let mut vault = read_to_change(shared, target)?.vault;
     let is_new = !vault.item_exists(name);

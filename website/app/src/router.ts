@@ -10,6 +10,8 @@ export type Route =
   /** All vaults, or only those in a folder and below it. */
   | { view: 'vaults'; folder?: string }
   | { view: 'vault'; path: string }
+  /** What has happened to a vault, or only to one of its secrets. */
+  | { view: 'history'; path: string; secret?: string }
   | { view: 'environments'; key?: string }
   | { view: 'profiles' }
   | { view: 'guide'; section?: string }
@@ -55,6 +57,8 @@ export const whenShown = (listener: (route: Route, view: View) => void): void =>
 export const beforeLeaving = (question: () => Promise<boolean>): void => void (mayLeave = question);
 export const here = (): Route | undefined => current?.route;
 export const currentView = (): View | undefined => current?.view;
+/** The vault that somebody looks at. */
+export const vaultAt = (route = here()): string | undefined => (route && 'path' in route ? route.path : undefined);
 
 /** `arrived` is called as soon as nothing can go wrong any more, and says how far down the view was the last time. */
 async function show(route: Route, kind: string, arrived: () => number): Promise<void> {
@@ -144,7 +148,7 @@ export function startRouter(first: Route): Promise<void> {
 
 /** The same vault has another path now. Nothing on the page has to change for that. */
 export function moved(from: string, path: string): void {
-  for (const { route } of visited) if (route.view === 'vault' && route.path === from) route.path = path;
+  for (const { route } of visited) if ('path' in route && route.path === from) route.path = path;
   if (!current) return;
   const { route, view } = current;
   document.title = `${view.title(route as never)} – SLV`;

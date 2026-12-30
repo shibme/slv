@@ -46,7 +46,11 @@ impl Lab {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_slv"));
+        self.program(env!("CARGO_BIN_EXE_slv"), args)
+    }
+
+    fn program(&self, program: &str, args: &[&str]) -> Command {
+        let mut command = Command::new(program);
         command
             .args(args)
             .current_dir(self.dir.join("work"))
@@ -94,6 +98,37 @@ impl Lab {
         let output = self.run(args);
         assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
         String::from_utf8(output.stderr).unwrap()
+    }
+
+    #[track_caller]
+    fn git(&self, args: &[&str]) -> String {
+        let mut command = self.program("git", args);
+        // Nobody's own settings may matter here.
+        command.env("GIT_CONFIG_NOSYSTEM", "1");
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap().trim().to_string()
+    }
+
+    /// Commits everything at a minute of the first day of 2026, and returns the ID.
+    #[track_caller]
+    fn commit(&self, author: &str, minute: u32, message: &str) -> String {
+        self.git(&["add", "--all"]);
+        let name = format!("user.name={author}");
+        let date = format!("2026-01-01T12:{minute:02}:00+00:00");
+        self.git(&[
+            "-c",
+            &name,
+            "-c",
+            "user.email=who@example.com",
+            "commit",
+            "--quiet",
+            "--date",
+            &date,
+            "--message",
+            message,
+        ]);
+        self.git(&["rev-parse", "HEAD"])
     }
 
     fn path(&self, name: &str) -> PathBuf {
@@ -1069,4 +1104,204 @@ fn only_the_user_can_read_the_files_of_slv() {
     .unwrap();
     lab.ok(&["profile", "list"]);
     assert_eq!(mode("app"), 0o750);
+}
+
+// ----------------------------------------------------------------- history
+
+/// A vault in a Git repository, with the IDs of its two commits: Alice has made it, and then
+/// somebody with a name for terminals has given Bob access, changed one secret and removed another.
+fn lab_with_history(name: &str) -> (Lab, [String; 2], [String; 2]) {
+    let lab = lab_with_vault(name, &[("A", b"one"), ("GONE", b"gone"), ("SAME", b"same")]);
+    lab.git(&["init", "--quiet"]);
+    let first = lab.commit("Alice", 1, "Add the vault\n\nIt has three secrets.");
+    let (bob, bob_key) = lab.new_env("bob");
+    let vault = |args: &[&str]| lab.ok(&[&["vault", "-v", "v.slv.yaml"], args].concat());
+    vault(&["access", "grant", "-k", &bob]);
+    vault(&["put", "-n", "A", "--value", "two", "--force"]);
+    vault(&["rm", "-n", "GONE"]);
+    let second = lab.commit("Eve\u{1b}[2J", 2, "Rotate A \u{1b}[31m");
+    (lab, [first, second], [bob, bob_key])
+}
+
+#[test]
+fn a_vault_in_a_git_repository_has_a_history() {
+    let (lab, [first, second], [bob, _]) = lab_with_history("history");
+    lab.ok(&[
+        "vault",
+        "put",
+        "-v",
+        "v.slv.yaml",
+        "-n",
+        "PLAIN",
+        "--value",
+        "x",
+        "--plaintext",
+    ]);
+    // It takes no key to see who has done what.
+    let history = |args: &[&str]| {
+        let mut command = lab.command(&[&["vault", "-v", "v.slv.yaml"], args].concat());
+        command.env_remove("SLV_ENV_SECRET_KEY").env("TZ", "UTC");
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        assert!(output.stderr.is_empty(), "{args:?}: {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let table = history(&["history"]);
+    assert_eq!(history(&["log"]), table);
+    let rows: Vec<Vec<&str>> = table
+        .lines()
+        .filter(|line| line.starts_with('\u{2502}'))
+        .map(|line| {
+            let cells = line.trim_matches('\u{2502}').split('\u{2502}');
+            cells.map(str::trim).collect()
+        })
+        .collect();
+    let time = if cfg!(windows) {
+        rows[2][0]
+    } else {
+        "01-Jan-2026 12:02:00"
+    };
+    let (key, his_key) = (&lab.public_key[..20], &bob[..20]);
+    let access = [key, his_key].map(|key| format!("Access for: {key}..."));
+    let expected = [
+        ["WHEN", "WHO", "WHAT", "COMMIT", "MESSAGE"],
+        ["Not committed yet", "", "Added: PLAIN", "", ""],
+        [
+            time,
+            "Eve\\u{1b}[2J",
+            &access[1],
+            &second[..7],
+            "Rotate A \\u{1b}[31m",
+        ],
+        ["", "", "Changed: A", "", ""],
+        ["", "", "Removed: GONE", "", ""],
+        [rows[5][0], "Alice", "Created", &first[..7], "Add the vault"],
+        ["", "", &access[0], "", ""],
+        ["", "", "Added: A, GONE, SAME", "", ""],
+    ];
+    assert_eq!(rows, expected, "{table}");
+    let of_one = history(&["history", "-n", "GONE"]);
+    assert!(
+        of_one.contains("Removed: GONE") && of_one.contains("Added: GONE"),
+        "{of_one}"
+    );
+    assert!(!of_one.contains("Changed") && !of_one.contains("Created"));
+
+    let json = history(&["history", "--format", "json"]);
+    let entries: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let not_committed = serde_json::json!({"changes": [
+        {"type": "secretAdded", "name": "PLAIN", "value": "x", "isPlaintext": true, "isCurrent": true},
+    ]});
+    assert_eq!(entries[0], not_committed);
+    let mut entry = entries[1].clone();
+    let date = entry["date"].take();
+    assert!(cfg!(windows) || date == "2026-01-01T12:02:00Z", "{date}");
+    let expected = serde_json::json!({
+        "commit": second,
+        "author": "Eve\u{1b}[2J",
+        "email": "who@example.com",
+        "date": null,
+        "message": "Rotate A \u{1b}[31m",
+        "changes": [
+            {"type": "accessAdded", "publicKey": bob},
+            {"type": "secretChanged", "name": "A", "valueIn": second, "isCurrent": true},
+            {"type": "secretRemoved", "name": "GONE", "valueIn": first},
+        ],
+    });
+    assert_eq!(entry, expected);
+    assert_eq!(
+        entries[2]["message"],
+        "Add the vault\n\nIt has three secrets."
+    );
+    assert_eq!(entries.as_array().unwrap().len(), 3);
+    let yaml = history(&["history", "--format", "yaml", "-n", "SAME"]);
+    assert!(yaml.contains("type: secretAdded"), "{yaml}");
+
+    let message = lab.fails(&["vault", "history", "-v", "v.slv.yaml", "-n", "NOPE"]);
+    assert_eq!(message, "item NOPE not found\n");
+    let message = lab.fails(&["vault", "history", "-v", "nope.slv.yaml"]);
+    assert_eq!(message, "vault not found\n");
+    let url = "https://example.com/v.slv.yaml";
+    let message = lab.fails(&["vault", "history", "-v", url]);
+    assert!(message.contains("in no Git repository"), "{message}");
+}
+
+#[test]
+fn old_values_are_still_there() {
+    let (lab, [first, second], [bob, bob_key]) = lab_with_history("old-values");
+    let run = |args: &[&str], key: Option<&str>| {
+        let mut command = lab.command(&[&["vault", "-v", "v.slv.yaml"], args].concat());
+        match key {
+            Some(key) => command.env("SLV_ENV_SECRET_KEY", key),
+            None => command.env_remove("SLV_ENV_SECRET_KEY"),
+        };
+        let output = command.output().unwrap();
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (
+            output.status.success(),
+            text(output.stdout),
+            text(output.stderr),
+        )
+    };
+    let get = |name: &str, commit: &str, key| {
+        let (_, value, message) = run(&["get", "-n", name, "--commit", commit], key);
+        value + &message
+    };
+    let own_key = Some(lab.secret_key.as_str());
+    assert_eq!(get("A", &first, own_key), "one\n");
+    assert_eq!(get("A", "HEAD", own_key), "two\n");
+    assert_eq!(get("GONE", "HEAD~1", own_key), "gone\n");
+    // Bob got access only later. But the vault still has the same key.
+    assert_eq!(get("A", &first[..8], Some(&bob_key)), "one\n");
+    let short = &second[..8];
+    assert_eq!(
+        get("GONE", short, own_key),
+        format!("item GONE not found at {short}, which has removed it. Use {short}~1\n")
+    );
+    assert_eq!(
+        get("A", "nope", own_key),
+        "there is no commit nope in this repository\n"
+    );
+    let (_, json, _) = run(&["get", "--commit", &first, "--format", "json"], own_key);
+    let values: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let expected = serde_json::json!({"A": "one", "GONE": "gone", "SAME": "same"});
+    assert_eq!(values, expected);
+
+    // As long as the vault has the same key, nobody needs one to bring something back.
+    let restore = |args: &[&str], key| run(&[&["restore"], args].concat(), key);
+    let args = ["-n", "GONE", "-n", "SAME", "--commit", &first];
+    let (is_ok, text, message) = restore(&args, None);
+    assert!(is_ok && message.is_empty(), "{message}");
+    assert!(text.contains("restored GONE from"), "{text}");
+    let a_from_first = ["-n", "A", "--commit", &first];
+    let (is_ok, _, message) = restore(&a_from_first, None);
+    assert!(!is_ok && message.contains("Use --force"), "{message}");
+    assert!(restore(&[&a_from_first[..], &["--force"]].concat(), None).0);
+    let now = |key| run(&["get", "--format", "json"], key).1;
+    assert_eq!(now(own_key), json);
+    let (is_ok, text, _) = restore(&a_from_first, None);
+    assert!(
+        is_ok && text.contains("has the same value already"),
+        "{text}"
+    );
+
+    // Without Bob, there is a new key.
+    lab.ok(&["vault", "access", "-v", "v.slv.yaml", "revoke", "-k", &bob]);
+    lab.commit("Alice", 3, "Bob has left");
+    let args = ["-n", "A", "--commit", &second, "--force"];
+    let (is_ok, _, message) = restore(&args, None);
+    assert!(!is_ok && message.contains("not configured"), "{message}");
+    let (is_ok, _, message) = restore(&args, own_key);
+    assert!(is_ok, "{message}");
+    let warning = "Warning: whoever has lost access may still know what was restored";
+    assert!(message.starts_with(warning), "{message}");
+    assert!(message.contains(&bob[..20]), "{message}");
+    assert_eq!(run(&["get", "-n", "A"], own_key).1, "two\n");
+    assert!(!run(&["get", "-n", "A"], Some(&bob_key)).0);
+    assert_eq!(get("A", &second, Some(&bob_key)), "two\n");
+    let message = get("A", "HEAD", Some(&bob_key));
+    assert_eq!(
+        message,
+        "your environment can't read the vault as it was at HEAD\n"
+    );
 }

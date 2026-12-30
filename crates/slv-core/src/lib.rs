@@ -22,6 +22,7 @@ pub(crate) mod git_profile;
 pub mod helpers;
 #[cfg(unix)]
 pub(crate) mod hidden_text;
+pub mod history;
 pub mod input;
 pub mod keystore;
 pub mod notices;

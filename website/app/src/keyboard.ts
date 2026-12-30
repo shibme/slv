@@ -188,7 +188,8 @@ function hints(): Hint[] {
   const entry = item?.closest('[data-key]');
   const usable = (button: HTMLElement): boolean => button.checkVisibility() && !button.matches(':disabled');
   const own = entry ? all('[data-hotkey]', entry).filter(usable).map(hintOf) : [];
-  const others = all(`main ${ELSEWHERE}`).filter(usable).map(hintOf);
+  // Where a key does something for the entry, it does nothing else.
+  const others = all(`main ${ELSEWHERE}`).filter(usable).map(hintOf).filter(([key]) => !own.some(([other]) => other === key));
   const enters = item && (item.matches('[data-do]') ? 'Open' : entry?.querySelector<HTMLElement>('[data-enter]:not([data-hotkey])')?.textContent.trim());
   const kind = area?.dataset.area;
   // In the folders and in a menu, there is nothing else to do.

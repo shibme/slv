@@ -446,6 +446,139 @@ def team(browser: Browser, home: Home) -> None:
     server.shutdown()
 
 
+def history(browser: Browser, home: Home) -> None:
+    """Who has changed what, from the commits of several people, and old values that come back"""
+    repositories = home.base / "git"
+    repositories.mkdir()
+    gitserver.make_repository(repositories)
+    server = gitserver.serve(repositories)
+    writer = ("--committer-name", "Alice", "--committer-email", "alice@example.com")
+    home.slv("profile", "new", "git", "--name", "team", "--repo", f"http://127.0.0.1:{server.server_port}/team.git", *writer)
+    keys = {name: home.new_environment(name, "--add") for name in ("alice", "bob")}
+    (alice, alice_key), (bob, bob_key) = keys["alice"], keys["bob"]
+    gitserver.git("init", "--quiet", "--initial-branch=main", cwd=home.work)
+
+    def set_value(name: str, value: str, *options: str) -> None:
+        home.slv("vault", "put", "-v", "shop.slv.yaml", "-n", name, "--value", value, "--force", *options)
+
+    def commit(who: str, *message: str) -> str:
+        gitserver.git("add", ".", cwd=home.work)
+        gitserver.git("commit", "--quiet", *(part for text in message for part in ("-m", text)), cwd=home.work, who=who)
+        return gitserver.git("rev-parse", "HEAD", cwd=home.work)
+
+    home.slv("vault", "new", "-v", "shop.slv.yaml", "--ecc", "-k", alice, "-k", bob)
+    for name, value in (("API_KEY", "first-key"), ("DATABASE_URL", "postgres://db")):
+        set_value(name, value)
+    set_value("LOG_LEVEL", "debug", "--plaintext")
+    begin = commit("Alice", "Add a vault")
+    set_value("API_KEY", "second-key")
+    rotation = commit("Bob", "Rotate the API key", "The old one expires tomorrow.")
+    home.slv("vault", "access", "rm", "-v", "shop.slv.yaml", "-k", bob, SLV_ENV_SECRET_KEY=alice_key)
+    farewell = commit("Alice", "Bob has left the team")
+    home.slv("vault", "rm", "-v", "shop.slv.yaml", "-n", "DATABASE_URL")
+    removal = commit("Alice", "The database is gone")
+    set_value("LOG_LEVEL", "info", "--plaintext")
+
+    def value_of(name: str) -> str:
+        return home.slv("vault", "get", "-v", "shop.slv.yaml", "-n", name, SLV_ENV_SECRET_KEY=alice_key).strip()
+
+    with visiting(browser, home, more={"SLV_ENV_SECRET_KEY": alice_key}) as visit:
+        page = visit.page
+
+        def change(commit: str, name: str) -> Locator:
+            return page.locator(f'.moment[data-key="{commit}"] .change[data-key$=" {name}"]')
+
+        def people() -> list[str]:
+            return page.locator(".moment-who strong").all_inner_texts()
+
+        page.locator(".vault-card").first.click()
+        expect(secret(page, "API_KEY").locator(".who")).to_contain_text("Bob")
+        expect(secret(page, "LOG_LEVEL").locator(".who")).to_contain_text("not committed")
+        page.locator("[data-do=vault-history]").click()
+        expect(page.locator("h1")).to_have_text("History of shop")
+        assert people() == ["Not committed yet", "Alice", "Alice", "Bob", "Alice"], people()
+        expect(page.locator("[data-facts]")).to_contain_text("4 commits by 2 people")
+        assert page.locator(f'.moment[data-key="{farewell}"] .change-what').all_inner_texts() == ["New key for the vault", "No more access for bob"]
+        check_names(page, "history")
+
+        # The whole message, an old value, and the same in the clipboard
+        head = page.locator(f'.moment[data-key="{rotation}"] .moment-head')
+        head.focus()
+        page.keyboard.press("Enter")
+        expect(page.locator(".moment-message:not([hidden])")).to_have_text("The old one expires tomorrow.")
+        page.keyboard.press("c")
+        visit.hears("Copied the ID of the commit")
+        assert page.evaluate("copied") == rotation
+        change(begin, "API_KEY").focus()
+        page.keyboard.press("x")
+        expect(change(begin, "API_KEY").locator("[data-value]")).to_have_text("first-key")
+        page.keyboard.press("c")
+        visit.hears("Copied the value of API_KEY")
+        assert page.evaluate("copied") == "first-key"
+
+        # Bob may still know the value that comes back.
+        page.keyboard.press("b")
+        expect(visit.dialog().locator("h2").first).to_have_text("Bring back API_KEY?")
+        expect(visit.dialog()).to_contain_text("bob can’t read this vault any more")
+        page.keyboard.press("Enter")
+        visit.hears("API_KEY has its old value again")
+        expect(change("now", "API_KEY")).to_contain_text("value of today")
+        assert value_of("API_KEY") == "first-key"
+        assert focused(page).startswith("Added API_KEY"), focused(page)
+
+        # The value of today isn't in any commit. Enter alone doesn't throw it away.
+        change(begin, "LOG_LEVEL").locator("[data-do=old-restore]").click()
+        expect(visit.dialog()).to_contain_text("isn’t in any commit")
+        page.keyboard.press("Enter")
+        expect(page.locator("dialog")).to_have_count(0)
+        assert value_of("LOG_LEVEL") == "info"
+        change(removal, "DATABASE_URL").locator("[data-do=old-restore]").click()
+        expect(visit.dialog()).to_contain_text("The vault gets DATABASE_URL again")
+        visit.submit()
+        expect(change("now", "DATABASE_URL")).to_contain_text(f"as in {begin[:7]}")
+        assert value_of("DATABASE_URL") == "postgres://db"
+
+        # Somebody commits all of that, and the page shows it by itself.
+        latest = commit("Bob", "Go back")
+        expect(page.locator(f'.moment[data-key="{latest}"]')).to_be_visible(timeout=10_000)
+        expect(page.locator('.moment[data-key="now"]')).to_have_count(0)
+
+        page.keyboard.press("f")
+        page.keyboard.type("rotate")
+        expect(page.locator(".moment")).to_have_count(1)
+        page.keyboard.press("ArrowDown")
+        assert focused(page).startswith("Bob, "), focused(page)
+        page.keyboard.press("f")
+        page.keyboard.type("nobody has written this")
+        expect(page.locator(".grid-empty")).to_be_visible()
+        page.keyboard.press("Escape")
+        expect(page.locator(".moment")).to_have_count(5)
+
+        # Only one secret, and from there to the vault and back
+        change(begin, "API_KEY").focus()
+        page.keyboard.press("h")
+        expect(page.locator("h1")).to_have_text("History of API_KEY")
+        assert page.locator(".change-what").all_inner_texts() == ["Changed", "Changed", "Added"]
+        check_names(page, "history of one secret")
+        page.keyboard.press("h")
+        expect(page.locator("h1")).to_have_text("History of shop")
+        for width in (360, 820, 1280, 1920):
+            page.set_viewport_size({"width": width, "height": 800})
+            check_width(page, f"history at {width}")
+
+    # Whoever has lost access can still see everything from before that.
+    with visiting(browser, home, more={"SLV_ENV_SECRET_KEY": bob_key}) as visit:
+        page = visit.page
+        page.locator(".vault-card").first.click()
+        expect(page.locator("h1")).to_have_text("shop")
+        page.keyboard.press("h")
+        for commit_id, is_possible in ((latest, False), (rotation, True)):
+            button = page.locator(f'.moment[data-key="{commit_id}"] .change[data-key$=" API_KEY"] .eye')
+            expect(button).to_be_enabled(enabled=is_possible)
+        expect(page.locator(f'.moment[data-key="{latest}"] .eye').first).to_have_attribute("title", re.compile("can’t open the vault as it was then"))
+    server.shutdown()
+
+
 def choose(visit: Visit, name: str) -> None:
     """Finds a reader by their name"""
     search = visit.dialog().locator("[name=reader]")
@@ -557,6 +690,9 @@ def hostile(browser: Browser, home: Home) -> None:
     home.slv("vault", "put", "-v", str(file.relative_to(home.work)), "-n", "PLAIN", "--value", HOSTILE, "--plaintext")
     text = file.read_text()
     file.write_text(text.replace("metadata:\n", f"metadata:\n    namespace: \"{HOSTILE}\"\n", 1))
+    gitserver.git("init", "--quiet", cwd=home.work)
+    gitserver.git("add", ".", cwd=home.work)
+    gitserver.git("commit", "--quiet", "-m", HOSTILE, "-m", HOSTILE, cwd=home.work, who="Eve &lt;b&gt; Example")
     with visiting(browser, home, more={"SLV_ENV_SECRET_KEY": alice}) as visit:
         page = visit.page
         page.keyboard.press("t")
@@ -566,6 +702,12 @@ def hostile(browser: Browser, home: Home) -> None:
         secret(page, "NOTE").locator(".eye").click()
         expect(secret(page, "NOTE").locator("[data-value]")).to_have_text(HOSTILE)
         expect(secret(page, "PLAIN").locator("[data-value]")).to_have_text(HOSTILE)
+        expect(secret(page, "PLAIN").locator(".who strong")).to_have_text("Eve &lt;b&gt; Example")
+        page.locator("[data-do=vault-history]").click()
+        expect(page.locator(".moment-title")).to_have_text(HOSTILE)
+        page.locator("[data-do=history-message]").click()
+        expect(page.locator(".moment-message")).to_have_text(HOSTILE)
+        assert page.locator("main img").count() == 0
         visit.go("environments")
         page.locator(".env-card", has_text="<img").click()
         expect(visit.dialog().locator("h2").first).to_have_text(HOSTILE)
@@ -977,7 +1119,7 @@ def check_width(page: Page, what: str) -> None:
     assert wide <= own, f"{what}: {wide} pixels, but there are only {own}"
 
 
-TESTS: list[Callable[[Browser, Home], None]] = [newcomer, team, folders, endings, hostile, keyboard, keys, sizes]
+TESTS: list[Callable[[Browser, Home], None]] = [newcomer, team, history, folders, endings, hostile, keyboard, keys, sizes]
 
 
 def main() -> int:

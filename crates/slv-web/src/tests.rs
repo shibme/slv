@@ -694,6 +694,198 @@ fn a_vault_can_be_used_from_its_first_secret_to_its_end() {
 }
 
 #[test]
+fn old_values_can_be_seen_and_come_back() {
+    alone("old_values_can_be_seen_and_come_back", |slv, folder| {
+        let git = |author: &str, args: &[&str]| {
+            let email = format!("user.email={author}@example.com").to_lowercase();
+            let mut command = Command::new("git");
+            command.args(["-c", &format!("user.name={author}"), "-c", &email]);
+            command.args(args).current_dir(folder.join("project"));
+            let result = command.env("GIT_CONFIG_NOSYSTEM", "1").output().unwrap();
+            assert!(result.status.success(), "{args:?}: {result:?}");
+        };
+        let commit = |author: &str, message: &str| {
+            git(author, &["add", "--all"]);
+            git(author, &["commit", "--quiet", "--message", message]);
+        };
+        let use_key = |key: Option<&SecretKey>| {
+            slv.shared.set_access(crate::shared::Access {
+                key: key.cloned(),
+                problem: None,
+            });
+        };
+        let path = "shop.slv.yaml";
+        let act = |action: &str, more: Value| {
+            let mut with = json!({ "path": path });
+            let more = more.as_object().unwrap().clone();
+            with.as_object_mut().unwrap().extend(more);
+            slv.act(action, with)
+        };
+        let put = |name: &str, value: &str, is_plain: bool| {
+            let with =
+                json!({ "name": name, "value": value, "isPlain": is_plain, "replace": true });
+            act("secret.put", with).unwrap()
+        };
+        let show =
+            |commit: &Value| act("secret.show", json!({ "name": "TOKEN", "commit": commit }));
+
+        let (secret, me) = new_key();
+        let (_, eve) = new_key();
+        let [me, eve] = [me, eve].map(|key| key.to_slv_string().unwrap());
+        use_key(Some(&secret));
+        let readers = json!({ "readers": [me, eve], "isClassic": true });
+        act("vault.new", readers).unwrap();
+        let history = act("history", json!({})).unwrap();
+        assert_eq!(
+            (&history["isInGit"], &history["entries"]),
+            (&json!(false), &json!([]))
+        );
+
+        git("Alice", &["init", "--quiet"]);
+        put("TOKEN", "first", false);
+        put("REGION", "eu", true);
+        commit("Alice", "Add the vault");
+        put("TOKEN", "second", false);
+        commit("Bob", "Rotate the token");
+        act("vault.revoke", json!({ "readers": [eve] })).unwrap();
+        commit("Alice", "Eve has left");
+        let version = put("TOKEN", "third", false)["version"].clone();
+
+        let history = act("history", json!({})).unwrap();
+        assert_eq!(
+            (&history["isInGit"], &history["gap"]),
+            (&json!(true), &Value::Null)
+        );
+        assert_eq!(history["version"], version);
+        let last_changes = &history["lastChanges"];
+        assert_eq!(
+            last_changes,
+            &json!({ "REGION": history["entries"][3]["commit"], "TOKEN": null })
+        );
+        let entries = history["entries"].as_array().unwrap();
+        let tell = |entry: &Value| {
+            let changes = entry["changes"].as_array().unwrap().iter();
+            let changes = changes.map(|change| {
+                let name = change["name"].as_str().unwrap_or("?");
+                format!("{} {name}", change["type"].as_str().unwrap())
+            });
+            let author = entry["author"].as_str().unwrap_or("nobody");
+            format!("{author}: {}", changes.collect::<Vec<_>>().join(", "))
+        };
+        assert_eq!(
+            entries.iter().map(tell).collect::<Vec<_>>(),
+            [
+                "nobody: secretChanged TOKEN",
+                "Alice: newKey ?, accessRemoved ?",
+                "Bob: secretChanged TOKEN",
+                "Alice: created ?, accessAdded ?, accessAdded ?, secretAdded REGION, secretAdded TOKEN",
+            ]
+        );
+        let region = &entries[3]["changes"][3];
+        assert_eq!(
+            (&region["value"], &region["canRead"]),
+            (&json!("eu"), &json!(true))
+        );
+        let token = &entries[3]["changes"][4];
+        assert_eq!(
+            (&token["value"], &token["canRead"]),
+            (&Value::Null, &json!(true))
+        );
+        let [first, second] = [&token["valueIn"], &entries[2]["changes"][0]["valueIn"]];
+        assert_eq!(first, &entries[3]["commit"]);
+        let short_id = entries[3]["shortId"].as_str().unwrap();
+        assert!(first.as_str().unwrap().starts_with(short_id));
+        let reader = &entries[1]["changes"][1]["reader"];
+        assert_eq!(
+            (&reader["key"], &reader["isMe"]),
+            (&json!(eve), &json!(false))
+        );
+        assert_eq!(entries[0]["changes"][0]["valueIn"], Value::Null);
+
+        assert_eq!(show(first).unwrap()["value"], "first");
+        assert_eq!(show(&Value::Null).unwrap()["value"], "third");
+        let token = json!({ "name": "TOKEN", "commit": first });
+        assert_eq!(act("secret.copy", token.clone()).unwrap()["value"], "first");
+
+        // The page tells what would happen, before anybody decides.
+        let restore = |commit: &Value, more: Value| {
+            let mut with = json!({ "name": "TOKEN", "commit": commit });
+            let more = more.as_object().unwrap().clone();
+            with.as_object_mut().unwrap().extend(more);
+            act("secret.restore", with)
+        };
+        let preview = restore(first, json!({ "preview": true })).unwrap();
+        let known_to = preview["former"][0].as_str().unwrap();
+        assert!(eve.starts_with(known_to.trim_end_matches('.')), "{preview}");
+        assert_eq!(
+            (&preview["isLost"], &preview["isNew"]),
+            (&json!(true), &json!(false))
+        );
+        assert_eq!(
+            show(&Value::Null).unwrap()["value"],
+            "third",
+            "nothing has changed"
+        );
+        let old = json!({ "version": "0123456789abcdef" });
+        assert_eq!(restore(first, old).unwrap_err()["kind"], "changed");
+        assert!(
+            restore(&Value::Null, json!({})).is_err(),
+            "only a commit has old values"
+        );
+        slv.entries();
+        restore(first, json!({ "version": version })).unwrap();
+        assert_eq!(slv.entries(), [format!("restored TOKEN {path}")]);
+        assert_eq!(show(&Value::Null).unwrap()["value"], "first");
+        show(second).unwrap();
+        let commit_id = &second.as_str().unwrap()[..8];
+        let log = slv.entries();
+        assert_eq!(log[1], format!("shown TOKEN from {commit_id} {path}"));
+        assert_eq!(
+            act("history", json!({})).unwrap()["entries"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+        commit("Alice", "Go back to the first token");
+
+        // Somebody else sees the same, except for the values.
+        for key in [None, Some(new_key().0)] {
+            use_key(key.as_ref());
+            let entries = act("history", json!({})).unwrap()["entries"].clone();
+            assert_eq!(tell(&entries[3]), tell(&history["entries"][3]));
+            assert_eq!(
+                entries[3]["changes"][3]["canRead"], true,
+                "it isn't encrypted"
+            );
+            assert_eq!(entries[3]["changes"][4]["canRead"], false);
+            // Since then, the vault has a new key. But it had the one of today in the newest commit.
+            assert_eq!(entries[3]["changes"][3]["canRestore"], true);
+            assert_eq!(entries[3]["changes"][4]["canRestore"], false);
+            assert_eq!(entries[0]["changes"][0]["canRead"], false);
+            assert_eq!(entries[0]["changes"][0]["canRestore"], true);
+            let failure = show(second).unwrap_err();
+            assert_eq!(failure["kind"], "locked");
+            assert_eq!(
+                failure["text"],
+                "Your environment can't open the vault as it was then."
+            );
+            assert_eq!(restore(second, json!({})).unwrap_err()["kind"], "locked");
+        }
+        // As long as the vault has the same key, nobody needs one.
+        put("TOKEN", "fourth", false);
+        let newest = act("history", json!({})).unwrap()["entries"][1]["commit"].clone();
+        restore(&newest, json!({})).unwrap();
+        use_key(Some(&secret));
+        assert_eq!(show(&Value::Null).unwrap()["value"], "first");
+        assert_eq!(
+            act("history", json!({})).unwrap()["entries"][0]["commit"],
+            newest
+        );
+    });
+}
+
+#[test]
 fn there_is_no_way_out_of_the_folder() {
     alone("there_is_no_way_out_of_the_folder", |slv, folder| {
         let (_, key) = new_key();
@@ -732,6 +924,10 @@ fn there_is_no_way_out_of_the_folder() {
             absolute,
         ] {
             assert!(slv.act("vault", json!({ "path": path })).is_err(), "{path}");
+            assert!(
+                slv.act("history", json!({ "path": path })).is_err(),
+                "{path}"
+            );
             assert!(
                 slv.act("vault.delete", json!({ "path": path })).is_err(),
                 "{path}"

@@ -16,6 +16,9 @@ export const nameOf = ({ name, key, isMe }: Environment): string => name || (isM
 /** What somebody is, in a few words. */
 export const kindOf = ({ isMe, isRoot, isKnown, type }: Environment): string => (isMe ? 'You' : isRoot ? 'Root environment' : !isKnown ? 'Not in your profile' : type === 'user' ? 'Person' : 'Machine');
 
+/** The line below the name of a reader */
+export const detailOf = (env: Environment): string => (env.isMe || env.isRoot ? kindOf(env) : !env.isKnown && env.name ? 'Not in your profile any more' : env.email || kindOf(env));
+
 export const tag = (text: string, kind = ''): Html => html`<span class="tag ${kind}">${text}</span>`;
 
 /** The key that presses a button, and a tooltip that tells it. */
@@ -24,8 +27,11 @@ export const hotkey = (key: string, title: string): Html => html`data-hotkey="${
 /** Says how long ago something was. `build` writes the words, because they change by themselves. */
 export const time = (value?: number | null): Html | false => Boolean(value) && html`<time datetime="${new Date(value!).toISOString()}" title="${at(value!)}"></time>`;
 
+/** A command that somebody can copy. */
+export const commandBox = (command: string): Html => html`<div class="cli-code"><pre tabindex="0"><code data-command>${raw(shell(command))}</code></pre><button type="button" class="copy" data-do="copy-code" aria-label="Copy the command">${icon('copy')}${icon('check')}</button></div>`;
+
 /** The command that does the same, for everyone who wants to know or to write a script. */
-export const commandLine = (command: string, isOpen = false): Html => html`<details class="cli"${isOpen && raw(' open')}><summary>${icon('terminal')}On the command line${icon('chevron')}</summary><div class="cli-code"><pre tabindex="0"><code data-command>${raw(shell(command))}</code></pre><button type="button" class="copy" data-do="copy-code" aria-label="Copy the command">${icon('copy')}${icon('check')}</button></div></details>`;
+export const commandLine = (command: string, isOpen = false): Html => html`<details class="cli"${isOpen && raw(' open')}><summary>${icon('terminal')}On the command line${icon('chevron')}</summary>${commandBox(command)}</details>`;
 
 /** Shows another command in the same place. */
 export function setCommand(area: Element, command: string): void {

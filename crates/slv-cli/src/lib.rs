@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 mod completion;
+mod history;
 mod output;
 
 use base64::Engine;
@@ -577,6 +578,32 @@ enum VaultCommands {
         /// json, yaml or envar
         #[arg(long = "format")]
         format: Option<String>,
+        /// The values as they were at this commit, tag or branch of the Git repository
+        #[arg(long = "commit", value_name = "COMMIT")]
+        commit: Option<String>,
+    },
+    /// Show who has changed what and when, from the Git repository of the vault
+    #[command(aliases = ["log"], next_display_order = 1)]
+    History {
+        /// Only the secret with this name
+        #[arg(short = 'n', long = "name")]
+        name: Option<String>,
+        /// Print it for scripts
+        #[arg(long = "format", value_enum)]
+        format: Option<history::Format>,
+    },
+    /// Bring secrets back as they were at a commit
+    #[command(next_display_order = 1)]
+    Restore {
+        /// Name of a secret, required. Can be used more than once
+        #[arg(short = 'n', long = "name", value_name = "NAME", required = true)]
+        names: Vec<String>,
+        /// The commit, tag or branch that has the value, required
+        #[arg(long = "commit", value_name = "COMMIT", required = true)]
+        commit: String,
+        /// Replace existing values without asking
+        #[arg(long = "force")]
+        force: bool,
     },
     /// Run a program with the secrets as environment variables
     #[command(aliases = ["shell", "session", "venv", "virtualenv"], next_display_order = 1)]
@@ -1746,9 +1773,13 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             base64,
             with_metadata,
             format,
+            commit,
         } => {
             let vault_file = require_vault(&vault_flag)?;
-            let mut vault = Vault::open(&vault_file).map_err(|e| e.to_string())?;
+            let mut vault = match commit {
+                Some(commit) => history::open_at(&vault_file, &commit, name.as_deref())?,
+                None => Vault::open(&vault_file).map_err(|e| e.to_string())?,
+            };
             let format = match format.as_deref() {
                 None | Some("") => None,
                 Some(text) => {
@@ -1784,6 +1815,14 @@ fn handle_vault(vault_flag: Option<String>, command: Option<VaultCommands>) -> R
             print_value(&output);
             Ok(())
         }
+        VaultCommands::History { name, format } => {
+            history::show(&require_vault(&vault_flag)?, name.as_deref(), format)
+        }
+        VaultCommands::Restore {
+            names,
+            commit,
+            force,
+        } => history::restore(&require_vault(&vault_flag)?, &names, &commit, force),
         VaultCommands::Run {
             prefix,
             command,

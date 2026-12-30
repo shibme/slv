@@ -12,6 +12,7 @@ import { loadVaults } from './vault-list.ts';
 import { removeGate, showComparison, showConnecting, showEnd, showWelcome } from './views/gate.ts';
 import './views/environments.ts';
 import './views/guide.ts';
+import './views/history.ts';
 import './views/profiles.ts';
 import './views/system.ts';
 import './views/vault.ts';

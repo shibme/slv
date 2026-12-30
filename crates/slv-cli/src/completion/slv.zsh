@@ -23,7 +23,7 @@ _slv() {
         items+=("$names[-1]${${line#"$name"}/$tab/:}")
     done
     # Names with a backslash only stay as they are if they are also in a list of their own.
-    _describe 'suggestion' items ${${(M)names:#*\\\\*}:+names} && return
+    _describe -V 'suggestion' items ${${(M)names:#*\\\\*}:+names} && return
     [[ $answer[-1] == :0 ]] && _files
 }
 

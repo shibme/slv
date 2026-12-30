@@ -1,31 +1,27 @@
-import { calm, one, replay } from '../../../src/client/dom.ts';
-import { scramble, settle } from '../../../src/client/scramble.ts';
-import { html, raw, type Html } from '../../../src/html.ts';
+import { all, calm, one, replay } from '../../../src/client/dom.ts';
+import { scramble } from '../../../src/client/scramble.ts';
+import { html, type Html } from '../../../src/html.ts';
 import { icon, lock } from '../../../src/icons.ts';
-import { shell } from '../../../src/shell.ts';
 import { adviceFor } from '../advice.ts';
-import { focusOn } from '../areas.ts';
+import { focusOn, isKeyboardInUse, setStop } from '../areas.ts';
 import { copySecret } from '../clipboard.ts';
 import { Refusal } from '../connection.ts';
 import { confirm } from '../dialog.ts';
 import { fill, make, setText, shake, sync, when, type Entry } from '../dom.ts';
-import { count, quote } from '../format.ts';
-import { commandLine, grow, hotkey, kindOf, nameOf, randomValue, readFile, secretField, setCommand, setSecret, symbolOf, tag, time } from '../parts.ts';
-import { addView, here, moved } from '../router.ts';
+import { at, count, quote } from '../format.ts';
+import { commandBox, commandLine, detailOf, grow, hotkey, nameOf, randomValue, readFile, secretField, setCommand, setSecret, symbolOf, tag, time } from '../parts.ts';
+import { eye, hide, hideAll, isShown, show, type Value } from '../reveal.ts';
+import { addView, go, here, moved, type Route } from '../router.ts';
 import { ask, watchState } from '../session.ts';
 import { report, say } from '../toast.ts';
-import type { Environment, Item, Vault } from '../types.ts';
+import type { Environment, Item, Step, Vault } from '../types.ts';
 import { created } from '../new-vault.ts';
-import { wayUp } from '../tree.ts';
+import { toAllVaults, wayUp } from '../tree.ts';
 import * as dialogs from '../vault-dialogs.ts';
+import { historyOf, lastChanges, loadHistory, watchHistory } from '../vault-history.ts';
 import { stem } from '../vault-list.ts';
 
-/** As long as in the terminal interface */
-const SHOWN_FOR = 10_000;
-
 let vault: Vault;
-/** The secrets that somebody can read right now, and what hides them again. */
-const shown = new Map<string, number>();
 let watcher: ResizeObserver | undefined;
 let editing: string | undefined;
 
@@ -41,10 +37,10 @@ const row = (item: Item): Entry => {
     key: item.name,
     markup: html`<li class="secret${item.isPlain && ' plain'}${item.isDamaged && ' damaged'}" role="row" data-item tabindex="-1" aria-label="${item.name}${item.isPlain && ', not encrypted'}">
 <span class="secret-name" role="gridcell" title="${item.name}">${item.name}</span>
-<span class="secret-value" role="gridcell"><code translate="no" data-value>${item.isPlain ? item.value : item.sealed}</code></span>
-<span class="secret-when" role="gridcell">${item.isPlain ? tag('not encrypted', 'amber') : item.isDamaged ? tag('damaged', 'amber') : time(item.at)}</span>
+<span class="secret-value" role="gridcell"><code translate="no" data-value>${item.isPlain ? item.value : item.sealed}</code>${item.isPlain ? tag('not encrypted', 'amber') : item.isDamaged && tag('damaged', 'amber')}</span>
+<span class="secret-when" role="gridcell">${time(item.at)}</span>
 <span class="secret-actions" role="gridcell">
-${!item.isPlain && html`<button type="button" class="tool eye" data-do="secret-show" data-enter tabindex="-1" aria-pressed="false" aria-label="Show ${item.name}" ${can('x', 'Show')}><svg class="ring" viewBox="0 0 36 36" aria-hidden="true"><circle cx="18" cy="18" r="16" pathLength="1"/></svg>${icon('eye')}${icon('hide')}</button>`}
+${!item.isPlain && eye('secret-show', item.name, can('x', 'Show'))}
 <button type="button" class="tool" data-do="secret-copy" tabindex="-1" aria-label="Copy ${item.name}" ${can('c', 'Copy')}>${icon('copy')}${icon('check')}</button>
 <button type="button" class="tool" data-do="secret-edit" tabindex="-1" aria-label="Change ${item.name}" ${hotkey('e', 'Change')}>${icon('pencil')}</button>
 <button type="button" class="tool" data-do="secret-remove" tabindex="-1" aria-label="Remove ${item.name}" ${hotkey('d', 'Remove')}>${icon('trash')}</button>
@@ -65,15 +61,15 @@ function readers(): { env: Environment; keys: number }[] {
 
 const reader = ({ env, keys }: { env: Environment; keys: number }): Entry => ({
   key: env.owner,
-  markup: html`<li class="reader${env.isMe && ' me'}" data-item tabindex="-1"><span class="reader-icon">${icon(symbolOf(env))}</span><span class="reader-text"><strong>${nameOf(env)}</strong><small>${[env.isMe ? 'You' : env.isRoot ? 'Root environment' : env.email || kindOf(env), keys > 1 && 'two keys', !env.isQuantumSafe && vault.isQuantumSafe && 'classic key'].filter(Boolean).join(' · ')}</small></span>${vault.isOpen && html`<button type="button" class="tool" data-do="vault-revoke" data-owner="${env.owner}" tabindex="-1" aria-label="Take access away from ${nameOf(env)}" ${hotkey('d', 'Take access away')}>${icon('close')}</button>`}</li>`,
+  markup: html`<li class="reader${env.isMe && ' me'}" data-item tabindex="-1"><span class="reader-icon">${icon(symbolOf(env))}</span><span class="reader-text"><strong>${nameOf(env)}</strong><small>${[detailOf(env), keys > 1 && 'two keys', !env.isQuantumSafe && vault.isQuantumSafe && 'classic key'].filter(Boolean).join(' · ')}</small></span>${vault.isOpen && html`<button type="button" class="tool" data-do="vault-revoke" data-owner="${env.owner}" tabindex="-1" aria-label="Take access away from ${nameOf(env)}" ${hotkey('d', 'Take access away')}>${icon('close')}</button>`}</li>`,
 });
 
 const menuItem = (action: string, symbol: Parameters<typeof icon>[0], text: string, hint: string, isDanger = false): Html => html`<button type="button" class="${isDanger && 'danger'}" data-item tabindex="-1" data-do="${action}">${icon(symbol)}<span><strong>${text}</strong><small>${hint}</small></span></button>`;
 
 const draw = (): Html => html`<div class="page vault-page">
 <header class="page-head">
-<div class="page-title">${wayUp(true)}<h1 data-title></h1><p class="page-sub" data-facts></p></div>
-<div class="actions"><button type="button" class="button" data-do="vault-import">${icon('upload')}Import</button><button type="button" class="button" data-do="vault-run">${icon('play')}Run a program</button>
+<div class="page-title">${wayUp(toAllVaults())}<h1 data-title></h1><p class="page-sub" data-facts></p></div>
+<div class="actions"><button type="button" class="button" data-do="vault-history" ${hotkey('h', 'History')}>${icon('history')}History</button><button type="button" class="button" data-do="vault-import">${icon('upload')}Import</button><button type="button" class="button" data-do="vault-run">${icon('play')}Run a program</button>
 <details class="menu"><summary class="button" aria-label="More actions" ${hotkey('m', 'More')}>${icon('dots')}</summary><div class="menu-list" data-area="menu">
 ${menuItem('vault-export', 'download', 'Export', 'All values as JSON, YAML or .env')}
 ${menuItem('vault-ref', 'link', 'Move values out of a file', 'Leave references in a configuration file')}
@@ -110,7 +106,7 @@ ${secretField('value', 'Value of the secret', { placeholder: 'Type or paste a va
 
 /** For a new vault with its first secrets in it */
 const nextSteps = (): Html => html`<h2>What comes next</h2><ul>
-<li><strong>${icon('branch')}Commit the file</strong><p>It belongs to your code. Without a key of a reader, nobody can read the values.</p><div class="cli-code"><pre tabindex="0"><code>${raw(shell(`git add ${quote(vault.path)}`))}</code></pre><button type="button" class="copy" data-do="copy-code" aria-label="Copy the command">${icon('copy')}${icon('check')}</button></div></li>
+<li><strong>${icon('branch')}Commit the file</strong><p>It belongs to your code. Without a key of a reader, nobody can read the values.</p>${commandBox(`git add ${quote(vault.path)}`)}</li>
 <li><strong>${icon('people')}Let others read it</strong><p>A colleague, a pipeline or a cluster gets the key of the vault, encrypted for them.</p><button type="button" class="more" data-do="vault-grant">Give access${icon('arrow')}</button></li>
 <li><strong>${icon('play')}Use it</strong><p>Your program gets the secrets as environment variables, and nothing is written to disk.</p><button type="button" class="more" data-do="vault-run">Run a program${icon('arrow')}</button></li>
 </ul>`;
@@ -161,6 +157,36 @@ export function update(next: Vault, animated = true): void {
   // The rows and readers move for a moment longer.
   if (animated) for (const delay of [120, 260, 420]) setTimeout(() => drawWires(fresh), delay);
   describeForm();
+  tellWho();
+  readHistory();
+}
+
+/** Looks in the background who has changed what. Without an answer, the page is still complete. */
+const readHistory = (): void => void loadHistory(vault.path).catch(() => undefined);
+
+const who = (name: string, { commit, author = '', date = '', message = '' }: Step): Html => {
+  const when = Date.parse(date);
+  const [text = ''] = message.split('\n');
+  const title = commit ? [at(when), text].filter(Boolean).join(': ') : 'The file has a value that isn’t in any commit yet';
+  return html`<button type="button" class="who${!commit && ' pending'}" data-do="secret-history" tabindex="-1" aria-label="History of ${name}${commit ? `, last changed by ${author}` : ', not committed yet'}" data-hint="Its history" ${hotkey('h', title)}><strong>${commit ? author : 'not committed'}</strong>${commit ? time(when) : time(itemOf(name)?.at)}</button>`;
+};
+const told = new WeakMap<Element, string>();
+
+/** Adds who has changed the secrets last, as soon as that is known. */
+function tellWho(): void {
+  const history = historyOf(vault.path);
+  // One for another state of the file could name the wrong person.
+  if (!history || history.version !== vault.version) return;
+  const last = lastChanges(history);
+  for (const row of all('.secret:not(.leaving)', page() ?? document)) {
+    const name = row.dataset.key!;
+    const step = last.get(name);
+    const cell = one('.secret-when', row);
+    const markup = step && who(name, step);
+    if (!markup || told.get(cell) === markup.value) continue;
+    fill(cell, markup);
+    told.set(cell, markup.value);
+  }
 }
 
 /** Lines from the readers to the key of the vault, and from there to the values. */
@@ -191,44 +217,6 @@ function drawWires(fresh = new Set<string>()): void {
 function drawLines(svg: SVGSVGElement, wires: Entry[]): void {
   const holder = make(html`<div><svg>${wires.map(({ markup }) => markup)}</svg></div>`);
   svg.replaceChildren(...holder.querySelector('svg')!.childNodes);
-}
-
-/* Showing and hiding */
-function hide(name: string): void {
-  clearTimeout(shown.get(name));
-  shown.delete(name);
-  const element = rowOf(name);
-  const code = element?.querySelector<HTMLElement>('[data-value]');
-  if (!element || !code) return;
-  element.classList.remove('shown', 'long');
-  const eye = element.querySelector<HTMLElement>('.eye');
-  eye?.setAttribute('aria-pressed', 'false');
-  if (eye) eye.title = 'Show (x)';
-  scramble(code, itemOf(name)?.sealed ?? '', 420);
-}
-
-const hideAll = (): void => [...shown.keys()].forEach(hide);
-
-async function show(name: string): Promise<void> {
-  const { path } = vault;
-  const { value, isText } = await ask<{ value: string; isText: boolean }>('secret.show', { path, name });
-  // Another vault can have a secret with the same name.
-  const element = path === vault.path ? rowOf(name) : null;
-  if (!element) return;
-  const code = one('[data-value]', element);
-  const isLong = value.length > 160 || value.includes('\n');
-  element.classList.add('shown');
-  element.classList.toggle('long', isLong);
-  element.style.setProperty('--shown-for', `${SHOWN_FOR}ms`);
-  const eye = one('.eye', element);
-  eye.setAttribute('aria-pressed', 'true');
-  eye.title = 'Hide (x)';
-  if (isLong) {
-    settle(code, value);
-    if (!calm.matches) code.animate([{ opacity: 0 }, { opacity: 1 }], 300);
-  } else scramble(code, value, 460);
-  if (!isText) say('This value isn’t text, so you see it as Base64.', 'note');
-  shown.set(name, window.setTimeout(() => hide(name), SHOWN_FOR));
 }
 
 /* The form that adds and changes secrets */
@@ -353,8 +341,14 @@ export async function reload(): Promise<void> {
   update(await ask<Vault>('vault', { path: vault.path }, { quiet: true }));
 }
 
-function start(main: HTMLElement): void {
+function start(main: HTMLElement, _: unknown, before?: Route): void {
   update(vault, false);
+  // Whoever comes back from the history of a secret goes on there.
+  const row = before?.view === 'history' && before.secret !== undefined && rowOf(before.secret);
+  if (row) {
+    setStop(row);
+    if (isKeyboardInUse()) queueMicrotask(() => focusOn(row));
+  }
   const element = form()!;
   const { value } = fields();
   let isWarned = false;
@@ -413,10 +407,6 @@ function setUpDrop(main: HTMLElement): void {
   });
 }
 
-document.addEventListener('visibilitychange', () => {
-  if (document.hidden) hideAll();
-});
-
 /** The file has another name now. Everything on the page stays, also what somebody is typing. */
 function rename(next: Vault): void {
   const { path } = vault;
@@ -427,7 +417,7 @@ function rename(next: Vault): void {
 
 addView('vault', {
   tab: 'vaults',
-  guide: ['secrets-on-the-page', 'add-and-change-secrets', 'read-secrets', 'give-and-take-away-access', 'anatomy-of-a-vault', 'run-a-program-with-secrets', 'move-between-vaults', 'keys-in-the-web-interface'],
+  guide: ['secrets-on-the-page', 'add-and-change-secrets', 'read-secrets', 'see-what-has-changed', 'give-and-take-away-access', 'anatomy-of-a-vault', 'run-a-program-with-secrets', 'move-between-vaults', 'keys-in-the-web-interface'],
   title: ({ path }: { path: string }) => stem(path.split('/').at(-1)!),
   load: async ({ path }: { path: string }) => {
     const next = await ask<Vault>('vault', { path });
@@ -445,6 +435,8 @@ addView('vault', {
       // Whatever has changed on the page meanwhile is newer than this answer.
       if (vault !== before) return;
       if (next.version !== vault.version || next.isOpen !== vault.isOpen || next.readers.some((env, index) => env.name !== vault.readers[index]?.name)) update(next);
+      // The file is the same, but it may be committed now.
+      else readHistory();
     } catch (error) {
       if (error instanceof Refusal && error.kind === 'missing') say('This vault isn’t there any more.', 'note');
       else throw error;
@@ -469,15 +461,27 @@ addView('vault', {
 watchState(() => {
   if (here()?.view === 'vault') update(vault, false);
 });
+watchHistory(() => {
+  if (here()?.view === 'vault') tellWho();
+});
 
-const nameIn = (button: HTMLElement): string => button.closest<HTMLElement>('.secret')!.dataset.key!;
+const rowAround = (button: HTMLElement): HTMLElement => button.closest<HTMLElement>('.secret')!;
+const nameIn = (button: HTMLElement): string => rowAround(button).dataset.key!;
 
 when({
   'secret-show': async (button) => {
+    if (isShown(rowAround(button))) {
+      hide(rowAround(button));
+      return;
+    }
+    const { path } = vault;
     const name = nameIn(button);
-    if (shown.has(name)) hide(name);
-    else await show(name);
+    const value = await ask<Value>('secret.show', { path, name });
+    // Another vault can have a secret with the same name.
+    const row = path === vault.path && rowOf(name);
+    if (row) show(row, value, itemOf(name)?.sealed ?? '');
   },
+  'secret-history': (button) => go({ view: 'history', path: vault.path, secret: nameIn(button) }),
   'secret-copy': async (button) => {
     const name = nameIn(button);
     await copySecret('secret.copy', { path: vault.path, name });
@@ -499,11 +503,12 @@ when({
   },
   'secret-remove': (button) => {
     const name = nameIn(button);
-    confirm(`Remove ${name}?`, html`The value is gone from the file. If you have committed it before, it is still in the history of Git, and readers can open it there.`, 'Remove', async () => {
+    confirm(`Remove ${name}?`, html`The value is gone from the file. If somebody has committed it before, you can bring it back from the history, and readers can still open it there.`, 'Remove', async () => {
       update(await ask<Vault>('secret.remove', { path: vault.path, version: vault.version, names: [name] }));
       say(`Removed ${name}`);
     });
   },
+  'vault-history': () => go({ view: 'history', path: vault.path }),
   'vault-import': () => dialogs.openImport(vault, update),
   'vault-run': () => dialogs.openRun(vault, 'program'),
   'vault-shell': () => dialogs.openRun(vault, 'shell'),

@@ -261,6 +261,61 @@ def check_question_before_plaintext(base: pathlib.Path, env: dict[str, str]) -> 
     return "" if "login: SLV_" in content and "alice" not in content else f"the secret isn't encrypted:\n{content}"
 
 
+def check_history(base: pathlib.Path, env: dict[str, str]) -> str:
+    """In a Git repository, everybody sees who has changed what, and an old value can come back."""
+    work = base / "history"
+    work.mkdir()
+    public_key, secret_key = new_environment("team", work, env)
+    vault = ["-v", "app.slv.yaml"]
+
+    def git(author: str, *args: str) -> None:
+        who = ["-c", f"user.name={author}", "-c", f"user.email={author.lower()}@example.com"]
+        subprocess.run(["git", *who, *args], cwd=work, env=env, check=True, timeout=30)
+
+    def change(author: str, message: str, value: str) -> None:
+        cli(["vault", "put", *vault, "-n", "api_key", "--value", value, "--force"], work, env)
+        git(author, "add", "app.slv.yaml")
+        git(author, "commit", "--quiet", "--message", message)
+
+    git("Alice", "init", "--quiet")
+    cli(["vault", "new", *vault, "--ecc", "-k", public_key], work, env)
+    change("Alice", "Add the vault", "first-value")
+    change("Bob", "Rotate the key", "second-value")
+    env = {**env, "SLV_ENV_SECRET_KEY": secret_key}
+    proc, master, raw = start(work, env)
+
+    def press(keys: bytes, seconds: float = 0.3) -> str:
+        os.write(master, keys)
+        pump(master, raw, seconds)
+        return screen_text(bytes(raw))
+
+    try:
+        pump(master, raw, 0.8)
+        press(b" ")  # skip splash
+        press(b"1")
+        press(b"\t")
+        steps = {
+            b"\r": ("Changed By", "Bob", "h: History"),
+            b"h": ("Rotate the key", "Changed: api_key", "Alice", "Add the vault"),
+            b"\x1b[B\r": ("Alice <alice@example.com>", "Added", "api_key"),
+            b"\x1b[B\x1b[Bx": ("first-value",),
+            b"b": ("It replaces the value of today",),
+            b"y": ("has its old value",),
+        }
+        for keys, texts in steps.items():
+            shown = press(keys, 0.6)
+            missing = [text for text in texts if text not in shown]
+            if missing:
+                return f"after {keys!r}, {missing} is missing:\n{shown}"
+        press(b"\x03")
+        if proc.wait(timeout=3) != 0:
+            return f"TUI exited with {proc.returncode}"
+    finally:
+        stop(proc, master)
+    value = cli(["vault", "get", *vault, "-n", "api_key"], work, env)
+    return "" if value.strip() == "first-value" else f"the old value isn't back: {value!r}"
+
+
 def start(cwd: pathlib.Path, env: dict[str, str]) -> tuple[subprocess.Popen, int, bytearray]:
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
@@ -385,6 +440,7 @@ def main() -> int:
             check_secrets_on_screen,
             check_pasted_secret,
             check_question_before_plaintext,
+            check_history,
             check_root_environment,
         )
         problem = next(filter(None, (check(base, env) for check in checks)), "")

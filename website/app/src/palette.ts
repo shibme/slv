@@ -50,6 +50,7 @@ const ACTIONS: [title: string, symbol: IconName, text: string, open: () => unkno
 ];
 
 const HERE: [title: string, symbol: IconName, text: string, action: string][] = [
+  ['Show the history', 'history', 'git log who when changed old value restore bring back', 'vault-history'],
   ['Import secrets', 'upload', '.env json yaml file', 'vault-import'],
   ['Export all secrets', 'download', 'json yaml env copy', 'vault-export'],
   ['Give access', 'people', 'reader grant share', 'vault-grant'],

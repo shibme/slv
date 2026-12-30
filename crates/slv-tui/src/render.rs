@@ -4,6 +4,7 @@ use crate::app::{
     App, CONCEALED, EnvFocus, EnvView, FieldKind, FormField, FormModal, HELP_TEXT, NewEnvWizard,
     Overlay, Page, env_value,
 };
+use crate::history::{draw_commit_page, draw_history_page, headers};
 use crate::logo::{ART, Grid};
 use crate::theme::{self, Palette, blend, fg, list_selected_style};
 use crate::widgets::{
@@ -559,6 +560,8 @@ fn draw_page_frame(buf: &mut Buffer, area: Rect, app: &App) {
         Page::Main => draw_main_page(buf, content, app),
         Page::Vaults => draw_vaults_page(buf, content, app),
         Page::VaultView => draw_vault_view_page(buf, content, app),
+        Page::VaultHistory => draw_history_page(buf, content, app),
+        Page::VaultCommit => draw_commit_page(buf, content, app),
         Page::VaultEdit | Page::VaultNew => draw_vault_form_page(buf, content, app),
         Page::Profiles => draw_profiles_page(buf, content, app),
         Page::Environments => draw_environments_page(buf, content, app),
@@ -1111,37 +1114,27 @@ fn draw_vault_view_page(buf: &mut Buffer, area: Rect, app: &App) {
             ]);
         }
     }
+    let mut item_headers = vec!["Name", "Type", "Value"];
+    let mut item_widths = vec![if items.is_empty() { 40 } else { 25 }, 12, 0];
+    if app.past.is_known() && !items.is_empty() {
+        item_headers.insert(2, "Changed By");
+        item_widths.insert(2, 18);
+        for (row, item) in item_rows.iter_mut().zip(&items) {
+            let author = app.past.last_author(&item.name);
+            row.insert(
+                2,
+                TableCell::new(author, Style::default().fg(p.table_email)),
+            );
+        }
+    }
     let mut items_title = "Items".to_string();
     if !app.vault_item_filter.is_empty() {
         items_title = format!("Items [filter: {}]", app.vault_item_filter);
     }
     let items_table = TableSpec {
-        headers: vec![
-            TableCell::new(
-                "Name",
-                Style::default()
-                    .fg(p.table_header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            TableCell::new(
-                "Type",
-                Style::default()
-                    .fg(p.table_header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            TableCell::new(
-                "Value",
-                Style::default()
-                    .fg(p.table_header)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ],
+        headers: headers(p, &item_headers),
         rows: item_rows,
-        max_widths: if items.is_empty() {
-            vec![40, 12, 0]
-        } else {
-            vec![25, 12, 0]
-        },
+        max_widths: item_widths,
         expand_last: true,
     };
     draw_table(

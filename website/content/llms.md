@@ -20,6 +20,7 @@ SLV asks questions on the terminal. An agent usually has none, so choose command
 
 - `slv vault put` on a name that exists: add `--force`. Otherwise SLV keeps the old value and stops with an error, because it can't ask. **Versions 0.26.0 to 0.27.1 end with exit code 0 instead**, so don't take that as a success there. `slv version` shows the version.
 - `slv vault put` without `--value` or `--file` fails. Pipe the value: `printf %s "$TOKEN" | slv vault put -v shop.slv.yaml -n TOKEN --value -`. Use `printf`, because `echo` adds a line break that becomes a part of the secret.
+- `slv vault restore` on a secret that exists: add `--force`, but only if the user wants to replace the value of today.
 - `slv env new self` needs a password that a person types. Ask the user to run it.
 - An environment with a password can only be used without a terminal if `SLV_ENV_SECRET_PASSWORD` is set.
 - `slv env rm` and `slv system reset` want a typed answer and fail without one. Ask the user to run them.
@@ -59,6 +60,13 @@ slv vault run -v shop.slv.yaml -- sh -c 'curl -fsS -H "Authorization: Bearer $TO
 # Remove a secret
 slv vault rm -v shop.slv.yaml -n OLD_KEY
 
+# Who has changed what, and when, from the Git repository. Takes no key, and only shows values that are plain text anyway
+slv vault history -v shop.slv.yaml
+slv vault history -v shop.slv.yaml -n API_KEY --format json
+
+# Bring back an old value without seeing it. `~1` stands for the commit before, which still has a secret that was removed
+slv vault restore -v shop.slv.yaml -n API_KEY --commit 7d1df9b --force
+
 # Move the texts of a config file into the vault, leave {{SLV.shop.db__password}} behind, and fill them in later.
 # Comments, numbers and the order stay. --preview shows the result, which has no secrets in it for `ref`, but all of them for `deref`
 slv vault ref -v shop.slv.yaml --file config.yaml
@@ -96,6 +104,7 @@ The first one that is set: `SLV_ENV_SECRET_KEY` (starts with `SLV_ESK_`), `SLV_E
 - `password not set`: nobody is there to type the password. Set `SLV_ENV_SECRET_PASSWORD`, or use a plain or cloud key.
 - `the name ... already exists`: SLV would replace a secret. Add `--force` if the user wants that.
 - `..., because nobody has confirmed it`: the command needs a typed answer. Ask the user to run it.
+- `older changes are missing`: the repository was cloned without its past. The message names the command that gets it.
 - `active profile not set`: `-s` needs a profile. Use `-k` with a public key, or let the user create a profile.
 - `no matching environments found`: nothing in the profile matches. Run `slv profile sync` and look with `slv env ls`.
 

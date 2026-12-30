@@ -55,7 +55,7 @@ export default function tui(figure: HTMLElement): void {
   screen.addEventListener('keydown', (event) => {
     if (event.ctrlKey || event.metaKey || event.altKey || (event.key === 'Tab' && event.shiftKey)) return;
     const name = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-    if (!(name in KEYS) && !/^[1-5jkmxl]$/.test(name)) return;
+    if (!(name in KEYS) && !/^[1-5hjklmx]$/.test(name)) return;
     event.preventDefault();
     type(name);
   });

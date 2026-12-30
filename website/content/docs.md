@@ -10,6 +10,7 @@ This is the whole documentation in one document: the ideas behind SLV, every com
 | Click instead of type | [Web interface](#web-interface) |
 | Share secrets with your team | [Profiles](#profiles) |
 | Let people add secrets that they can't read | [Write without access](#write-without-access) |
+| See who has changed a secret, or get an old value back | [See what has changed](#see-what-has-changed) |
 | Use secrets in a pipeline or a container | [Pipelines and containers](#pipelines-and-containers) |
 | Get secrets into a cluster | [Kubernetes](#kubernetes) |
 | Know how safe it is | [Security](#security) |
@@ -89,7 +90,7 @@ These decisions shape everything in SLV:
 - **It does not change passwords where they are used.** Change the password in the database or at the provider first, then put the new value into the vault.
 - **It does not hide names.** Everyone who sees the file can read the names of the secrets, the public keys of the readers, and when each value was encrypted.
 - **It does not log who reads a secret.** Reading happens on the reader's own machine.
-- **It does not decide who may change a vault,** and it doesn't prove who wrote a value. That is up to the place where the file is stored, for example with protected branches and reviews. See [Write without access](#write-without-access).
+- **It does not decide who may change a vault,** and it doesn't prove who wrote a value. The [history](#see-what-has-changed) shows the names in the commits, and anyone can write any name there. Both are up to the place where the file is stored, for example with protected branches, reviews and signed commits. See [Write without access](#write-without-access).
 - **It can't take back what somebody has already read.** When someone leaves, remove their access and change the secrets. See [Somebody leaves](#somebody-leaves).
 
 ### How SLV compares
@@ -98,6 +99,7 @@ These decisions shape everything in SLV:
 |---|---|---|---|
 | Works without a server and offline | Yes | No | Yes |
 | Secrets are versioned with the code | Yes | Separately | Yes |
+| Shows who has changed which secret | Yes, from Git | Yes | No |
 | People can add secrets that they can't read | Yes | With a policy | No |
 | Every reader has a key of its own | Yes | Yes | No |
 | Creates credentials that expire | No | Often | No |
@@ -229,7 +231,7 @@ eval (slv completion elvish | slurp)
 
 <!-- /tabs -->
 
-`Tab` then completes commands and options, and also names: vaults in this folder and below, the secrets in a vault, environments and profiles. It doesn't need your key for that.
+`Tab` then completes commands and options, and also names: vaults in this folder and below, the secrets in a vault, the commits that have changed them, environments and profiles. It doesn't need your key for that.
 
 ### Your first vault
 
@@ -641,7 +643,63 @@ slv vault rm -v shop.slv.yaml -n OLD_KEY        # one secret, or more with more 
 slv vault update -v shop.slv.yaml --name store  # another name for the vault
 ```
 
-Removing a secret takes no key and asks no question. Git still has the old version. After you change the name of a vault, change the references to it too.
+Removing a secret takes no key and asks no question. If you have committed it before, you can [bring it back](#bring-back-an-old-value). After you change the name of a vault, change the references to it too.
+
+### See what has changed
+
+If a vault is in a Git repository, SLV shows its history: which secrets somebody has added, changed or removed, and who got access or lost it.
+
+```bash
+slv vault history -v shop.slv.yaml              # the whole vault
+slv vault history -v shop.slv.yaml -n API_KEY   # only this secret
+```
+
+```
+┌──────────────────────┬───────┬──────────────────────────────┬─────────┬───────────────────────┐
+│ WHEN                 │ WHO   │ WHAT                         │ COMMIT  │ MESSAGE               │
+├──────────────────────┼───────┼──────────────────────────────┼─────────┼───────────────────────┤
+│ Not committed yet    │       │ Changed: DATABASE_URL        │         │                       │
+│ 01-Dec-2026 10:03:27 │ Alice │ New key for the vault        │ d63a321 │ Bob has left the team │
+│                      │       │ No more access for: bob      │         │                       │
+│ 19-Nov-2026 16:20:45 │ Bob   │ Changed: API_KEY             │ 513e089 │ Rotate the API key    │
+│ 02-Nov-2026 09:41:12 │ Alice │ Created                      │ 7d1df9b │ Add a vault           │
+│                      │       │ Access for: alice, bob       │         │                       │
+│                      │       │ Added: API_KEY, DATABASE_URL │         │                       │
+└──────────────────────┴───────┴──────────────────────────────┴─────────┴───────────────────────┘
+```
+
+This takes no key, so it also works for people who can't read any value. SLV only reads the repository, and it does that itself, so you don't even need Git on this computer.
+
+- **Who and when** come from the commits. Whoever makes a commit chooses its name and its date, so this is a help and not a proof. For a proof, ask for signed commits, and [protect the branch](#write-without-access).
+- **The names of readers** come from your [profile](#profiles), also if somebody has left it by now.
+- **A vault keeps its history** if the file moves to another folder or gets another name.
+- **`New key for the vault`** is there when somebody has lost access. All values are encrypted again then, but that doesn't count as a change.
+- **`Lost in the merge …`** marks a change that the vault doesn't have any more, because a merge has taken the value of another branch.
+
+The [web interface](#web-interface) and the [terminal interface](#terminal-interface) show the same. There, the list of secrets also says who has changed each of them last, and `h` opens the history.
+
+#### Bring back an old value
+
+`slv vault get` shows an old value, and `slv vault restore` puts it into the vault again:
+
+```bash
+slv vault get -v shop.slv.yaml -n API_KEY --commit 7d1df9b
+slv vault restore -v shop.slv.yaml -n API_KEY --commit 7d1df9b
+```
+
+`--commit` takes an ID from the history, a tag or a branch. If a commit has removed a secret, the value is in the one before. That is the same ID with `~1` behind it, such as `7d1df9b~1`.
+
+- **To look at an old value,** you need a key that could open the vault at that time. If the vault still has the same key as then, access today is enough. It only gets a new key when somebody loses access.
+- **To bring it back,** you don't need any key as long as the vault still has the one from that time. SLV then copies the encrypted value as it is.
+- **The value of today gets replaced.** SLV asks first, and tells you if that value isn't in any commit. Nobody could get it back then.
+- **The readers don't change.** Only those of today can read the value. The change is in the file, so commit it like every other.
+
+> [!WARNING]
+> Whoever has lost access since then may still know the old value. SLV tells you if that is possible. [A new value](#change-a-secret) is safer.
+
+#### If older changes are missing
+
+Pipelines and large projects often clone a repository without its past. SLV then shows what is there, and names the command that gets the rest. In GitHub Actions, `fetch-depth: 0` for `actions/checkout` gets everything from the start.
 
 ### Read a vault from the web
 
@@ -780,7 +838,7 @@ slv web
 
 | Page | What it is for |
 |---|---|
-| Vaults | Create, rename and delete vaults. Add, change, show, copy and remove secrets. Import and export many at once, keep secrets out of configuration files, take over a Kubernetes secret, give and take away access |
+| Vaults | Create, rename and delete vaults. Add, change, show, copy and remove secrets. See who has changed what, and bring back old values. Import and export many at once, keep secrets out of configuration files, take over a Kubernetes secret, give and take away access |
 | Environments | See everybody in your profile and find them by name or tag. Create an environment for yourself or for a machine, also with a cloud key. Add those of your colleagues |
 | Profiles | Set up profiles, update them, and choose the one that SLV uses |
 | Guide | This document, for exactly the version that you use. `?` opens it next to your work, and it needs no network |
@@ -813,6 +871,8 @@ Values are hidden until you ask for one. They hide again after ten seconds, when
 
 When you copy a value, SLV puts it into the clipboard itself, so it doesn't get into the browser at all. On Linux, it uses `wl-copy`, `xclip` or `xsel` for that. Without one of them, the page does it.
 
+If the vault is in a Git repository, each secret also shows who has changed it last, and when. Click on that to see all of its values so far. `History` at the top shows [what has happened](#see-what-has-changed) to the whole vault. There, you can search for a secret, a person or a message, look at old values, and bring them back.
+
 ### When a session ends
 
 | What happens | What it means |
@@ -832,12 +892,14 @@ Everything works without a mouse. `Tab` goes from one part of the page to the ne
 | `↑` `↓` `←` `→` or `j` `k` | Move between vaults, secrets, readers, environments, profiles and folders |
 | `Enter` | Open what is selected. Shows a secret, and activates a profile |
 | `x` | Show the selected secret, or hide it again |
-| `c` | Copy the selected value, without showing it |
+| `c` | Copy the selected value, without showing it. In the history, also the ID of a commit |
 | `a` `e` `d` | Add, change, remove. For a reader, `d` takes away the access. It always asks first |
+| `h` | Show the history of the selected secret, or of the whole vault |
+| `b` | In the history: bring back the selected value. It asks first |
 | `m` | Everything else that is possible with the vault |
 | `n` | New vault, environment or profile |
 | `s` | Update the selected profile |
-| `f` | Filter the list |
+| `f` | Filter the list, or search in the history |
 | `t` | To the folders, and back again. `←` `→` fold and unfold them |
 | `1` to `4` | Go to vaults, environments, profiles or the guide |
 | `/` or `Ctrl+K` | Search vaults, secrets, environments, tasks and the guide |
@@ -888,6 +950,8 @@ slv tui
 | `x` | Show the selected secret, or hide it again. In forms, it is `Ctrl+X` |
 | `c` | Copy the selected value, without showing it |
 | `a` `e` `d` | Add, edit, delete |
+| `h` | In a vault: show the [history](#see-what-has-changed) of the selected secret, or of the whole vault |
+| `b` | In the history: bring back the selected value. It asks first |
 | `/` | Search |
 | `l` | Lock the vault, or unlock it again |
 | `m` | Everything else that is possible here |
@@ -1329,6 +1393,7 @@ An environment has one secret key, and a public key of each kind that belongs to
 - When each value was encrypted, and roughly how long it is
 - Values that you stored as plain text
 - With `--hash`, a short fingerprint of each value. It shows when a value changes, but also when two are the same, and it helps to guess weak ones. Leave it off.
+- In a Git repository, all of this for every older version as well, and [who has changed it](#see-what-has-changed)
 
 ### What SLV protects against
 
@@ -1500,6 +1565,43 @@ Read one secret or all. Also: `show`, `view`, `read`, `export`, `dump`.
 | `--format` | `json`, `yaml` or `envar` |
 | `--base64` | Encode the values |
 | `--with-metadata` | Add the time of encryption and whether it is plain text. Only with `--format json` or `yaml` |
+| `--commit` | The values as they were at this commit, tag or branch of the Git repository |
+
+#### slv vault history
+
+Show [who has changed what](#see-what-has-changed), and when. Needs no key. Also: `log`.
+
+| Option | Meaning |
+|---|---|
+| `-n`, `--name` | Only this secret, also if somebody has removed it |
+| `--format` | `json` or `yaml` |
+
+For programs, there is one entry for each commit, with the newest first. It has the fields `commit`, `author`, `email`, `date`, `message` and `changes`. Changes that aren't committed yet are in an entry that only has `changes`. Every change has a `type`:
+
+| `type` | What has happened, and other fields |
+|---|---|
+| `secretAdded`, `secretChanged`, `secretRemoved` | Something with the secret `name`. The commit `valueIn` still has the value. With `isCurrent`, it is the one of today. If somebody has brought it back, `sameAs` names an older commit that had it |
+| `secretEncrypted`, `secretDecrypted` | The same for a secret that was plain text before, or is plain text now. With `isPlaintext`, the `value` is there as well |
+| `accessAdded`, `accessRemoved` | A reader got access or lost it, with the `publicKey`, and with the `name` if your profile knows it |
+| `created`, `deleted`, `broughtBack` | The vault is new, was deleted, or is there again after that |
+| `moved` | The file was at `from` before |
+| `name`, `namespace`, `type` | The vault has another name, namespace or type, which is in `value` |
+| `newKey` | The vault has a new key |
+| `unreadable`, `unknown` | Nobody can read this version or the one before, and `reason` says why |
+
+If a merge has dropped a change, `lostIn` names that merge.
+
+Without a key, SLV can't see one thing: if somebody changes a secret and then takes access away before the next commit, the history doesn't say that this secret has changed. With your key, the web interface and the terminal interface show it.
+
+#### slv vault restore
+
+[Bring back](#bring-back-an-old-value) secrets as they were at a commit. Needs a key only if the vault had another one at that time.
+
+| Option | Meaning |
+|---|---|
+| `-n`, `--name` | The secret. Can be used more than once |
+| `--commit` | The commit, tag or branch that has the value |
+| `--force` | Replace existing values without asking |
 
 #### slv vault run
 
@@ -1861,9 +1963,14 @@ Post-quantum keys are too long for a normal YAML name. SLV then writes `? SLV_EP
 | `nobody could open the vault any more …` | You tried to remove the last reader. Add another one first. |
 | `vault wrapped keys not found …` | There are no readers in the file, maybe after a merge. Get an older version from Git. |
 | `invalid ciphertext format` | Something in the vault is damaged, maybe after a merge. Get an older version from Git. |
+| `the vault is in no Git repository …` | SLV reads the [history](#see-what-has-changed) from Git, so commit the vault first. |
+| `there is no commit … in this repository` | Look for the ID with `slv vault history`. If the repository was cloned without its past, get that first. |
+| `item … not found at …, which has removed it …` | The value is in the commit before. The message says how to write that. |
+| `your environment can't read the vault as it was at …` | It was no reader at that time, and the vault has had another key since then. Ask somebody who could read it. |
+| `… is not owned by current user …` | The repository belongs to somebody else, so Git and SLV don't trust it. If you do, use the command in the message. |
 | `unsupported cryptography version` | A newer version of SLV has written this. Update yours. |
 | `… can't be the name of an item …` | A name can have letters, digits, `_`, `-` and `.`. If you import a file, change the name there. |
-| `the name … already exists` | The vault has this secret, and SLV couldn't ask whether to replace it. Add `--force` if you want that. |
+| `the name … already exists`, `the vault has a newer value of …` | The vault has this secret, and SLV couldn't ask whether to replace it. Add `--force` if you want that. |
 | `…, because nobody has confirmed it` | The command asks a question first, and there was no terminal for the answer. Run it in one. |
 | `invalid import data format …` | The file has more than one level, or a line that is not a name with a value. The end of the message says where. |
 | `please provide --name …` | This file moves into the vault as a whole, so it needs a name: `-n`. |
@@ -1897,6 +2004,8 @@ Warnings start with `Warning:` or, in the terminal interface, with `Please note:
 | `… contains the values of a Kubernetes secret in plain text …` | The file came from a secret in a cluster, with a copy of all values in an annotation. [Change these secrets](#turn-a-secret-into-a-vault). |
 | `the profile … can't be updated …` | SLV has used its copy, which may be out of date. `slv profile sync` shows if it works again. |
 | `the profile … comes from … without encryption …` | Its address starts with `http://`, so somebody on the way could change it. Create it again with `https://`. |
+| `older changes are missing …`, `some versions of the vault are missing …` | The repository was cloned without them. The command in the message gets them. |
+| `whoever has lost access may still know what was restored …` | These environments can't read the vault any more, but could read the old value. Better put in [a new one](#change-a-secret). |
 | `there is no format …` | SLV has ignored the option. Use `json`, `yaml` or `envar`. |
 | `deref can't turn … into what it was before …` | A value would mean something else in quotes, see [Keep secrets out of configuration files](#keep-secrets-out-of-configuration-files). Or the file is YAML, but its name doesn't end with `.yaml` or `.yml`. |
 | `the checksum of the download could not be verified` | The install script found no program that can do this, or no checksums in the release. SLV is installed. |
@@ -1919,7 +2028,7 @@ SLV is written in Rust. One program contains everything, and the variable `SLV_M
 
 | Crate | What it does |
 |---|---|
-| `slv-core` | Everything that matters: encryption, vaults, environments, profiles, keychain, cloud keys |
+| `slv-core` | Everything that matters: encryption, vaults and their history, environments, profiles, keychain, cloud keys |
 | `slv-cli` | The commands |
 | `slv-tui` | The terminal interface |
 | `slv-web` | The web interface: the server for the page, the encrypted connection, and what the terminal shows meanwhile |

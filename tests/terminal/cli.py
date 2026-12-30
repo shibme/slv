@@ -143,6 +143,49 @@ def check_pasted_texts(work: pathlib.Path, env: dict[str, str], secret_key: str)
         assert got.removesuffix("\n") == text, f"{name}: {len(got)} characters instead of {len(text)}: {got[:300]!r}"
 
 
+def answer(args: list[str], keys: bytes, cwd: pathlib.Path, env: dict[str, str]) -> str:
+    """Answers a question with yes or no. Returns everything that was visible."""
+    pid, master = pty.fork()
+    if pid == 0:
+        os.chdir(cwd)
+        os.execve(BIN, [str(BIN), *args], env)
+    shown = read_until(master, b"(y/n)", 20)
+    os.write(master, keys)
+    with contextlib.suppress(OSError):
+        while chunk := os.read(master, 65536):
+            shown += chunk.decode("utf-8", "replace")
+    _, status = os.waitpid(pid, 0)
+    os.close(master)
+    assert status == 0, f"{args} ended with {status}: {shown}"
+    return shown
+
+
+def check_restore(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
+    """If nobody could get the value of today back, SLV says so before it replaces that."""
+    vault = ["-v", "pty.slv.yaml", "-n", "interactive_secret"]
+    reader = {**env, "SLV_ENV_SECRET_KEY": secret_key}
+
+    def commit(message: str) -> None:
+        for args in (["add", "pty.slv.yaml"], ["commit", "--quiet", "--message", message]):
+            git = ["git", "-c", "user.name=Alice", "-c", "user.email=alice@example.com", *args]
+            subprocess.run(git, cwd=work, env=env, check=True, timeout=30)
+
+    def restore(keys: bytes, expected: str) -> str:
+        shown = answer(["vault", "restore", *vault, "--commit", "HEAD~1"], keys, work, env)
+        got = run_isolated(["vault", "get", *vault], work, reader).stdout.strip()
+        assert got == expected, f"{got!r} instead of {expected!r}: {shown}"
+        return shown
+
+    subprocess.run(["git", "init", "--quiet"], cwd=work, env=env, check=True, timeout=30)
+    commit("Add a vault")
+    run_isolated(["vault", "put", *vault, "--value", "second value", "--force"], work, env)
+    commit("Change a secret")
+    assert "isn't in any commit" not in restore(b"n\n", "second value")
+    run_isolated(["vault", "put", *vault, "--value", "not committed", "--force"], work, env)
+    assert "isn't in any commit" in restore(b"n\n", "not committed")
+    restore(b"y\n", "new value")
+
+
 def check_without_data_directory(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
     """Containers often have a read-only file system. Only what stores something there may fail."""
     a_file = work / "a-file"
@@ -304,6 +347,7 @@ def main() -> int:
         check_unanswered_questions(work, env, sk)
         check_pasted_texts(work, env, sk)
         check_without_data_directory(work, env, sk)
+        check_restore(work, env, sk)
         check_root_environment(base, env)
     print("questions of slv: ok")
     return 0

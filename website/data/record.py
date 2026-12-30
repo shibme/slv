@@ -2,7 +2,7 @@
 
 Presses every key on every page in STATES, so that the demo leads exactly where
 the program does. It creates an environment, a profile and vaults, so run it in
-a container, with an `slv` for Linux (takes about ten minutes):
+a container, with an `slv` for Linux (takes about 25 minutes):
 
     docker run --rm -v "$PWD:/repo" -v "$PWD/slv:/usr/local/bin/slv" debian sh -c '
         apt-get update -q && apt-get install -yq git python3 python3-pyte &&
@@ -41,10 +41,10 @@ WORKERS = 6
 PASSWORD = "Correct-Horse-9"
 ENV = {
     "PATH": os.environ["PATH"], "HOME": str(HOME), "SLV_APP_DATA_DIR": str(APP),
-    "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8", "SLV_TUI_MOTION": "off",
+    "TERM": "xterm-256color", "COLORTERM": "truecolor", "LANG": "C.UTF-8", "TZ": "UTC", "SLV_TUI_MOTION": "off",
 }
 ENTER, TAB, ESCAPE = "\r", "\t", "\x1b"
-KEYS = ["1", "2", "3", "4", "5", "j", "k", "m", "x", "l", ENTER, TAB, ESCAPE]
+KEYS = ["1", "2", "3", "4", "5", "h", "j", "k", "m", "x", "l", ENTER, TAB, ESCAPE]
 # Not a key: what happens if nobody presses one. A secret on the screen hides again.
 WAIT, HIDES_AFTER = "wait", 10.6
 # How long a page needs to appear after a key. A busy computer gets more time.
@@ -57,23 +57,45 @@ STATES = {
     "vaults": "1", "vaults-2": "1j", "vaults-menu": "1m", "folder": "1j\r", "files": "1\t", "files-menu": "1\tm",
     "vault": VAULT, "vault-2": VAULT + "j", "vault-3": VAULT + "jj",
     "vault-menu": VAULT + "m", "vault-menu-2": VAULT + "mj",
-    "access": VAULT + "\t", "access-2": VAULT + "\tj", "access-3": VAULT + "\tjj", "access-menu": VAULT + "\tm",
-    "reader": VAULT + "\t\r", "reader-2": VAULT + "\tj\r", "reader-3": VAULT + "\tjj\r",
+    "access": VAULT + "\t", "access-2": VAULT + "\tj", "access-3": VAULT + "\tjj", "access-4": VAULT + "\tjjj", "access-menu": VAULT + "\tm",
+    "reader": VAULT + "\t\r", "reader-2": VAULT + "\tj\r", "reader-3": VAULT + "\tjj\r", "reader-4": VAULT + "\tjjj\r",
     "items": VAULT + "\t\t", "items-2": VAULT + "\t\tj", "items-3": VAULT + "\t\tjj", "items-4": VAULT + "\t\tjjj",
     "items-shown": VAULT + "\t\tx", "items-2-shown": VAULT + "\t\tjx", "items-4-shown": VAULT + "\t\tjjjx",
     "value": VAULT + "\t\t\r", "value-2": VAULT + "\t\tj\r", "value-3": VAULT + "\t\tjj\r", "value-4": VAULT + "\t\tjjj\r",
     "value-shown": VAULT + "\t\t\rx", "value-2-shown": VAULT + "\t\tj\rx", "value-4-shown": VAULT + "\t\tjjj\rx",
     "locked": VAULT + "l", "locked-2": VAULT + "lj", "locked-3": VAULT + "ljj",
-    "locked-access": VAULT + "l\t", "locked-access-2": VAULT + "l\tj", "locked-access-3": VAULT + "l\tjj",
+    "locked-access": VAULT + "l\t", "locked-access-2": VAULT + "l\tj", "locked-access-3": VAULT + "l\tjj", "locked-access-4": VAULT + "l\tjjj",
     "locked-items": VAULT + "\t\tl", "locked-items-2": VAULT + "\t\tlj", "locked-items-3": VAULT + "\t\tljj", "locked-items-4": VAULT + "\t\tljjj",
     "locked-show": VAULT + "\t\tlx", "locked-show-2": VAULT + "\t\tljx", "locked-show-4": VAULT + "\t\tljjjx",
     "locked-value": VAULT + "\t\tl\r", "locked-value-2": VAULT + "\t\tlj\r", "locked-value-3": VAULT + "\t\tljj\r", "locked-value-4": VAULT + "\t\tljjj\r",
     "actions": VAULT + "\t\tm", "actions-2": VAULT + "\t\tmj", "actions-3": VAULT + "\t\tmjj", "actions-4": VAULT + "\t\tmjjj",
+    "actions-5": VAULT + "\t\tmjjjj",
     "profiles": "2", "profiles-menu": "2m",
     "environments": "3", "environments-2": "3j", "environments-3": "3jj", "environments-menu": "3m",
     "environment": "3\r", "environment-2": "3j\r", "environment-3": "3jj\r",
     "system": "4", "system-2": "4j", "system-3": "4jj", "system-4": "4jjj", "help": "5",
 }
+ITEMS, PLAIN = ["API_KEY", "DATABASE_URL", "LOG_LEVEL", "SESSION_KEY"], "LOG_LEVEL"
+# The rows on the page of each commit that `prepare` makes, with the newest first. Without a text, it isn't an item.
+COMMITS = [["API_KEY"], ["", "LOG_LEVEL"], ["SESSION_KEY"], ["", "", "", "", "API_KEY", "DATABASE_URL", "LOG_LEVEL"]]
+
+
+def add_history(prefix, path, item=None):
+    """The pages of the history of the vault, or of one item. With an item, a commit opens in its row."""
+    commits = [rows for rows in COMMITS if item in [None, *rows]]
+    for number, rows in enumerate(commits, 1):
+        STATES[f"{prefix}history-{number}"] = commit = path + "h" + "j" * (number - 1)
+        for row, changed in enumerate([item] if item else rows):
+            name, keys = f"{prefix}commit-{number}-{row + 1}", commit + ENTER + "j" * row
+            pages = {name: keys, f"{name}-value": keys + ENTER}
+            if changed in ITEMS and changed != PLAIN:
+                pages.update({f"{page}-shown": keys + "x" for page, keys in pages.items()})
+            STATES.update(pages)
+
+
+add_history("", VAULT)
+for number, item in enumerate(ITEMS):
+    add_history(f"item-{number + 1}-", VAULT + "\t\t" + "j" * number, item)
 
 
 class GitServer(BaseHTTPRequestHandler):
@@ -181,9 +203,9 @@ def play(path, wait=0, pause=PAUSE):
     shutil.copytree(SAVED, copy)
     keys, opened, locked = [("", pause, "Main Menu")], False, False
     for index, key in enumerate(path):
-        # This takes a while, because the password has to be turned into a key.
+        # This takes a while, because the password has to be turned into a key. The history comes after that.
         opens = (key == ENTER and not opened and TAB in path[:index]) or (key == "l" and locked)
-        keys.append((key, pause, "[UNLOCKED]") if opens else (key, pause))
+        keys.append((key, pause, "[UNLOCKED]" if locked else "Changed By") if opens else (key, pause))
         opened, locked = opened or opens, (key == "l" and opened) != locked
     if wait:
         keys.append(("", wait))
@@ -198,8 +220,17 @@ def attempt(name_and_key):
 
 
 def slv(*args, field=None):
-    output = subprocess.run(["slv", *args], env=ENV, cwd=WORK, check=True, capture_output=True, text=True).stdout
+    env = {**ENV, "SLV_ENV_SECRET_PASSWORD": PASSWORD}
+    output = subprocess.run(["slv", *args], env=env, cwd=WORK, check=True, capture_output=True, text=True).stdout
     return next((line.split(":", 1)[1].strip() for line in output.splitlines() if field and line.startswith(field)), "")
+
+
+def commit(name, date, message):
+    """Commits everything, at a time that is the same in every recording."""
+    who = {"NAME": name, "EMAIL": f"{name.lower()}@example.com", "DATE": date}
+    env = {**ENV, **{f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER") for field, value in who.items()}}
+    for args in (["add", "-A"], ["commit", "-q", "-m", message]):
+        subprocess.run(["git", *args], cwd=WORK, env=env, check=True)
 
 
 def prepare():
@@ -218,15 +249,24 @@ def prepare():
     for name, tag in (("ci", "build"), ("prod", "cluster")):
         slv("env", "new", "service", "direct", "--name", name, "--tags", tag, "--email", "platform@example.com", "--add")
     terminal(["slv", "env", "new", "self", *alice, "--add"], [("", 1), (PASSWORD + ENTER, 1), (PASSWORD + ENTER, 5)], ENV)
-    vaults = {
-        "shop.slv.yaml": {"API_KEY": "pay-4fQ2m9LkVx7T", "DATABASE_URL": "postgres://shop:hunter2@db/shop", "SESSION_KEY": "b7e1f0c49ad25c3e"},
-        "deploy/staging.slv.yaml": {"DATABASE_URL": "postgres://staging@db/shop"},
-    }
-    for file, values in vaults.items():
-        slv("vault", "new", "-v", file, "--env-self", "-s", "prod", "-s", "ci")
-        for name, value in values.items():
-            slv("vault", "put", "-v", file, "-n", name, "--value", value)
-        slv("vault", "put", "-v", file, "-n", "LOG_LEVEL", "--value", "info", "--plaintext")
+
+    shop, staging = ("-v", "shop.slv.yaml"), ("-v", "deploy/staging.slv.yaml")
+    subprocess.run([*git, "init", "-q", "-b", "main", WORK], check=True)
+    slv("vault", "new", *staging, "--env-self", "-s", "prod", "-s", "ci")
+    slv("vault", "put", *staging, "-n", "DATABASE_URL", "--value", "postgres://staging@db/shop")
+    slv("vault", "put", *staging, "-n", "LOG_LEVEL", "--value", "info", "--plaintext")
+    slv("vault", "new", *shop, "--env-self", "-s", "ci")
+    slv("vault", "put", *shop, "-n", "API_KEY", "--value", "pay-8hT6w1RnYc3B")
+    slv("vault", "put", *shop, "-n", "DATABASE_URL", "--value", "postgres://shop:hunter2@db/shop")
+    slv("vault", "put", *shop, "-n", "LOG_LEVEL", "--value", "debug", "--plaintext")
+    commit("Alice", "2026-11-02T09:41:12Z", "Add a vault for the shop")
+    slv("vault", "put", *shop, "-n", "SESSION_KEY", "--value", "b7e1f0c49ad25c3e")
+    commit("Bob", "2026-11-19T16:20:45Z", "Sign the sessions")
+    slv("vault", "access", "add", *shop, "-s", "prod")
+    slv("vault", "put", *shop, "-n", "LOG_LEVEL", "--value", "info", "--plaintext", "--force")
+    commit("Alice", "2026-11-24T08:12:33Z", "Deploy to production")
+    slv("vault", "put", *shop, "-n", "API_KEY", "--value", "pay-4fQ2m9LkVx7T", "--force")
+    commit("Bob", "2026-12-01T10:03:27Z", "Rotate the API key")
     shutil.copytree(APP, SAVED)
 
 
@@ -257,11 +297,14 @@ def as_json(value):
 def find(screens, result, name, key):
     """The page that a key leads to. None: the program has ended, or shows a page that the demo doesn't know.
 
-    Some pages look the same, for example a message above different rows. Then the path decides which one it is."""
+    Some pages look the same, for example a commit in the history of the vault and in that of an item. Then it is
+    the one with the most similar path, so that the way back is the right one as well."""
     alike = [other for other, cells in screens.items() if cells == result]
     if name in alike:
         return name
-    return next((other for other in alike if STATES[other] == STATES[name] + key), alike[0] if alike else None)
+    if name.startswith("locked") and key == "h":
+        return None  # It looks like the history of an open vault, but the way back would lead into that one.
+    return max(alike, key=lambda other: len(os.path.commonprefix([STATES[other], STATES[name] + key])), default=None)
 
 
 def workers():
@@ -274,8 +317,8 @@ def workers():
 # The top of every page. How wide its columns are depends on the version.
 TOP = 8
 ABOUT = re.compile(r"((SLV |Rust )?Version|Built At|Release|Git Commit|Platform)\s*")
-# Keys, the ends of keys that are cut off, and times
-RANDOM = re.compile(r"SLV_[A-Z]{3}_[A-Z2-7]*…?|[A-Z2-7]{12,}…?|[A-Z2-7]+…|\d{4}-\d\d-\d\dT[\d:]{8}\+\d\d:\d\d")
+# Keys, the ends of keys that are cut off, times, and the IDs of commits
+RANDOM = re.compile(r"SLV_[A-Z]{3}_[A-Z2-7]*…?|[A-Z2-7]{12,}…?|[A-Z2-7]+…|\d{4}-\d\d-\d\dT[\d:]{8}\+\d\d:\d\d|\b[\da-f]{7,40}\b")
 
 
 def steady(rows, looks):

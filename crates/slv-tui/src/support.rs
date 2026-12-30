@@ -1,8 +1,9 @@
-//! Clipboard and recent-vault persistence helpers.
+//! What SLV needs from the terminal, the clipboard, and the list of recent vaults.
 
 use base64::Engine;
 use ratatui::crossterm::event::{DisableBracketedPaste, EnableBracketedPaste};
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal;
 use slv_core::commons;
 use slv_core::config;
 use std::fs;
@@ -20,6 +21,12 @@ pub fn mark_pasted_text(out: &mut impl Write, on: bool) {
             execute!(out, DisableBracketedPaste)
         };
     }
+}
+
+/// How many characters fit into one line of the terminal, if it says so.
+pub fn terminal_width() -> Option<usize> {
+    let (width, _) = terminal::size().ok()?;
+    (width > 0).then_some(width.into())
 }
 
 pub mod clipboard {

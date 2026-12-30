@@ -98,6 +98,8 @@ pub struct Shared {
     profiles: Mutex<()>,
     /// By public key
     created: Mutex<BTreeMap<String, Created>>,
+    /// The page shows the history of this vault, so it wants to know about new commits.
+    watched_vault: Mutex<Option<String>>,
     pub asker: Arc<InTerminal>,
 }
 
@@ -140,6 +142,7 @@ impl Shared {
             files: Mutex::default(),
             profiles: Mutex::default(),
             created: Mutex::default(),
+            watched_vault: Mutex::default(),
             asker: InTerminal::new(terminal.clone()),
             terminal,
         })
@@ -205,6 +208,7 @@ impl Shared {
             let _ = session.end.send(Some(reason));
         }
         lock(&self.created).clear();
+        *lock(&self.watched_vault) = None;
     }
 
     pub fn touch(&self) {
@@ -244,6 +248,14 @@ impl Shared {
     pub fn keep(&self, created: Created) {
         let key = created.environment.public_key.clone();
         lock(&self.created).insert(key, created);
+    }
+
+    pub fn watch_repository_of(&self, vault_file: &str) {
+        *lock(&self.watched_vault) = Some(vault_file.to_string());
+    }
+
+    pub fn watched_vault(&self) -> Option<String> {
+        lock(&self.watched_vault).clone()
     }
 
     pub fn created(&self, public_key: &str) -> Option<Created> {

@@ -374,7 +374,7 @@
 .secret {
   position: relative;
   display: grid;
-  grid-template-columns: minmax(0, var(--name, 13rem)) minmax(0, 1fr) 7.4rem auto;
+  grid-template-columns: minmax(0, var(--name, 13rem)) minmax(0, 1fr) 7.4rem 144px;
   align-items: center;
   gap: 14px;
   min-height: 50px;
@@ -399,11 +399,15 @@
   white-space: nowrap;
 }
 .secret-value {
+  display: flex;
+  align-items: center;
+  gap: 10px;
   min-width: 0;
   overflow: hidden;
 }
 .secret-value code {
-  display: block;
+  flex: 1;
+  min-width: 0;
   overflow: hidden;
   color: var(--cipher);
   font-size: 0.82rem;
@@ -417,32 +421,60 @@
   mask: none;
   text-overflow: ellipsis;
 }
-.secret.plain .secret-value code {
+.plain .secret-value code {
   color: var(--soft);
 }
 /* Whoever wants to see a value wants to see all of it. */
-.secret.shown .secret-value code {
+.shown .secret-value code {
   padding-block: 6px;
   color: var(--open);
   user-select: all;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-.secret.shown {
+:is(.secret, .change).shown {
   background: var(--open-wash);
 }
-.secret.long .secret-value code {
+.long .secret-value code {
   max-height: 260px;
   overflow: auto;
 }
 .secret-when {
+  min-width: 0;
   color: var(--faint);
   font-size: 0.82rem;
   text-align: right;
   white-space: nowrap;
 }
+/* Who has changed it last. That leads to its history. */
+.who {
+  display: grid;
+  justify-items: end;
+  width: 100%;
+  padding: 2px 0;
+  border-radius: 7px;
+  line-height: 1.4;
+  text-align: right;
+  animation: fade-in 0.3s;
+}
+.who strong {
+  max-width: 100%;
+  overflow: hidden;
+  color: var(--soft);
+  font-weight: 560;
+  text-overflow: ellipsis;
+  unicode-bidi: isolate;
+  transition: color 0.2s;
+}
+.who.pending strong {
+  color: var(--amber);
+}
+.who:hover strong {
+  color: var(--ruby);
+}
 .secret-actions {
   display: flex;
+  justify-content: flex-end;
 }
 .secret-actions .tool {
   position: relative;
@@ -450,11 +482,11 @@
   height: 36px;
   opacity: 0.72;
 }
-.secret:hover .tool:not(:disabled),
-.secret .tool:focus-visible {
+:is(.secret, .change):hover .tool:not(:disabled),
+.secret-actions .tool:focus-visible {
   opacity: 1;
 }
-.secret .tool:disabled {
+.secret-actions .tool:disabled {
   opacity: 0.25;
 }
 .secret-actions .icon {
@@ -463,8 +495,7 @@
 .secret-actions .tool > .icon {
   grid-area: 1 / 1;
 }
-[data-do='secret-copy'] .icon,
-.preview-tools [data-copy] .icon {
+:is([data-do='secret-copy'], [data-copy]) .icon {
   grid-area: 1 / 1;
   transition:
     scale 0.3s var(--spring),
@@ -495,6 +526,7 @@
   opacity: 0;
 }
 .shown .ring circle {
+  stroke-dashoffset: 0;
   opacity: 1;
   animation: run-down var(--shown-for, 10s) linear;
 }
@@ -763,8 +795,20 @@
   .secret.shown .secret-value {
     grid-area: 2 / 1;
   }
+  /* A line below the value, as soon as somebody is known there */
   .secret-when {
     display: none;
+    grid-area: 3 / 1 / auto / -1;
+    text-align: left;
+  }
+  .secret-when:has(.who) {
+    display: block;
+  }
+  .who {
+    display: flex;
+    gap: 7px;
+    width: fit-content;
+    max-width: 100%;
   }
   .secret-actions {
     grid-area: 1 / 2 / span 2;
@@ -772,7 +816,7 @@
 }
 @media (hover: none) {
   .reader .tool,
-  .secret .tool:not(:disabled) {
+  .secret-actions .tool:not(:disabled) {
     opacity: 0.85;
   }
 }

@@ -10,10 +10,13 @@
 
 use crate::Cli;
 use crate::output::one_line;
+use chrono::Local;
 use clap::{Arg, ArgAction, Command, CommandFactory, ValueEnum, ValueHint};
 use slv_core::helpers;
+use slv_core::history::{Entry, Event, ItemChangeKind, VaultRepository};
 use slv_core::profiles;
-use slv_core::vaults::Vault;
+use slv_core::vaults::{Vault, VaultError};
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::sync::mpsc;
 use std::thread;
@@ -300,6 +303,8 @@ impl<'a> Line<'a> {
             (["vault", "new"], "vault") => Vec::new(),
             (_, "vault") => vaults(),
             (["vault", "get" | "put" | "rm"], "name" | "names") => self.secrets(),
+            (["vault", "history" | "restore"], "name" | "names") => self.secrets_of_all_times(),
+            (["vault", "get" | "restore"], "commit") => self.commits(),
             (["vault", "get"], "format") => ["json", "yaml", "envar"]
                 .map(|format| Suggestion::new(format, ""))
                 .into(),
@@ -334,27 +339,112 @@ impl<'a> Line<'a> {
         (found, typed, files_for(option))
     }
 
+    /// What somebody has already chosen for an option.
+    fn given(&self, name: &str) -> Vec<String> {
+        let given = self.options.iter();
+        let given = given.filter(|(option, _)| option.get_long() == Some(name));
+        given.map(|(_, value)| value.clone()).collect()
+    }
+
+    /// The secrets that the vault has, or had at the chosen commit.
     fn secrets(&self) -> Vec<Suggestion> {
-        let mut options = self.options.iter().rev();
-        let Some((_, path)) = options.find(|(option, _)| option.get_id() == "vault") else {
+        let commit = self.given("commit").pop();
+        self.ask_vault(move |file| {
+            let vault = match commit {
+                Some(commit) => VaultRepository::of(file)?.vault_at(&commit)?,
+                None => Vault::open(file)?,
+            };
+            let names = vault.get_item_names().into_iter();
+            Ok(names.map(|name| Suggestion::new(name, "")).collect())
+        })
+    }
+
+    /// The secrets along with those that are gone, each with its last change.
+    fn secrets_of_all_times(&self) -> Vec<Suggestion> {
+        if !self.given("commit").is_empty() {
+            return self.secrets();
+        }
+        self.ask_vault(|file| {
+            let history = VaultRepository::of(file)?.history(Some(PATIENCE), None)?;
+            let mut found = BTreeMap::new();
+            for (name, entry) in history.last_changes() {
+                found.insert(name.to_string(), describe(entry));
+            }
+            for name in Vault::open(file)
+                .map(|vault| vault.get_item_names())
+                .unwrap_or_default()
+            {
+                found.entry(name).or_default();
+            }
+            for entry in &history.entries {
+                for item in entry.items() {
+                    let name = item.name.clone();
+                    found
+                        .entry(name)
+                        .or_insert_with(|| format!("gone, {}", describe(entry)));
+                }
+            }
+            let found = found.into_iter();
+            Ok(found
+                .map(|(name, text)| Suggestion::new(name, text))
+                .collect())
+        })
+    }
+
+    /// The commits with a new value for one of the chosen secrets, or else all that have changed the
+    /// vault.
+    fn commits(&self) -> Vec<Suggestion> {
+        let names = self.given("name");
+        self.ask_vault(move |file| {
+            let history = VaultRepository::of(file)?.history(Some(PATIENCE), None)?;
+            let is_wanted = |entry: &&Entry| {
+                let mut items = entry.items();
+                let mut events = entry.changes.iter().map(|change| &change.event);
+                match names.is_empty() {
+                    true => !events.any(|e| matches!(e, Event::Deleted | Event::Unreadable(_))),
+                    false => items.any(|item| {
+                        item.kind != ItemChangeKind::Removed && names.contains(&item.name)
+                    }),
+                }
+            };
+            let entries = history.entries.iter().filter(is_wanted);
+            let commits = entries.filter_map(|entry| {
+                let commit = entry.commit.as_ref()?;
+                Some(Suggestion::new(&commit.short_id, describe(entry)))
+            });
+            Ok(commits.collect())
+        })
+    }
+
+    /// Asks something about the vault in the line. Without an answer, this ends together with the
+    /// program.
+    fn ask_vault(
+        &self,
+        question: impl FnOnce(&str) -> Result<Vec<Suggestion>, VaultError> + Send + 'static,
+    ) -> Vec<Suggestion> {
+        let Some(file) = self.given("vault").pop() else {
             return Vec::new();
         };
         // The shell has not replaced this yet.
         let home = std::env::home_dir().unwrap_or_default();
-        let path = match path.strip_prefix("~/") {
-            Some(path) => home.join(path).to_string_lossy().into_owned(),
-            None => path.clone(),
+        let file = match file.strip_prefix("~/") {
+            Some(file) => home.join(file).to_string_lossy().into_owned(),
+            None => file,
         };
-        // Without an answer, this ends together with the program.
         let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let names = Vault::open(&path).map(|vault| vault.get_item_names());
-            sender.send(names.unwrap_or_default())
-        });
-        let names = receiver.recv_timeout(PATIENCE_WITH_SERVERS);
-        let names = names.unwrap_or_default().into_iter();
-        names.map(|name| Suggestion::new(name, "")).collect()
+        thread::spawn(move || sender.send(question(&file).unwrap_or_default()));
+        let answer = receiver.recv_timeout(PATIENCE_WITH_SERVERS);
+        answer.unwrap_or_default()
     }
+}
+
+/// When a change was made, by whom, and why.
+fn describe(entry: &Entry) -> String {
+    let Some(commit) = &entry.commit else {
+        return "not committed yet".to_string();
+    };
+    let date = commit.date.with_timezone(&Local).format("%d-%b-%Y %H:%M");
+    format!("{date}, {}: {}", commit.author, commit.title())
 }
 
 fn files_for(argument: &Arg) -> Files {

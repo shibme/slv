@@ -7,7 +7,7 @@ import { arrange, focusOn, keepPlace, sideways, stopOf } from './areas.ts';
 import { sync, when, type Entry } from './dom.ts';
 import { isInside, rowsOf, treeOf, type Folder, type Row } from './folders.ts';
 import { prefer, preferences } from './preferences.ts';
-import { go, here, whenShown } from './router.ts';
+import { go, here, vaultAt, whenShown } from './router.ts';
 import { state } from './session.ts';
 import { knownVaults, rootName, stem, watchVaults } from './vault-list.ts';
 
@@ -28,21 +28,23 @@ export const tree = (): Html => html`<aside class="tree" aria-label="Folders">
 <ul class="tree-list" role="tree" aria-label="Vaults in their folders" data-area="tree"></ul>
 </aside>`;
 
-/** The line above a title: back to all vaults, and to the folders, unless they are at the side. */
-export const wayUp = (isBelow: boolean): Html => html`<div class="way-up">${isBelow && html`<button type="button" class="back" data-do="go" data-view="vaults">${icon('arrow', 'back')}All vaults</button>`}<button type="button" class="back tree-show" data-do="tree-show" title="Folders (t)">${icon('sidebar')}Folders</button></div>`;
+export const toAllVaults = (): Html => html`<button type="button" class="back" data-do="go" data-view="vaults">${icon('arrow', 'back')}All vaults</button>`;
+
+/** The line above a title: the way back, and to the folders, unless they are at the side. */
+export const wayUp = (back: Html | false): Html => html`<div class="way-up">${back}<button type="button" class="back tree-show" data-do="tree-show" title="Folders (t)">${icon('sidebar')}Folders</button></div>`;
 
 const side = (): HTMLElement => one('.tree');
 const list = (): HTMLElement => one('.tree-list');
 const { body } = document;
 const isDocked = (): boolean => body.classList.contains('tree-docked');
 const isInFront = (): boolean => body.classList.contains('tree-open');
-const hasTree = (): boolean => ['vaults', 'vault'].includes(here()?.view ?? '') && knownVaults().length > 1;
+const isNearVaults = (): boolean => here()?.view === 'vaults' || vaultAt() !== undefined;
+const hasTree = (): boolean => isNearVaults() && knownVaults().length > 1;
 
 /** Where somebody is. A folder ends with a slash, so that it is inside of itself. */
 function place(): string {
   const route = here();
-  if (route?.view === 'vault') return route.path;
-  return route?.view === 'vaults' && route.folder ? `${route.folder}/` : '';
+  return vaultAt() ?? (route?.view === 'vaults' && route.folder ? `${route.folder}/` : '');
 }
 
 const isOpen = ({ path }: Folder): boolean => chosen.get(path) ?? (knownVaults().length <= MANY || isInside(place(), path));
@@ -135,7 +137,7 @@ export async function jumpToTree(): Promise<void> {
     close();
     return;
   }
-  if (!['vaults', 'vault'].includes(here()?.view ?? '')) await go({ view: 'vaults' });
+  if (!isNearVaults()) await go({ view: 'vaults' });
   if (!hasTree()) return;
   giveBack = keepPlace();
   if (!isDocked()) open();
@@ -224,7 +226,8 @@ when({
   'tree-go': async (row) => {
     const { path, folder } = row.dataset;
     if (isInFront()) close();
-    if (!row.ariaCurrent) await go(path ? { view: 'vault', path } : folder ? { view: 'vaults', folder } : { view: 'vaults' });
+    // The history of a vault is only a step away from it.
+    if (!row.ariaCurrent || here()?.view === 'history') await go(path ? { view: 'vault', path } : folder ? { view: 'vaults', folder } : { view: 'vaults' });
     // Somebody is there already.
     else if (folder) fold(folder, row.ariaExpanded === 'false');
     else scrollTo({ top: 0 });

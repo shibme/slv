@@ -48,6 +48,8 @@ UNIQUE = [
     ("slv vault get -v app.slv.yaml --name=db_p", ["--name=db_password"]),
     ("slv vault -v app.slv.yaml rm -n db_password -n db_", ["-n", "db_user"]),
     ("slv vault get -v 'my vault.slv.yaml' -n o", ["-n", "only_one"]),
+    ("slv vault restore -v app.slv.yaml -n old_", ["-n", "old_token"]),
+    ("slv vault get -v app.slv.yaml --commit HEAD~2 -n old_", ["-n", "old_token"]),
     ("slv vault get -v my", ["my vault.slv.yaml"]),
     ("slv vault get -v 'my v", ["my vault.slv.yaml"]),
     ("slv vault get -v app.slv.yaml --form", ["--format"]),
@@ -81,8 +83,20 @@ def run(slv: pathlib.Path, env: dict[str, str], work: pathlib.Path, *args: str) 
     return done.stdout
 
 
+def git(env: dict[str, str], work: pathlib.Path, *args: str) -> str:
+    who = ["-c", "user.name=Alice", "-c", "user.email=alice@example.com"]
+    done = subprocess.run(["git", *who, *args], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+    assert done.returncode == 0, f"{args}: {done.stdout}{done.stderr}"
+    return done.stdout
+
+
+def commits(env: dict[str, str], work: pathlib.Path) -> list[str]:
+    """The IDs of all commits with the first vault. In the order of the alphabet, they would be wrong."""
+    return git(env, work, "log", "--format=%h", "--", "app.slv.yaml").split()
+
+
 def prepare(slv: pathlib.Path, base: pathlib.Path) -> tuple[dict[str, str], pathlib.Path]:
-    """Two vaults, two profiles and some files that are no vaults."""
+    """Vaults in a Git repository, two profiles and some files that are no vaults."""
     work, site, programs = base / "work", base / "site", base / "bin"
     for folder in (work / "sub", site, programs, base / "home"):
         folder.mkdir(parents=True)
@@ -120,10 +134,20 @@ def prepare(slv: pathlib.Path, base: pathlib.Path) -> tuple[dict[str, str], path
     server.server_close()
 
     secrets = {"app.slv.yaml": ["db_password", "db_user", "region"], "my vault.slv.yaml": ["only_one"]}
+    git(env, work, "init", "--quiet")
+
+    def change(*args: str) -> None:
+        run(slv, env, work, "vault", *args)
+        git(env, work, "add", "--all")
+        git(env, work, "commit", "--quiet", "--message", " ".join(args))
+
     for file, items in {**secrets, "sub/deep.slv.yaml": []}.items():
-        run(slv, env, work, "vault", "new", "-v", file, "-k", next(iter(environments)), "--ecc")
+        change("new", "-v", file, "-k", next(iter(environments)), "--ecc")
         for item in items:
-            run(slv, env, work, "vault", "put", "-v", file, "-n", item, "--value", "x")
+            change("put", "-v", file, "-n", item, "--value", "x")
+    change("put", "-v", "app.slv.yaml", "-n", "old_token", "--value", "x")
+    change("rm", "-v", "app.slv.yaml", "-n", "old_token")
+    change("put", "-v", "app.slv.yaml", "-n", "region", "--value", "y", "--force")
     (work / "values.yaml").write_text("a: b\n")
     return env, work
 
@@ -282,6 +306,14 @@ def test_terminal(name: str, env: dict[str, str], work: pathlib.Path) -> list[st
             shown, _ = words_in(terminal, work, shell, typed)
             problems += [f"{name}: {typed!r} doesn't show {text}" for text in wanted if text not in shown]
             problems += [f"{name}: {typed!r} shows {text}" for text in unwanted if text in shown]
+        ids = commits(env, work)
+        shown, _ = words_in(terminal, work, shell, "slv vault get -v app.slv.yaml --commit ")
+        # The first one can also be in the line already.
+        places = [shown.rfind(id) for id in ids]
+        # Elvish and an old bash sort every list themselves.
+        keeps_order = name != "elvish" and not (name == "bash" and IS_OLD_BASH)
+        if -1 in places or (keeps_order and places != sorted(places)):
+            problems.append(f"{name}: the commits {ids} are not in this order: {shown}")
     finally:
         terminal.close()
     if problems:
@@ -327,7 +359,12 @@ foreach ($line in [Console]::In.ReadToEnd() | ConvertFrom-Json) {
 
 
 def test_powershell(env: dict[str, str], work: pathlib.Path, passing: str) -> list[str]:
-    lists = ["slv ", "slv vault get -v app.slv.yaml -n ", "slv env ls -s "]
+    lists = [
+        "slv ",
+        "slv vault get -v app.slv.yaml -n ",
+        "slv env ls -s ",
+        "slv vault get -v app.slv.yaml --commit ",
+    ]
     unique = [*UNIQUE, ANY_CASE, (ESCAPED[0].replace("\\", "`"), ESCAPED[1]), NO_FILES]
     lines = [typed for typed, _ in unique] + lists
     command = ["pwsh", "-NoProfile", "-NonInteractive", "-Command", f"$passing = '{passing}'" + POWERSHELL]
@@ -341,12 +378,14 @@ def test_powershell(env: dict[str, str], work: pathlib.Path, passing: str) -> li
         check(problems, "pwsh", typed, expected, [word.removeprefix("./") for word in words])
     if (work / "pwned").exists():
         problems.append("pwsh: Tab has run a part of the line")
-    commands, secrets, environments = (texts for texts, _ in answers[len(unique) :])
+    commands, secrets, environments, ids = (texts for texts, _ in answers[len(unique) :])
     if not {"vault", "web"} <= set(commands) or "__complete" in commands or secrets != ["db_password", "db_user", "region"]:
         problems.append(f"pwsh: {commands} {secrets}")
     quoted = ["'" + name.replace("'", "''") + "'" for name in ("Carol Smith", "Dan's laptop", QUOTES, COMMANDS)]
     if environments != [*quoted[:2], "Jörg", "alice", "bob", *quoted[2:], "team:ci"]:
         problems.append(f"pwsh: {environments}")
+    if ids != commits(env, work):
+        problems.append(f"pwsh: {ids}")
     return problems
 
 

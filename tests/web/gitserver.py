@@ -8,9 +8,10 @@ import subprocess
 import threading
 
 
-def git(*arguments: str, cwd: pathlib.Path) -> None:
-    who = ["-c", "user.name=Alice", "-c", "user.email=alice@example.com", "-c", "commit.gpgsign=false"]
-    subprocess.run(["git", *who, *arguments], cwd=cwd, check=True, capture_output=True)
+def git(*arguments: str, cwd: pathlib.Path, who: str = "Alice") -> str:
+    email = f"{who.split()[0].lower()}@example.com"
+    settings = ["-c", f"user.name={who}", "-c", f"user.email={email}", "-c", "commit.gpgsign=false"]
+    return subprocess.run(["git", *settings, *arguments], cwd=cwd, check=True, capture_output=True, text=True).stdout.strip()
 
 
 def make_repository(folder: pathlib.Path, name: str = "team.git") -> pathlib.Path:
