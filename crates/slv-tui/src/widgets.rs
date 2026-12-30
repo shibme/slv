@@ -13,6 +13,7 @@ pub enum Align {
     Right,
 }
 
+/// Clears an area. Nothing of what was there shines through, such as the bold header of a table.
 pub fn fill(buf: &mut Buffer, area: Rect, style: Style) {
     if area.width == 0 || area.height == 0 {
         return;
@@ -22,6 +23,7 @@ pub fn fill(buf: &mut Buffer, area: Rect, style: Style) {
             if x < buf.area.width && y < buf.area.height {
                 let cell = buf.cell_mut((x, y)).expect("cell in bounds");
                 cell.set_symbol(" ");
+                cell.modifier = Modifier::empty();
                 cell.set_style(style);
             }
         }
@@ -536,5 +538,20 @@ fn draw_table_cell(buf: &mut Buffer, x: u16, y: u16, width: u16, text: &str, sty
         put(buf, x + width.saturating_sub(1), y, 1, "…", ellipsis_style);
     } else {
         put(buf, x, y, width, text, style);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_shines_through_a_window() {
+        let mut buf = Buffer::empty(Rect::new(0, 0, 20, 3));
+        let bold = Style::default().add_modifier(Modifier::BOLD);
+        put(&mut buf, 0, 1, 20, "The header of a table", bold);
+        fill(&mut buf, Rect::new(5, 0, 10, 3), Style::default());
+        let is_bold = |x| buf[(x, 1)].modifier.contains(Modifier::BOLD);
+        assert_eq!([4, 5, 14, 15].map(is_bold), [true, false, false, true]);
     }
 }
