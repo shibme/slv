@@ -14,6 +14,8 @@ interface Recording {
 
 export interface Screens {
   first: string;
+  /** Finds what is chosen on a screen, such as a row or a button. */
+  chosen: string;
   rows: string[];
   screens: Record<string, number[]>;
   moves: Record<string, Record<string, string>>;
@@ -75,6 +77,7 @@ export function loadScreens(about = process.env.SLV_ABOUT ?? ''): Screens {
   const recording = JSON.parse(readFileSync(join(import.meta.dirname, '../data/tui.json'), 'utf8')) as Recording;
   return {
     first: recording.first,
+    chosen: recording.styles.flatMap(([, background], index) => (background && isVivid(background) ? `.s${index}` : [])).join(),
     rows: recording.rows.map((row) => localizeRow(updateRow(row, about)).map(drawRun).join('')),
     screens: recording.screens,
     moves: recording.moves,

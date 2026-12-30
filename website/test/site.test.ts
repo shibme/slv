@@ -45,11 +45,14 @@ test('no part of the pages stays dark in the light, or the other way round', () 
 });
 
 test('every key below the terminal does something', () => {
-  const { screens, moves, first } = loadScreens();
+  const { screens, moves, first, chosen, rows } = loadScreens();
   const page = readFileSync(join(import.meta.dirname, '../src/widgets.ts'), 'utf8');
   const [, list = ''] = page.match(/aria-label="Keys">\$\{\[(.*?)\]\.map/) ?? [];
   const keys = [...list.matchAll(/\['(\w+)'/g)].map(([, key]) => ({ Tab: '\t', Enter: '\r', Escape: '\x1b' })[key!] ?? key!);
   assert.ok(keys.length > 10 && screens[first]);
+  // On a phone, the window moves to what is chosen, so the recording has to tell what that is.
+  const classes = chosen.split(',').map((name) => `class="${name.slice(1)}"`);
+  assert.ok(screens[first].some((row) => classes.some((name) => rows[row]!.includes(name))), 'Nothing is chosen on the first screen');
   for (const key of keys) assert.ok(Object.values(moves).some((ways) => ways[key]), `The recording knows no use for ${JSON.stringify(key)}`);
   for (const ways of Object.values(moves)) for (const next of Object.values(ways)) assert.ok(next === null || screens[next], `There is no screen "${next}"`);
 });

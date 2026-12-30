@@ -16,12 +16,23 @@ export default function tui(figure: HTMLElement): void {
     .then((screens) => {
       data = screens;
       now = screens.first;
+      follow();
     });
+
+  /** A phone only shows a part of the screen. That has to be the one with what is chosen. */
+  function follow(): void {
+    screen.scrollLeft = 0;
+    const start = screen.getBoundingClientRect().left;
+    const places = [...screen.querySelectorAll(data!.chosen)].map((piece) => piece.getBoundingClientRect());
+    const end = Math.max(...places.map((place) => place.right));
+    if (end > start + screen.clientWidth) screen.scrollLeft = Math.min(...places.map((place) => place.left)) - start - 24;
+  }
 
   function open(name: string): void {
     const { rows, screens, moves } = data!;
     now = name;
     screen.innerHTML = screens[name]!.map((row) => `<div>${rows[row]}</div>`).join('');
+    follow();
     clearTimeout(hiding);
     const later = moves[name]?.wait;
     if (later) hiding = window.setTimeout(() => open(later), HIDES_AFTER);

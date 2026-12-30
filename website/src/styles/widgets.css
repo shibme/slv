@@ -996,12 +996,14 @@
   cursor: default;
   scrollbar-width: thin;
 }
-/* Every letter has its cell, so frames meet in every font and in every size. */
+/* Every letter has its cell, so frames meet in every font and in every size. On a phone, a row is wider than the screen.
+   It starts on the left then: nobody can scroll to what "justify-content: center" would put in front of the start. */
 .screen > div {
   display: grid;
   grid-template-columns: repeat(var(--columns), 1ch);
-  justify-content: center;
+  width: max-content;
   height: 1.25em;
+  margin-inline: auto;
 }
 .screen i {
   grid-column: span var(--n, 1);
