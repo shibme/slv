@@ -251,8 +251,11 @@ def check_passwords(base: pathlib.Path, env: dict[str, str]) -> None:
             assert "Secret Binding:  SLV_ESB_" in shown and shown.endswith("\nNothing was changed.\n"), shown
     code, shown = talk(["system", "reset"], [(whole, "yes\r")], work, env)
     assert code == 0 and not (base / "own").exists(), f"{code}: {shown}"
+    assert "\n✓ Deleted your environment alice and all profiles on this computer\n" in shown, shown
+    assert shown.endswith("in the keychain, it is still there, under the name slv.\n"), shown
     # Now there is nothing left, and that is what the command is for.
-    run_isolated(["system", "reset", "--yes"], work, env)
+    again = run_isolated(["system", "reset", "--yes"], work, env)
+    assert again.stderr == "Deleted all profiles on this computer\n", again.stderr
 
     # The other way around, with a definition and a binding that nobody sees.
     fields = dict(re.findall(r"^(Secret Binding|Env Definition): +(\S+)$", shown, re.MULTILINE))

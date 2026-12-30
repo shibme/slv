@@ -1087,22 +1087,27 @@ fn run_command(cli: Cli) -> Result<i32, Failure> {
 
 fn reset(yes: bool) -> Result<(), Failure> {
     let own = Environment::get_self();
+    let what = match &own {
+        Some(env) => format!("your environment {} and all profiles", name_of(env)),
+        None => "all profiles".to_string(),
+    };
+    let question = format!("This deletes {what} on this computer.");
     let otherwise =
         Failure::from("nothing was deleted, because nobody has confirmed it".to_string());
     if let Some(env) = &own {
         show_for_the_last_time(env)?;
-        let question = format!(
-            "This deletes your environment {} and all profiles on this computer.",
-            name_of(env)
-        );
         confirm_with_yes(&question, otherwise.with_advice("Run this in a terminal."))?;
     } else if !yes {
         let advice = "Run this in a terminal, or add --yes.";
-        let question = "This deletes all profiles on this computer.";
-        confirm_with_yes(question, otherwise.with_advice(advice))?;
+        confirm_with_yes(&question, otherwise.with_advice(advice))?;
     }
     config::reset_app_data_dir()?;
-    done!("Deleted everything that SLV has kept on this computer");
+    done!("Deleted {what} on this computer");
+    if own.is_some() {
+        note!(
+            "If you have saved your password in the keychain, it is still there, under the name slv."
+        );
+    }
     Ok(())
 }
 

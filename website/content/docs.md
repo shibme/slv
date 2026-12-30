@@ -1841,7 +1841,7 @@ Open the [web interface](#web-interface) for the vaults in this folder and below
 | `slv tui` | Open the [terminal interface](#terminal-interface). Also: `ui`, `interactive`, `menu`, `dashboard` |
 | `slv version` | Show the version, also with `--format json` or `yaml`. Also: `slv --version`, `slv -v` |
 | `slv completion <shell>` | Print the completion script for `bash`, `zsh`, `fish`, `powershell` or `elvish`. With `--no-descriptions`, it suggests names without explanations |
-| `slv system reset` | Delete everything that SLV keeps on this computer: your environment and all profiles. Vaults stay. `--yes` skips the question, unless an environment is registered. Also: `purge`, `prune`, `clean`, `clear`, and `systems` for `system` |
+| `slv system reset` | Delete everything that SLV keeps on this computer: your environment and all profiles. Vaults stay, and so does what is in the [keychain](#files-on-your-computer). `--yes` skips the question, unless an environment is registered. Also: `purge`, `prune`, `clean`, `clear`, and `systems` for `system` |
 
 ### Results and messages
 
