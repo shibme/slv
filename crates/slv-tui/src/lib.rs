@@ -21,6 +21,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
 };
+use slv_core::input;
 use std::io::{IsTerminal, stdout};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -83,6 +84,8 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
                 .stderr(Stdio::inherit())
                 .status();
             let _ = enable_raw_mode();
+            // Everything that was typed until now was for the program.
+            let _ = input::forget_keys();
             let _ = execute!(
                 terminal.backend_mut(),
                 EnterAlternateScreen,
@@ -126,7 +129,11 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
             if app.should_quit || app.pending_command.is_some() {
                 break;
             }
-            ready = event::poll(Duration::ZERO).map_err(|error| error.to_string())?;
+            #[cfg(unix)]
+            let more = event::poll(Duration::ZERO);
+            #[cfg(not(unix))]
+            let more = input::has_more_keys();
+            ready = more.map_err(|error| error.to_string())?;
         }
         if app.should_quit {
             break;

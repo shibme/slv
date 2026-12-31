@@ -469,7 +469,8 @@ def check_stopped_program(base: pathlib.Path, env: dict[str, str]) -> str:
         press(b"\x13", 1.0)
         if b"ready" not in raw:
             return f"the program doesn't start:\n{screen_text(bytes(raw))}"
-        text = press(b"\x03", 1.5)
+        # The program needs a moment to end. Until then, every key is for it, so this Esc doesn't close the message.
+        text = press(b"\x03\x1b", 1.5)
         if b"finished" not in raw or "exit status: 3" not in text:
             return f"the program could not finish its work:\n{text}"
         if proc.poll() is not None:

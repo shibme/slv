@@ -15,7 +15,8 @@ use std::{iter, thread};
 use rustix::io::ioctl_fionread;
 use rustix::process::{Signal, getpid, kill_process};
 use rustix::termios::{
-    InputModes, LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+    InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush,
+    tcgetattr, tcsetattr,
 };
 
 const CTRL_C: u8 = 0x03;
@@ -25,6 +26,12 @@ const CTRL_U: u8 = 0x15;
 const CTRL_W: u8 = 0x17;
 const ESCAPE: u8 = 0x1b;
 const DELETE: u8 = 0x7f;
+
+/// Forgets everything that was typed until now.
+pub fn forget_keys() -> io::Result<()> {
+    tcflush(File::open("/dev/tty")?, QueueSelector::IFlush)?;
+    Ok(())
+}
 
 /// Asks with `prompt`, and returns what was typed or pasted then. Two empty lines end it, and so does
 /// Ctrl+D. `is_rest_of_answer` says if a line only belongs to the question before.

@@ -232,7 +232,11 @@ pub fn get_multi_line_hidden_input(what: &str) -> Result<Vec<u8>, String> {
 #[cfg(unix)]
 pub(crate) use crate::terminal::HiddenQuestions;
 #[cfg(unix)]
+pub use crate::terminal::forget_keys;
+#[cfg(unix)]
 use crate::terminal::{read_answer, read_text as read_hidden_lines};
+#[cfg(not(unix))]
+use crossterm_winapi::{Console, Handle};
 
 /// Windows shows nothing that arrives between two questions, and Ctrl+C always ends SLV there.
 #[cfg(not(unix))]
@@ -296,6 +300,26 @@ fn read_hidden_lines(
     Ok(input)
 }
 
+/// Forgets everything that was typed until now.
+#[cfg(not(unix))]
+pub fn forget_keys() -> io::Result<()> {
+    Console::from(Handle::current_in_handle()?).read_console_input()?;
+    Ok(())
+}
+
+/// Whether somebody has typed more than what was read until now. Shift alone is a key as well for Windows:
+/// `poll` takes it out of the queue and says that nothing is there, even if other keys follow.
+#[cfg(not(unix))]
+pub fn has_more_keys() -> io::Result<bool> {
+    let console = Console::from(Handle::current_in_handle()?);
+    while console.number_of_console_input_events()? > 0 {
+        if crossterm::event::poll(Duration::ZERO)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Asks with `question`, and waits for the key that answers it. `enter` is what Enter means.
 #[cfg(not(unix))]
 fn read_answer(
@@ -327,9 +351,7 @@ fn read_answer(
     };
     enable_raw_mode()?;
     // Nobody could know the question before it was there, so what was typed until now is no answer.
-    while event::poll(Duration::ZERO).unwrap_or(false) {
-        let _ = event::read();
-    }
+    let _ = forget_keys();
     question();
     let answer: io::Result<Option<bool>> = answer();
     let _ = disable_raw_mode();
