@@ -96,6 +96,8 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
                 Ok(s) => Err(format!("exit status: {}", s)),
                 Err(error) => Err(error.to_string()),
             };
+            // Ctrl+C was meant for the program, and there it only arrives as a signal.
+            running.store(true, Ordering::SeqCst);
             app.finish_external_command(result);
         }
         terminal

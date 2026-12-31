@@ -580,9 +580,10 @@ On a terminal, SLV writes characters that could do something there in another wa
 slv vault run -v shop.slv.yaml -- npm start
 ```
 
-The program gets every value of the vault as an environment variable, next to the variables that you already have. When it ends, the secrets are gone, and `slv` ends with the same [exit code](#exit-codes).
+The program gets every value of the vault as an environment variable, next to the variables that you already have. When it ends, the secrets are gone, and the [exit code](#exit-codes) is that of the program.
 
 - SLV keeps its own key and password to itself. The program doesn't get them.
+- The program takes the place of SLV. So it gets `Ctrl+C` and other signals itself, and can finish its work before it ends. Up to version 0.33.0, a signal could end SLV and leave the program running. On Windows, SLV waits for the program instead.
 - `--prefix` puts something in front of every name. With `--prefix TF_VAR_`, Terraform finds the values as its variables.
 - SLV itself prints nothing, so another program can read the output. Up to version 0.32.0, there was a line before and after it.
 - Without a command, SLV starts your shell with the secrets in it. Leave it with `exit`.
@@ -1078,7 +1079,9 @@ Start it with the key or, better, with a binding and the role of the machine:
 docker run -e SLV_ENV_SECRET_BINDING=SLV_ESB_... shop
 ```
 
-SLV waits for your program, but it does not pass on signals such as `SIGTERM`. A container that has to finish its work before it stops should not start this way. In a cluster, the [operator](#kubernetes) avoids the question altogether.
+Your program takes the place of SLV, as if the container had started it directly. So it gets the signal when the container has to stop, and can finish its work. Up to version 0.33.0, SLV doesn't pass this signal on.
+
+In a cluster, your image doesn't need SLV at all, because the [operator](#kubernetes) turns vaults into normal secrets.
 
 For Docker Compose on your own computer, run everything with the secrets, and list the names under `environment` in the compose file:
 
@@ -1899,7 +1902,7 @@ slv vault access grant -v shop.slv.yaml -k "$key"
 | `4` | No access: there is no key, or it doesn't open the vault, or the password is wrong or missing |
 | `141` | The program that reads the output has stopped reading, like `head` after its last line |
 
-`slv vault run` ends with the code of the program. If a signal has ended it, the code is 128 and the number of the signal, as in every shell. If the program doesn't start, SLV uses the same codes as other tools of this kind:
+`slv vault run` ends with the code of the program. If a signal has ended it, your shell shows 128 and the number of the signal, as always. If the program doesn't start, SLV uses the same codes as other tools of this kind:
 
 | Code | Meaning |
 |---|---|

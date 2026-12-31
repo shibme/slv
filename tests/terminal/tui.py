@@ -316,6 +316,50 @@ def check_history(base: pathlib.Path, env: dict[str, str]) -> str:
     return "" if value.strip() == "first-value" else f"the old value isn't back: {value!r}"
 
 
+def check_stopped_program(base: pathlib.Path, env: dict[str, str]) -> str:
+    """Ctrl+C ends a program that somebody has started with the secrets of a vault, but not `slv tui`."""
+    work = base / "program"
+    work.mkdir()
+    public_key, secret_key = new_environment("runner", work, env)
+    vault = ["-v", "app.slv.yaml"]
+    cli(["vault", "new", *vault, "--ecc", "-k", public_key], work, env)
+    cli(["vault", "put", *vault, "-n", "WORD", "--value", "finished"], work, env)
+    (work / "wait.sh").write_text("trap 'sleep 0.3; echo $WORD; exit 3' INT\necho ready\nwhile :; do sleep 0.1; done\n")
+    proc, master, raw = start(work, {**env, "SLV_ENV_SECRET_KEY": secret_key})
+
+    def press(keys: bytes, seconds: float = 0.4) -> str:
+        os.write(master, keys)
+        pump(master, raw, seconds)
+        return screen_text(bytes(raw))
+
+    try:
+        pump(master, raw, 0.8)
+        press(b" ")  # skip splash
+        press(b"1")
+        press(b"\t")
+        press(b"\r")
+        press(b"m")
+        text = press(b"\x1b[F" + 4 * b"\x1b[A" + b"\r")  # the fifth item from the end
+        if "Run with Vault Secrets" not in text:
+            return f"the form for a command is not there:\n{text}"
+        press(b"sh wait.sh")
+        press(b"\x13", 1.0)
+        if b"ready" not in raw:
+            return f"the program doesn't start:\n{screen_text(bytes(raw))}"
+        text = press(b"\x03", 1.5)
+        if b"finished" not in raw or "exit status: 3" not in text:
+            return f"the program could not finish its work:\n{text}"
+        if proc.poll() is not None:
+            return "Ctrl+C has ended `slv tui` along with the program"
+        press(b"\x1b")
+        press(b"\x03")
+        if proc.wait(timeout=3) != 0:
+            return f"TUI exited with {proc.returncode}"
+    finally:
+        stop(proc, master)
+    return ""
+
+
 def start(cwd: pathlib.Path, env: dict[str, str]) -> tuple[subprocess.Popen, int, bytearray]:
     master, slave = pty.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", HEIGHT, WIDTH, 0, 0))
@@ -441,6 +485,7 @@ def main() -> int:
             check_pasted_secret,
             check_question_before_plaintext,
             check_history,
+            check_stopped_program,
             check_root_environment,
         )
         problem = next(filter(None, (check(base, env) for check in checks)), "")

@@ -1879,8 +1879,8 @@ const RUN_FAILED: i32 = 125;
 const CAN_NOT_START: i32 = 126;
 const NO_SUCH_PROGRAM: i32 = 127;
 
-/// Starts a program with the secrets, and returns its exit code. SLV itself says nothing then, so
-/// the output is that of the program alone.
+/// Runs a program with the secrets. SLV itself says nothing then, so the output is that of the program
+/// alone.
 fn run_program(
     vault: Option<String>,
     prefix: Option<String>,
@@ -1926,7 +1926,7 @@ fn run_program(
         );
     }
     show_notices();
-    let status = command.status().map_err(|error| match error.kind() {
+    replace_with(command).map_err(|error| match error.kind() {
         ErrorKind::NotFound => {
             Failure::new(NO_SUCH_PROGRAM, format!("there is no program {program}"))
         }
@@ -1934,17 +1934,21 @@ fn run_program(
             CAN_NOT_START,
             format!("{program} can't be started: {error}"),
         ),
-    })?;
-    Ok(exit_code(status))
+    })
 }
 
-/// The exit code of a command, or what a shell reports if a signal has ended it.
-fn exit_code(status: std::process::ExitStatus) -> i32 {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return 128 + signal;
-    }
-    status.code().unwrap_or(1)
+/// Puts a program in the place of SLV, so this only returns if that fails. Whoever stops a container
+/// or presses Ctrl+C means the program, which may have something to finish. This way, it gets every
+/// signal itself, and its end is what everybody else sees.
+#[cfg(unix)]
+fn replace_with(mut command: std::process::Command) -> std::io::Result<i32> {
+    Err(std::os::unix::process::CommandExt::exec(&mut command))
+}
+
+/// Windows has no way to do that. SLV waits for the program, and returns its exit code.
+#[cfg(not(unix))]
+fn replace_with(mut command: std::process::Command) -> std::io::Result<i32> {
+    Ok(command.status()?.code().unwrap_or(1))
 }
 
 /// Reads one item, which is an error if it doesn't exist, or all of them.

@@ -34,7 +34,7 @@ Only the result goes to the standard output. What SLV has done, hints, warnings 
 - `3`: something that the command names doesn't exist. `slv vault rm` removes nothing then, not even the other names.
 - `4`: there is no key, it doesn't open the vault, or the password is wrong or missing.
 
-`slv vault run` ends with the exit code of the program, or with 125 to 127 if SLV can't start it. Up to version 0.32.0, every problem has the code 1, and `slv vault rm` reports success even if the name doesn't exist.
+`slv vault run` ends with the exit code of the program, or with 125 to 127 if SLV can't start it. The program takes the place of SLV, so whoever stops this process stops the program. Up to version 0.33.0, that can end SLV and leave the program running with the secrets. Up to version 0.32.0, every problem has the code 1, and `slv vault rm` reports success even if the name doesn't exist.
 
 If SLV warns that a vault contains the values of a Kubernetes secret in plain text, tell the user to change these secrets. Everyone who has the file knows them.
 

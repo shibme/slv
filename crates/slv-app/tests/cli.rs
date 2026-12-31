@@ -1365,6 +1365,7 @@ fn credentials_are_not_sent_without_encryption() {
 fn a_command_gets_the_values_and_none_of_the_keys() {
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::ExitStatusExt;
     let items: &[(&str, &[u8])] = &[("A", b"1"), ("BINARY", b"\xff\xfe"), ("tls.crt", b"x\ny")];
     let lab = lab_with_vault("run", items);
     let mut command = lab.command(&[
@@ -1399,13 +1400,13 @@ fn a_command_gets_the_values_and_none_of_the_keys() {
             .any(|part| part == b"SLV_ENV_SECRET_")
     );
 
-    let exit_code = |script: &str| {
+    let end_of = |script: &str| {
         lab.run(&["vault", "run", "-v", "v.slv.yaml", "--", "sh", "-c", script])
             .status
-            .code()
     };
-    assert_eq!(exit_code("exit 7"), Some(7));
-    assert_eq!(exit_code("kill -9 $$"), Some(137));
+    assert_eq!(end_of("exit 7").code(), Some(7));
+    // A shell makes 137 of this.
+    assert_eq!(end_of("kill -9 $$").signal(), Some(9));
     // SLV says nothing about itself, and a shell uses the same codes if a program doesn't start.
     lab.write("no-program", "");
     for (code, program, problem) in [
@@ -1444,6 +1445,28 @@ fn a_command_gets_the_values_and_none_of_the_keys() {
         message.contains("the value of ZERO has a zero byte"),
         "{message}"
     );
+}
+
+/// Whoever stops a container only tells its first process, and that has to be the program: it may have
+/// something to finish.
+#[cfg(unix)]
+#[test]
+fn a_signal_reaches_the_command_itself() {
+    let lab = lab_with_vault("signal", &[("A", b"1")]);
+    let script = "trap 'echo finished $A; exit 3' TERM; echo $$; while :; do sleep 0.1; done";
+    let args = ["vault", "run", "-v", "v.slv.yaml", "--", "sh", "-c", script];
+    let mut command = lab.command(&args);
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    output.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), child.id().to_string());
+    let sent = Command::new("kill").arg(line.trim()).status().unwrap();
+    assert!(sent.success());
+    let mut rest = String::new();
+    output.read_to_string(&mut rest).unwrap();
+    assert_eq!(rest, "finished 1\n");
+    assert_eq!(child.wait().unwrap().code(), Some(3));
 }
 
 /// The public key in the vault is enough for everything that only goes in.

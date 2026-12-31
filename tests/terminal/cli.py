@@ -333,6 +333,15 @@ def check_restore(work: pathlib.Path, env: dict[str, str], secret_key: str) -> N
     restore("y", "new value")
 
 
+def check_stopped_program(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
+    """Whoever presses Ctrl+C means the program. It may have something to finish, and until then, no shell
+    may be there again."""
+    script = "trap 'echo finishing; sleep 0.5; echo finished; exit 3' INT; echo ready; while :; do sleep 0.1; done"
+    program = ["vault", "run", "-v", "pty.slv.yaml", "--", "sh", "-c", script]
+    code, shown = talk(program, [("ready", "\x03")], work, {**env, "SLV_ENV_SECRET_KEY": secret_key})
+    assert code == 3 and shown.endswith("finishing\nfinished\n"), f"{code}: {shown}"
+
+
 def check_without_data_directory(work: pathlib.Path, env: dict[str, str], secret_key: str) -> None:
     """Containers often have a read-only file system. Only what stores something there may fail."""
     a_file = work / "a-file"
@@ -411,6 +420,7 @@ def main() -> int:
         check_answers(work, env, sk)
         check_unanswered_questions(work, env, sk)
         check_pasted_texts(work, env, sk)
+        check_stopped_program(work, env, sk)
         check_without_data_directory(work, env, sk)
         check_restore(work, env, sk)
         check_root_environment(base, env)
