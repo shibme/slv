@@ -531,6 +531,12 @@ impl NewEnvWizard {
     }
 }
 
+/// Ctrl+C ends SLV, wherever somebody is.
+pub fn is_ctrl_c(key: ratatui::crossterm::event::KeyEvent) -> bool {
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)
+}
+
 pub fn parse_yes_no(value: &str, default: bool) -> bool {
     match value.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" | "y" | "1" => true,
@@ -568,6 +574,8 @@ pub struct App {
     pub is_error: bool,
     pub message_at: Option<Instant>,
     pub overlay: Option<Overlay>,
+    /// How many questions and messages there were
+    dialogs: usize,
 
     pub palette: Palette,
     pub motion_enabled: bool,
@@ -661,6 +669,7 @@ impl App {
             is_error: false,
             message_at: None,
             overlay: None,
+            dialogs: 0,
             palette,
             motion_enabled: motion_enabled(),
             pulse_started: Instant::now(),
@@ -751,18 +760,30 @@ impl App {
         self.message_at = Some(Instant::now());
     }
 
+    pub(crate) fn show_dialog(&mut self, dialog: Overlay) {
+        self.dialogs += 1;
+        self.overlay = Some(dialog);
+    }
+
+    /// The question or message in front of everything else. Each one has a number of its own.
+    pub fn dialog_in_front(&self) -> Option<usize> {
+        match self.overlay {
+            None | Some(Overlay::ActionMenu(_) | Overlay::Form(_)) => None,
+            Some(_) => Some(self.dialogs),
+        }
+    }
+
     pub fn show_error(&mut self, message: impl Into<String>) {
-        let message = message.into();
-        self.overlay = Some(Overlay::Error(message));
+        self.show_dialog(Overlay::Error(message.into()));
     }
 
     pub fn show_info(&mut self, message: impl Into<String>) {
-        self.overlay = Some(Overlay::Info(message.into()));
+        self.show_dialog(Overlay::Info(message.into()));
     }
 
     pub fn show_text(&mut self, title: &str, text: impl Into<String>, copyable: bool) {
         self.revealed_at = None;
-        self.overlay = Some(Overlay::Text(TextModal {
+        self.show_dialog(Overlay::Text(TextModal {
             title: title.to_string(),
             text: text.into(),
             concealed: None,
@@ -791,7 +812,7 @@ impl App {
 
     pub fn show_details(&mut self, title: &str, lines: Vec<String>, value: String, secret: bool) {
         self.revealed_at = None;
-        self.overlay = Some(Overlay::Details(DetailsModal {
+        self.show_dialog(Overlay::Details(DetailsModal {
             title: title.to_string(),
             lines,
             value,
@@ -799,11 +820,6 @@ impl App {
             scroll: 0,
             focus_value: true,
         }));
-    }
-
-    /// True while a question waits for a yes or a no.
-    pub fn is_asking(&self) -> bool {
-        matches!(self.overlay, Some(Overlay::Confirm(_)))
     }
 
     pub fn show_confirm(
@@ -815,7 +831,7 @@ impl App {
         danger: bool,
         on_confirm: impl FnOnce(&mut App) + 'static,
     ) {
-        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+        self.show_dialog(Overlay::Confirm(ConfirmModal {
             title: title.to_string(),
             message: message.into(),
             buttons: vec![cancel_label.to_string(), confirm_label.to_string()],
@@ -1627,7 +1643,7 @@ impl App {
 
     fn route_key(&mut self, key: ratatui::crossterm::event::KeyEvent) {
         use ratatui::crossterm::event::{KeyCode, KeyModifiers};
-        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+        if is_ctrl_c(key) {
             self.should_quit = true;
             return;
         }

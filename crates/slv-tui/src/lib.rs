@@ -108,15 +108,19 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
         } else {
             Duration::from_millis(50)
         };
-        let was_asked = app.is_asking();
+        let on_screen = app.dialog_in_front();
         let mut ready = event::poll(timeout).map_err(|error| error.to_string())?;
         while ready {
-            match event::read().map_err(|error| error.to_string())? {
-                // Nobody can answer a question that isn't on the screen yet. What still arrives is
-                // the rest of a pasted text, from a terminal that doesn't mark it.
-                _ if app.is_asking() && !was_asked => {}
-                Event::Key(key) if key.kind == KeyEventKind::Press => app.handle_key(key),
-                Event::Paste(text) => app.paste(&text),
+            let event = event::read().map_err(|error| error.to_string())?;
+            // Nobody can answer a question or close a message that isn't on the screen yet. What still
+            // arrives was typed before that, while SLV was busy, or is the rest of a pasted text, from
+            // a terminal that doesn't mark it. Only Ctrl+C means the same everywhere.
+            let dialog = app.dialog_in_front();
+            let is_early = dialog.is_some() && dialog != on_screen;
+            match event {
+                Event::Key(key) if key.kind != KeyEventKind::Press => {}
+                Event::Key(key) if !is_early || app::is_ctrl_c(key) => app.handle_key(key),
+                Event::Paste(text) if !is_early => app.paste(&text),
                 _ => {}
             }
             if app.should_quit || app.pending_command.is_some() {
@@ -804,6 +808,10 @@ mod tests {
         }
     }
 
+    fn is_asking(app: &App) -> bool {
+        matches!(app.overlay, Some(app::Overlay::Confirm(_)))
+    }
+
     #[test]
     fn a_new_value_is_only_readable_if_somebody_agrees() {
         let (mut app, dir, secret_key) = app_with_secrets("agree");
@@ -820,7 +828,7 @@ mod tests {
         assert!(question.contains("the value of 'login'"), "{question}");
         // Whatever isn't a yes leads back to the form, and nothing is lost.
         for no in [KeyCode::Enter, KeyCode::Esc, KeyCode::Char('n')] {
-            assert!(app.is_asking() && !file().contains("login"), "{no:?}");
+            assert!(is_asking(&app) && !file().contains("login"), "{no:?}");
             press(&mut app, &[no]);
             assert!(matches!(app.overlay, Some(app::Overlay::Form(_))), "{no:?}");
             app.handle_key(ctrl('s'));
@@ -850,7 +858,7 @@ mod tests {
             &[KeyCode::Char('e'), KeyCode::Tab, KeyCode::Char(' ')],
         );
         app.handle_key(ctrl('s'));
-        assert!(app.is_asking() && !file().contains(SECRET));
+        assert!(is_asking(&app) && !file().contains(SECRET));
         press(&mut app, &[KeyCode::Char('y')]);
         assert!(app.overlay.is_none() && file().contains(SECRET));
         let _ = fs::remove_dir_all(&dir);

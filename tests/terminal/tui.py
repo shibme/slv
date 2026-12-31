@@ -23,7 +23,9 @@ import termios
 import threading
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "web")]
+import gitserver  # noqa: E402
 import screen  # noqa: E402
 
 BIN = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/slv").resolve()
@@ -120,6 +122,28 @@ def check_root_environment(base: pathlib.Path, env: dict[str, str]) -> str:
     return "" if readers == 2 else f"{readers} readers instead of 2:\n{content}"
 
 
+def follow(steps: list[tuple[bytes, str]], work: pathlib.Path, env: dict[str, str], ending: bytes = b"\x03") -> str:
+    """Presses keys, and waits every time until this text is there"""
+    proc, master, raw = start(work, env)
+    try:
+        pump(master, raw, 0.8)
+        for keys, expected in [(b" ", "Main Menu"), *steps]:
+            os.write(master, keys)
+            deadline = time.time() + 20
+            while expected not in screen_text(bytes(raw)):
+                if time.time() > deadline:
+                    return f"after {keys[:20]!r}, {expected!r} is missing:\n{screen_text(bytes(raw))}"
+                pump(master, raw, 0.2)
+        os.write(master, ending)
+        deadline = time.time() + 20
+        while proc.poll() is None and time.time() < deadline:
+            # SLV can't end before somebody has read what it still writes. A Mac keeps less of that than Linux.
+            pump(master, raw, 0.05)
+        return "" if proc.poll() == 0 else f"TUI exited with {proc.poll()}"
+    finally:
+        stop(proc, master)
+
+
 def check_rule_of_team(base: pathlib.Path, env: dict[str, str]) -> str:
     """If only the team gets access, nobody else can become a reader of a new vault, or of one that is there."""
     work, site = base / "rule", base / "site-with-rule"
@@ -139,23 +163,7 @@ def check_rule_of_team(base: pathlib.Path, env: dict[str, str]) -> str:
     refusal, unknown = "and only its environments", "No information"
 
     def use(steps: list[tuple[bytes, str]]) -> str:
-        """Presses keys, and waits every time until this text is there"""
-        proc, master, raw = start(work, env)
-        try:
-            pump(master, raw, 0.8)
-            for keys, expected in [(b" ", "Main Menu"), (b"1", "old.slv.yaml"), *steps]:
-                os.write(master, keys)
-                deadline = time.time() + 20
-                while expected not in screen_text(bytes(raw)):
-                    if time.time() > deadline:
-                        return f"after {keys[:20]!r}, {expected!r} is missing:\n{screen_text(bytes(raw))}"
-                    pump(master, raw, 0.2)
-            os.write(master, b"\x03")
-            if proc.wait(timeout=3) != 0:
-                return f"TUI exited with {proc.returncode}"
-        finally:
-            stop(proc, master)
-        return ""
+        return follow([(b"1", "old.slv.yaml"), *steps], work, env)
 
     try:
         name = [(b"a", "New Vault at"), (b"shop", "shop.slv.yaml")]
@@ -173,6 +181,32 @@ def check_rule_of_team(base: pathlib.Path, env: dict[str, str]) -> str:
         return problem or ("" if (work / "shop.slv.yaml").exists() else "there is no vault")
     finally:
         server.shutdown()
+
+
+def use_git(base: pathlib.Path, env: dict[str, str]) -> tuple[http.server.ThreadingHTTPServer, pathlib.Path, dict[str, str]]:
+    """A profile in a Git repository, with the environment of Bob in it"""
+    base.mkdir()
+    bare = gitserver.make_repository(base)
+    server = gitserver.serve(base)
+    env = {**env, "SLV_APP_DATA_DIR": str(base / "app")}
+    address = f"http://127.0.0.1:{server.server_port}/{bare.name}"
+    who = ["--committer-name", "Alice", "--committer-email", "alice@example.com"]
+    cli(["profile", "new", "git", "--name", "team", "--repo", address, *who], base, env)
+    cli(["env", "new", "service", "direct", "--name", "bob", "--add"], base, env)
+    return server, bare, env
+
+
+NO_DIALOG = "(Or enter EDS to parse)"  # A dialog covers that.
+
+
+def check_early_keys(base: pathlib.Path, env: dict[str, str]) -> str:
+    """What somebody types while SLV is busy can't close a message that nobody has seen yet. But it can end SLV."""
+    server, _, env = use_git(base / "early", env)
+    server.shutdown()
+    server.server_close()
+    remove = [(b"3", NO_DIALOG), (b"d", "Are you sure")]
+    problem = follow([*remove, (b"y\r", "Error deleting environment"), (b"\r", NO_DIALOG)], base, env)
+    return problem or follow(remove, base, env, b"y\x03")
 
 
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -463,8 +497,10 @@ def main() -> int:
             "NO_COLOR": "1",
             "SLV_TUI_MOTION": "off",
         }
-        fixture_vault = pathlib.Path(__file__).resolve().parents[1] / "fixtures/vaults/ecc.slv.yaml"
+        fixture_vault = HERE.parent / "fixtures/vaults/ecc.slv.yaml"
         (base / "work" / "ecc.slv.yaml").write_bytes(fixture_vault.read_bytes())
+        # A Mac checks a new program when it starts for the first time, and that takes a while.
+        cli(["--version"], base / "work", env)
         proc, master, raw = start(base / "work", env)
 
         def expect(text: str, label: str) -> bool:
@@ -543,6 +579,7 @@ def main() -> int:
             check_stopped_program,
             check_root_environment,
             check_rule_of_team,
+            check_early_keys,
         )
         problem = next(filter(None, (check(base, env) for check in checks)), "")
         if problem:

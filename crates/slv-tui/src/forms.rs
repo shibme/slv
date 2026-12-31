@@ -107,7 +107,7 @@ impl App {
     fn ask_before_plaintext(&mut self, form: FormModal) {
         let mut again = form.clone();
         again.focus = 2;
-        self.overlay = Some(Overlay::Confirm(ConfirmModal {
+        self.show_dialog(Overlay::Confirm(ConfirmModal {
             title: "Save without encryption?".to_string(),
             message: format!(
                 "Everyone who gets this file could read the value of '{}'.",
