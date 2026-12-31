@@ -22,6 +22,7 @@ SLV is implemented as a single Rust workspace at the repository root.
 - `pages/scripts` — the install scripts, which the website serves.
 - `tests/fixtures` — vaults, keys and profiles of older versions, which have to stay readable.
 - `tests/terminal` — uses `slv` like a person in a terminal: questions, the TUI, and Tab in all shells.
+- `tests/macos` — does the same with `slv` for Mac, but on Linux, see [below](#macos-builds).
 - `tests/web` — uses `slv web` like a person with a browser, and with the terminal next to it.
 - `tests/c-library` — a C program that uses the shared library.
 - `tests/k8s` — the operator and the jobs in a real cluster.
@@ -170,13 +171,17 @@ python3 tests/web/web.py target/debug/slv webkit team     # one browser, one tes
 ## macOS builds
 
 CI builds the macOS artifacts on Linux. `scripts/setup-macos-cross.sh` sets up
-the system's clang, the LLD that ships with Rust, and a pinned Apple SDK. Linux
-cannot run the result, so `scripts/verify-macho.py` checks the binaries instead:
-architecture, oldest supported macOS, linked libraries, code signature, and the
-shared library's exports.
+the system's clang, the LLD that ships with Rust, and a pinned Apple SDK.
+`scripts/verify-macho.py` checks the binaries: architecture, oldest supported
+macOS, linked libraries, code signature, and the shared library's exports.
 
-To test the latest release on a real Mac runner, start the Test Action workflow
-by hand:
+`tests/macos/run.sh` then uses `slv` for Mac in a terminal, also on Linux.
+[Darling](https://www.darlinghq.org) can run programs for macOS there, and has a
+keychain of its own. So this is the only test that saves a password in one.
+
+Darling isn't finished, and there are only untested builds of the last few days.
+So this test never stops a release, and a real Mac has the last word. To test
+the latest release on one, start the Test Action workflow by hand:
 
 ```bash
 gh workflow run test-action.yaml
