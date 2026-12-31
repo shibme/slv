@@ -53,13 +53,17 @@ install_darling() {
   timeout 120 "$darling" shell sw_vers && [ -x "$security" ]
 }
 
+run_test() {
+  python3 -B "$tests/$1" "$slv" 2>&1 | tee "$work/log"
+}
+
 use_slv() {
   "$slv" version &&
-    sudo mv "$security" "$security.away" &&
-    python3 -B "$tests/terminal/cli.py" "$slv" &&
-    python3 -B "$tests/terminal/tui.py" "$slv" &&
-    sudo mv "$security.away" "$security" &&
-    python3 -B "$tests/macos/keychain.py" "$slv"
+    run_test macos/keychain.py &&
+    # The other tests expect that there is no keychain. Darling only notices that when it starts again.
+    "$darling" shutdown && sudo rm "$security" && "$darling" shell true &&
+    run_test terminal/cli.py &&
+    run_test terminal/tui.py
 }
 
 # The checksums come last, so a build that has them is complete.
@@ -84,5 +88,9 @@ if [ -z "$tried" ]; then
   echo "::warning::No build of Darling works at the moment, so nobody has tried SLV for Mac"
   exit 0
 fi
-echo "::error::SLV for Mac has a problem, at least with$tried"
+# Not everybody can read the log, so the end of it is also on the page.
+problem="$(tail -n 20 "$work/log")"
+problem="${problem//%/%25}"
+problem="${problem//$'\r'/%0D}"
+echo "::error::SLV for Mac has a problem, at least with$tried:%0A${problem//$'\n'/%0A}"
 exit 1
