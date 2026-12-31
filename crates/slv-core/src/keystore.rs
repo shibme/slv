@@ -222,6 +222,27 @@ fn map_security_io_error(err: std::io::Error) -> KeyringError {
 }
 
 #[cfg(target_os = "macos")]
+fn map_security_failure(output: &std::process::Output) -> KeyringError {
+    let mut message = String::from_utf8_lossy(&output.stdout).into_owned();
+    message.push_str(&String::from_utf8_lossy(&output.stderr));
+    classify_security_failure(output.status.code(), message.trim().to_string())
+}
+
+/// `security` says in the language of the system what is wrong. But its exit code is always the last byte
+/// of the error code that macOS has for it.
+#[cfg(any(target_os = "macos", test))]
+fn classify_security_failure(exit_code: Option<i32>, message: String) -> KeyringError {
+    match exit_code {
+        Some(44) => KeyringError::NoEntry,
+        // Nobody can be asked, or whoever was asked has said no or canceled it.
+        Some(36 | 51 | 128) => KeyringError::Denied(message),
+        _ if message.contains("could not be found") => KeyringError::NoEntry,
+        _ if looks_like_keyring_denial(&message) => KeyringError::Denied(message),
+        _ => KeyringError::Other(message),
+    }
+}
+
+#[cfg(target_os = "macos")]
 impl KeyringBackend for OsKeyring {
     fn set(&self, store_id: &str, payload: &[u8]) -> Result<(), KeyringError> {
         use base64::Engine;
@@ -259,14 +280,7 @@ impl KeyringBackend for OsKeyring {
         if output.status.success() {
             Ok(())
         } else {
-            let mut message = String::from_utf8_lossy(&output.stdout).into_owned();
-            message.push_str(&String::from_utf8_lossy(&output.stderr));
-            let message = message.trim().to_string();
-            if looks_like_keyring_denial(&message) {
-                Err(KeyringError::Denied(message))
-            } else {
-                Err(KeyringError::Other(message))
-            }
+            Err(map_security_failure(&output))
         }
     }
 
@@ -284,18 +298,9 @@ impl KeyringBackend for OsKeyring {
             .output()
             .map_err(map_security_io_error)?;
         if output.status.success() {
-            return decode_keychain_output(&output.stdout);
-        }
-        let mut message = String::from_utf8_lossy(&output.stdout).into_owned();
-        message.push_str(&String::from_utf8_lossy(&output.stderr));
-        if message.contains("could not be found") {
-            return Err(KeyringError::NoEntry);
-        }
-        let message = message.trim().to_string();
-        if looks_like_keyring_denial(&message) {
-            Err(KeyringError::Denied(message))
+            decode_keychain_output(&output.stdout)
         } else {
-            Err(KeyringError::Other(message))
+            Err(map_security_failure(&output))
         }
     }
 }
@@ -582,6 +587,29 @@ mod tests {
             get_with_backend(&failing, &store_dir, b"absent", true),
             Err(ERR_NOT_FOUND.to_string())
         );
+    }
+
+    #[test]
+    fn the_language_of_macos_makes_no_difference() {
+        let classify = |exit_code, message: &str| {
+            classify_security_failure(Some(exit_code), message.to_string())
+        };
+        for message in [
+            "The specified item could not be found in the keychain.",
+            "Das angegebene Objekt wurde nicht im Schlüsselbund gefunden.",
+            "",
+        ] {
+            assert_eq!(classify(44, message), KeyringError::NoEntry, "{message}");
+        }
+        let german = "Der Vorgang wurde abgebrochen.";
+        for exit_code in [36, 51, 128] {
+            let denied = KeyringError::Denied(german.to_string());
+            assert_eq!(classify(exit_code, german), denied, "{exit_code}");
+        }
+        assert_eq!(classify(1, german), KeyringError::Other(german.to_string()));
+        let english = "User canceled the operation.";
+        let denied = KeyringError::Denied(english.to_string());
+        assert_eq!(classify(1, english), denied);
     }
 
     #[test]
