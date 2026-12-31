@@ -168,6 +168,18 @@ python3 tests/web/web.py target/debug/slv                 # everything, about fi
 python3 tests/web/web.py target/debug/slv webkit team     # one browser, one test
 ```
 
+## Releases
+
+A tag such as `v0.34.0` builds, tests and publishes everything (`release.yaml`). Started by hand, the same workflow
+is a trial that publishes nothing.
+
+The page of a release begins with `docs/releases/v0.34.0.md`, and lists all commits below it. Without this file,
+there is only the list. So write it before the tag, for people who use SLV and don't know its code:
+
+- What is new or works now, the most important thing first, with the command that somebody would type.
+- What may surprise somebody after the update, and what to do then.
+- Everything else belongs into the commits.
+
 ## macOS builds
 
 CI builds the macOS artifacts on Linux. `scripts/setup-macos-cross.sh` sets up

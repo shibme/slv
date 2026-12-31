@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Generate release notes from git history."""
+"""Write the text for the page of a release: what somebody has written about it, and all commits."""
 from __future__ import annotations
 import argparse
+import pathlib
 import re
 import subprocess
 import sys
@@ -18,6 +19,7 @@ def main() -> int:
     parser.add_argument("--repo", default=".")
     parser.add_argument("--from-ref", default=None)
     parser.add_argument("--to-ref", default="HEAD")
+    parser.add_argument("--notes", type=pathlib.Path, help="comes before the list of commits, if this file exists")
     parser.add_argument("--output", default="-")
     args = parser.parse_args()
     from_ref = args.from_ref
@@ -30,6 +32,8 @@ def main() -> int:
     revspec = f"{from_ref}{args.to_ref}" if from_ref else args.to_ref
     log = git_output(args.repo, "log", "--pretty=format:%h%x09%s", revspec)
     lines = ["# Changelog", ""]
+    if args.notes and args.notes.is_file():
+        lines = [args.notes.read_text(encoding="utf-8").strip(), "", "## All changes", ""]
     for line in reversed(log.splitlines()):
         if "\t" not in line:
             continue
@@ -42,7 +46,7 @@ def main() -> int:
     if args.output == "-":
         sys.stdout.write(text)
     else:
-        with open(args.output, "w") as fh:
+        with open(args.output, "w", encoding="utf-8") as fh:
             fh.write(text)
     return 0
 

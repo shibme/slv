@@ -74,15 +74,17 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p target
+          notes="docs/releases/v$VERSION.md"
+          [ -f "$notes" ] || echo "::notice::There is no $notes, so the page only lists the commits"
           if [ "${{ github.event_name }}" = "push" ]; then
             previous="$(git tag --sort=-v:refname | grep -vx "${{ github.ref_name }}" | head -n 1 || true)"
           else
             previous=""
           fi
           if [ -n "$previous" ]; then
-            python3 scripts/generate-changelog.py --repo . --from-ref "${previous}.." --to-ref HEAD --output target/CHANGELOG.md || true
+            python3 scripts/generate-changelog.py --repo . --from-ref "${previous}.." --to-ref HEAD --notes "$notes" --output target/CHANGELOG.md || true
           else
-            python3 scripts/generate-changelog.py --repo . --to-ref HEAD --output target/CHANGELOG.md || true
+            python3 scripts/generate-changelog.py --repo . --to-ref HEAD --notes "$notes" --output target/CHANGELOG.md || true
           fi
       - name: Download all target artifacts
         uses: actions/download-artifact@v8
