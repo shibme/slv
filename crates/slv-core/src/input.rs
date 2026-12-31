@@ -2,6 +2,7 @@
 //!
 //! Questions go to stderr, so that they never end up in a file with the result.
 
+use crate::commons;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -121,11 +122,7 @@ impl PasswordPolicy {
             _ => format!("{needed} {many}"),
         });
         let missing: Vec<_> = missing.collect();
-        let (last, others) = missing.split_last()?;
-        Some(match others {
-            [] => last.clone(),
-            _ => format!("{} and {last}", others.join(", ")),
-        })
+        (!missing.is_empty()).then(|| commons::enumerate(&missing))
     }
 }
 

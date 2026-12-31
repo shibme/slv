@@ -331,7 +331,8 @@ impl Vault {
                     download::server_of(vault_file_or_url)
                 ));
             }
-            let contents = download::get(vault_file_or_url, None).map_err(VaultError::Message)?;
+            let contents = download::get(vault_file_or_url, None)
+                .map_err(|problem| VaultError::Message(problem.to_string()))?;
             if contents.is_empty() {
                 return Err(VaultError::NotFound);
             }

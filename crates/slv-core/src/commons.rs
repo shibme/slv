@@ -260,6 +260,16 @@ pub fn read_yaml_value(path: impl AsRef<Path>) -> Result<Value, String> {
     parse_yaml_value(&bytes)
 }
 
+/// `a`, `a and b` or `a, b and c`
+pub fn enumerate(names: &[impl AsRef<str>]) -> String {
+    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
+    match names.as_slice() {
+        [] => String::new(),
+        [one] => one.to_string(),
+        [others @ .., last] => format!("{} and {last}", others.join(", ")),
+    }
+}
+
 /// An error along with everything that has led to it. Many libraries only tell the reason there.
 pub(crate) fn describe(error: &dyn std::error::Error) -> String {
     let mut text = error.to_string();

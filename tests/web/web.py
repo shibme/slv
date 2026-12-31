@@ -293,7 +293,7 @@ def team(browser: Browser, home: Home) -> None:
     gitserver.make_repository(repositories)
     server = gitserver.serve(repositories)
     address = f"http://127.0.0.1:{server.server_port}/team.git"
-    _, alice = home.new_environment("alice")
+    alice_key, alice = home.new_environment("alice")
     stranger, _ = home.new_environment("stranger")
     with visiting(browser, home, more={"SLV_ENV_SECRET_KEY": alice}) as visit:
         page = visit.page
@@ -445,8 +445,17 @@ def team(browser: Browser, home: Home) -> None:
         visit.submit()
         expect(card).to_have_count(0)
 
-        # From now on, the list only changes with a review.
-        hook = repositories / "team.git" / "hooks" / "update"
+        # From now on, only the team gets access, and its list only changes with a review.
+        bare, clone = repositories / "team.git", home.base / "clone"
+        gitserver.git("clone", "--quiet", str(bare), str(clone), cwd=home.base)
+        (clone / "settings.yaml").write_text("accessOnlyForTeam: block\n")
+        team_list = (clone / "environments.yaml").read_text()
+        entry = f"environments:\n    {alice_key}: {{publicKey: {alice_key}, name: alice, type: user}}\n"
+        (clone / "environments.yaml").write_text(team_list.replace("environments:\n", entry))
+        gitserver.git("add", ".", cwd=clone)
+        gitserver.git("commit", "--quiet", "-m", "Only let the team in", cwd=clone)
+        gitserver.git("push", "--quiet", cwd=clone)
+        hook = bare / "hooks" / "update"
         hook.write_text("#!/bin/sh\necho 'error: Changes must be made through a pull request.' >&2\nexit 1\n")
         hook.chmod(0o755)
         page.locator(".env-card", has_text="prod").click()
@@ -458,6 +467,30 @@ def team(browser: Browser, home: Home) -> None:
         expect(page.locator("dialog")).to_have_count(0)
         expect(page.locator(".env-card", has_text="prod")).to_be_visible()
 
+        visit.go("vaults")
+        page.locator("[data-do=new-vault]").first.click()
+        visit.dialog().locator("[name=name]").fill("plans")
+        chips = visit.dialog().locator(".chip")
+        expect(chips).to_have_text(["alice", "bob"])
+        visit.dialog().locator("[name=reader]").fill(stranger)
+        expect(chips).to_have_count(3)
+        choose(visit, "prod")
+        visit.dialog().locator("button[type=submit]").click()
+        refusal = "is not in the profile team, and only its environments get access"
+        expect(visit.dialog()).to_contain_text(refusal)
+        assert not (home.work / "plans.slv.yaml").exists()
+        chips.nth(2).click()
+        expect(chips).to_have_text(["alice", "bob", "prod"])
+        visit.submit()
+        expect(page.locator(".reader")).to_have_count(3)
+        page.locator("[data-do=vault-grant]").click()
+        visit.dialog().locator("[name=reader]").fill(stranger)
+        expect(visit.dialog().locator(".chip")).to_have_count(1)
+        visit.dialog().locator("button[type=submit]").click()
+        expect(visit.dialog()).to_contain_text(refusal)
+        page.keyboard.press("Escape")
+        expect(page.locator("dialog")).to_have_count(0)
+        expect(page.locator(".reader")).to_have_count(3)
     server.shutdown()
 
 

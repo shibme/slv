@@ -211,7 +211,6 @@ pub struct New {
 }
 
 pub fn create(shared: &Shared, new: New) -> Outcome {
-    let _files = shared.files();
     let (_, file) = folder_and_file(&new.path);
     let path = match is_vault_file_name(file) {
         true => new.path.clone(),
@@ -225,6 +224,8 @@ pub fn create(shared: &Shared, new: New) -> Outcome {
     if readers.is_empty() {
         return Err("Nobody could read this vault. Choose at least one reader.".into());
     }
+    check_new_readers(shared, &[], &readers)?;
+    let _files = shared.files();
     Vault::new(
         text_of(&place)?,
         new.name.trim(),
@@ -315,10 +316,22 @@ pub struct Readers {
     readers: Vec<String>,
 }
 
+/// The team may have a rule about who gets access.
+fn check_new_readers(
+    shared: &Shared,
+    readers: &[PublicKey],
+    named: &[PublicKey],
+) -> Result<(), Failure> {
+    let _profiles = shared.profiles();
+    Ok(slv_core::profiles::check_new_readers(readers, named)?)
+}
+
 /// Whoever gets access, the root environment of the profile gets it too.
 pub fn grant(shared: &Shared, Readers { target, readers }: Readers) -> Outcome {
     let people = People::known(shared);
     let mut keys = keys_of(&readers)?;
+    let vault = read_to_change(shared, &target)?.vault;
+    check_new_readers(shared, &vault.list_accessors()?, &keys)?;
     let root = {
         let _profiles = shared.profiles();
         slv_core::profiles::get_active_root()

@@ -62,6 +62,10 @@ impl App {
         let Some((path, vault, _)) = self.vault.as_mut() else {
             return Err("no vault is open".to_string());
         };
+        if !self.isolated {
+            let readers = vault.list_accessors().map_err(|e| e.to_string())?;
+            profiles::check_new_readers(&readers, &keys[..1]).map_err(|e| e.to_string())?;
+        }
         let path = path.clone();
         let mut added = Vec::new();
         for key in &keys {
@@ -867,6 +871,20 @@ impl App {
             );
             return;
         }
+        let public_keys = form.granted.iter();
+        let public_keys =
+            public_keys.filter_map(|env| PublicKey::from_string(&env.public_key).ok());
+        let public_keys: Vec<_> = public_keys.collect();
+        let readers = match &self.vault {
+            Some((_, vault, _)) if form.editing => vault.list_accessors().unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if !self.isolated
+            && let Err(error) = profiles::check_new_readers(&readers, &public_keys)
+        {
+            self.show_error(error.to_string());
+            return;
+        }
         if form.editing {
             let new_path = form.dir.join(&file_name);
             let old_path = PathBuf::from(&form.path);
@@ -959,12 +977,6 @@ impl App {
         if vault_path.exists() {
             self.show_error(format!("file already exists: {file_name}"));
             return;
-        }
-        let mut public_keys = Vec::new();
-        for env in &form.granted {
-            if let Ok(pk) = PublicKey::from_string(&env.public_key) {
-                public_keys.push(pk);
-            }
         }
         match slv_core::vaults::Vault::new(
             vault_path.to_str().unwrap_or(""),

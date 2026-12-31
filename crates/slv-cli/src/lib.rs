@@ -30,6 +30,7 @@ use slv_core::input;
 use slv_core::notices;
 use slv_core::profiles::{self, Profile, ProfileError};
 use slv_core::session;
+use slv_core::settings::Action;
 use slv_core::vaults::{Vault, VaultError, is_vault_file_name};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -904,14 +905,20 @@ fn find_public_keys(
     }
 }
 
-/// The root environment of the profile gets access along with others.
-fn with_root(mut keys: Vec<PublicKey>) -> Result<Vec<PublicKey>, Failure> {
+/// Everybody who gets access to a vault that these `readers` can open already: whom the user has
+/// named, if the team has nothing against it, and the root environment of the profile along with
+/// them.
+fn new_readers(
+    readers: &[PublicKey],
+    mut named: Vec<PublicKey>,
+) -> Result<Vec<PublicKey>, Failure> {
     let root = profiles::get_active_root()
         .map_err(|error| format!("the root environment can't be read: {error}"))?;
+    profiles::check_new_readers(readers, &named)?;
     if let Some(root) = root {
-        keys.push(root.get_public_key()?);
+        named.push(root.get_public_key()?);
     }
-    Ok(keys)
+    Ok(named)
 }
 
 /// What people call these environments.
@@ -1428,6 +1435,16 @@ fn add_to_profile(profile: Option<Profile>, env: Environment) -> Result<(), Fail
     Ok(())
 }
 
+/// Whoever joins a team, or has just changed its rules, sees which ones apply.
+fn tell_rules(profile: &Profile) -> Result<(), ProfileError> {
+    match profile.get_settings()?.access_only_for_team {
+        Some(Action::Block) => note!("Only its environments get access to vaults."),
+        Some(Action::Warn) => note!("SLV warns if others get access to vaults."),
+        None => {}
+    }
+    Ok(())
+}
+
 fn handle_profile(command: ProfileCommands) -> Result<(), Failure> {
     let explain = |error: ProfileError, name: &str| match error {
         ProfileError::ProfileNotFound if !name.is_empty() => {
@@ -1486,6 +1503,10 @@ fn handle_profile(command: ProfileCommands) -> Result<(), Failure> {
                     note!("Another profile is active. `slv profile activate` changes that.");
                 }
             }
+            // The profile is there, whatever is wrong with its rules.
+            if let Err(error) = tell_rules(&profiles::get(&name)?) {
+                notices::add(error.to_string());
+            }
         }
         ProfileCommands::Activate { name } => {
             profiles::set_active_profile(&name).map_err(|error| explain(error, &name))?;
@@ -1502,6 +1523,7 @@ fn handle_profile(command: ProfileCommands) -> Result<(), Failure> {
             let mut profile = profiles::get_active_profile()?;
             profile.pull()?;
             done!("Updated the profile {}", profile.name());
+            tell_rules(&profile)?;
         }
         ProfileCommands::Delete { name } => {
             profiles::delete(&name).map_err(|error| explain(error, &name))?;
@@ -1541,8 +1563,8 @@ fn handle_vault(vault: Option<String>, command: VaultCommands) -> Result<(), Fai
             ecc,
         } => {
             let pq = bool_flag(quantum_safe) && !ecc;
-            let readers = find_public_keys(&env_pubkey, &env_search, env_self, env_k8s, pq)?;
-            let readers = with_root(readers)?;
+            let named = find_public_keys(&env_pubkey, &env_search, env_self, env_k8s, pq)?;
+            let readers = new_readers(&[], named)?;
             let file = match is_vault_file_name(&vault_file) {
                 true => vault_file,
                 false => format!("{vault_file}.slv.yaml"),
@@ -1733,7 +1755,7 @@ fn handle_vault(vault: Option<String>, command: VaultCommands) -> Result<(), Fai
                 // The root environment gets access along with others, but never loses it along with
                 // them.
                 VaultAccessSub::Grant => {
-                    let named = with_root(named)?;
+                    let named = new_readers(&vault.list_accessors()?, named)?;
                     unlock_vault(&mut vault)?;
                     let mut new = Vec::new();
                     for reader in &named {

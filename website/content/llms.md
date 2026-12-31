@@ -117,6 +117,7 @@ The first one that is set: `SLV_ENV_SECRET_KEY` (starts with `SLV_ESK_`), `SLV_E
 - `older changes are missing`: the repository was cloned without its past. The message names the command that gets it.
 - `there is no active profile`: `-s` needs a profile. Use `-k` with a public key, or let the user create a profile.
 - `no environment of the profile ... fits ...`: run `slv profile sync` and look with `slv env ls`.
+- `... is not in the profile ..., and only its environments get access`: a rule of the team. Don't get around it, and don't add the environment to the profile yourself: only a person can find out whose key it is.
 
 ## Pipelines and Kubernetes
 

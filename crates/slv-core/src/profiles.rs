@@ -5,9 +5,10 @@ use crate::config;
 use crate::crypto::PublicKey;
 use crate::download;
 use crate::environments::{EnvManifest, Environment, EnvironmentError};
-use crate::history;
+use crate::history::{self, Names};
 use crate::keystore;
 use crate::notices;
+use crate::settings::{Action, SETTINGS_FILE_NAMES, Settings};
 use base64::Engine;
 use chrono::{DateTime, Local, Utc};
 use serde_json::{Map, Value};
@@ -35,6 +36,9 @@ const PATIENCE_WITH_HISTORY: Duration = Duration::from_secs(1);
 /// How long SLV waits for another one that works with the same copy of a profile. Somebody may have
 /// stopped that one with Ctrl+Z.
 const PATIENCE_WITH_OTHERS: Duration = Duration::from_secs(30);
+/// How old the list of a team may be when it decides who gets access. Whoever gives access to many
+/// vaults in a row doesn't have to wait for the server every time.
+const NEWEST: Duration = Duration::from_secs(60);
 const CONFIG_HTTP_URL_KEY: &str = "url";
 const CONFIG_HTTP_HEADER_KEY: &str = "auth-header";
 
@@ -68,6 +72,8 @@ pub enum ProfileError {
     RemotePushNotSupported,
     #[error("the server has refused the change: {0}")]
     Refused(String),
+    #[error("{0}, and only its environments get access")]
+    NotInTeam(String),
     #[error(
         "others on the way could read the credentials, because the connection has no encryption. Use https:// instead"
     )]
@@ -245,6 +251,8 @@ struct ProfileConfig {
 static PROFILE_CONFIG_CACHE: Mutex<BTreeMap<String, ProfileConfig>> = Mutex::new(BTreeMap::new());
 static PROFILE_CRYPTO_KEY: Mutex<Option<xipher::SecretKey>> = Mutex::new(None);
 static PROFILE_LOADED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+/// When it wasn't possible to update a profile.
+static PROFILE_FAILURES: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
 static PROFILE_MANAGER_LIST: Mutex<Option<BTreeSet<String>>> = Mutex::new(None);
 
 fn cache_profile_config(config: &ProfileConfig) {
@@ -499,13 +507,21 @@ fn compare_and_write_file(file_path: &Path, data: &[u8]) -> Result<(), String> {
             return Ok(());
         }
     }
-    fs::write(file_path, data).map_err(|e| format!("failed to write environments manifest: {e}"))
+    fs::write(file_path, data).map_err(|e| format!("failed to write file: {e}"))
 }
+
+/// Some servers show one instead of saying that a file doesn't exist, or that they want to know who
+/// asks.
+fn is_web_page(content: &[u8]) -> bool {
+    content.trim_ascii_start().starts_with(b"<")
+}
+
+const WEB_PAGE: &str = "it is a web page, maybe because somebody has to sign in";
 
 /// The answer of a server only replaces the copy of a profile if it can be read.
 fn check_env_manifest(content: &[u8]) -> Result<(), String> {
-    if content.trim_ascii_start().starts_with(b"<") {
-        return Err("it is a web page, maybe because somebody has to sign in".to_string());
+    if is_web_page(content) {
+        return Err(WEB_PAGE.to_string());
     }
     match commons::parse_yaml_value(content)? {
         Value::Object(_) | Value::Null => Ok(()),
@@ -513,7 +529,7 @@ fn check_env_manifest(content: &[u8]) -> Result<(), String> {
     }
 }
 
-fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
+fn http_pull(name: &str, dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
     let url = cfg
         .get(CONFIG_HTTP_URL_KEY)
         .map(|s| s.trim_end_matches('/').to_string())
@@ -550,12 +566,60 @@ fn http_pull(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
         compare_and_write_file(&Path::new(dir).join(&env_manifest_file), &environment_bytes)
             .map_err(|e| format!("failed to write environments manifest: {e}"))?;
     }
+    // Not every team has rules. So a problem with them doesn't stop anybody.
+    if let Err((has_copy, error)) = http_pull_settings(Path::new(dir), &url, credentials) {
+        let file = SETTINGS_FILE_NAMES[0];
+        let so = match has_copy {
+            true => "the rules from before still apply",
+            false => "SLV doesn't know the rules of the team",
+        };
+        notices::add(format!(
+            "the file {file} of the profile {name} can't be updated, so {so}: {error}"
+        ));
+    }
     Ok(())
 }
 
-fn http_setup(dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
+/// Gets the settings of a team, and removes the copy if there are none any more. An error comes with
+/// whether there is still a copy.
+fn http_pull_settings(
+    dir: &Path,
+    url: &str,
+    credentials: Option<(&str, &str)>,
+) -> Result<(), (bool, String)> {
+    let files = SETTINGS_FILE_NAMES.map(|name| (name, dir.join(name)));
+    let has_copy = files.iter().any(|(_, copy)| copy.exists());
+    let mut newest = None;
+    for (name, copy) in &files {
+        match download::get(&format!("{url}/{name}"), credentials) {
+            Ok(content) if content.is_empty() => {}
+            // Without a copy, this only means that there is no such file.
+            Ok(content) if is_web_page(&content) && !has_copy => {}
+            Err(problem) if problem.is_refusal() && !has_copy => {}
+            Ok(content) if is_web_page(&content) => return Err((has_copy, WEB_PAGE.to_string())),
+            Err(problem) => return Err((has_copy, problem.to_string())),
+            Ok(content) => {
+                newest = Some((copy, content));
+                break;
+            }
+        }
+    }
+    for (_, copy) in &files {
+        if copy.exists() && newest.as_ref().is_none_or(|(newest, _)| *newest != copy) {
+            fs::remove_file(copy).map_err(|error| (true, error.to_string()))?;
+        }
+    }
+    match newest {
+        Some((copy, content)) => {
+            compare_and_write_file(copy, &content).map_err(|error| (has_copy, error))
+        }
+        None => Ok(()),
+    }
+}
+
+fn http_setup(name: &str, dir: &str, cfg: &BTreeMap<String, String>) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("failed to create profile data directory: {e}"))?;
-    if let Err(err) = http_pull(dir, cfg) {
+    if let Err(err) = http_pull(name, dir, cfg) {
         let _ = fs::remove_dir_all(dir);
         return Err(err);
     }
@@ -788,10 +852,11 @@ impl Profile {
         Remote::new(&config.remote_type, &config.config).warn_if_exposed(&self.name);
         let result = match config.remote_type.as_str() {
             "http" => {
+                let dir = self.data_dir.to_str().unwrap_or("");
                 if commons::dir_exists(&self.data_dir) {
-                    http_pull(self.data_dir.to_str().unwrap_or(""), &config.config)
+                    http_pull(&self.name, dir, &config.config)
                 } else {
-                    http_setup(self.data_dir.to_str().unwrap_or(""), &config.config)
+                    http_setup(&self.name, dir, &config.config)
                 }
             }
             "git" => {
@@ -873,15 +938,19 @@ impl Profile {
         Ok(())
     }
 
-    /// If the copy can't be updated, for example without a network, the old one has to do.
+    /// If the copy can't be updated, for example without a network, the old one has to do. Then
+    /// nobody waits for the server again right away.
     fn pull_if_older_than(&self, age: Duration) -> Result<(), ProfileError> {
+        let failures = || PROFILE_FAILURES.lock().expect("profile failures lock");
+        let id = self.dir.to_string_lossy().into_owned();
         let has_copy = || commons::dir_exists(&self.data_dir);
         let start = Utc::now();
         let limit = chrono::Duration::from_std(age).unwrap_or(chrono::Duration::MAX);
         let is_new =
             |synced_at| synced_at >= start || start.signed_duration_since(synced_at) < limit;
         let mut config = self.get_config()?;
-        if has_copy() && is_new(config.synced_at) {
+        let has_just_failed = failures().get(&id).is_some_and(|at| at.elapsed() < age);
+        if has_copy() && (is_new(config.synced_at) || has_just_failed) {
             return Ok(());
         }
         let (_lock, has_waited) = self.lock();
@@ -904,6 +973,7 @@ impl Profile {
         };
         match result {
             Err(error) if has_copy => {
+                failures().insert(id, Instant::now());
                 notices::add(format!(
                     "the profile {} can't be updated, so its copy from {} is used: {error}",
                     self.name,
@@ -962,6 +1032,54 @@ impl Profile {
             }
         };
         manifest.map_err(|e| ProfileError::Message(e.to_string()))
+    }
+
+    /// What the team has decided for everybody.
+    pub fn get_settings(&self) -> Result<Settings, ProfileError> {
+        self.pull_on_due()?;
+        self.read_settings()
+    }
+
+    fn read_settings(&self) -> Result<Settings, ProfileError> {
+        let Some(path) = self.find_file(&SETTINGS_FILE_NAMES)? else {
+            return Ok(Settings::default());
+        };
+        let file = path.file_name().unwrap_or_default().to_string_lossy();
+        let place = format!("the file {file} of the profile {}", self.name);
+        let content = fs::read(&path).map_err(|error| error.to_string());
+        let settings = content
+            .and_then(|content| Settings::parse(&content))
+            .map_err(|error| ProfileError::Message(format!("{place} can't be used: {error}")))?;
+        if !settings.unknown.is_empty() {
+            notices::add(format!(
+                "{place} has something in it that this version of SLV doesn't know: {}",
+                commons::enumerate(&settings.unknown)
+            ));
+        }
+        Ok(settings)
+    }
+
+    /// Whom the team doesn't want to get access to a vault, and what has to happen then. One key of an
+    /// environment is enough to know both.
+    fn find_strangers(
+        &self,
+        keys: &[PublicKey],
+    ) -> Result<Option<(Action, Vec<PublicKey>)>, ProfileError> {
+        if self.get_settings()?.access_only_for_team.is_none() {
+            return Ok(None);
+        }
+        // Somebody may have joined or left the team a moment ago.
+        self.pull_if_older_than(NEWEST)?;
+        let Some(action) = self.read_settings()?.access_only_for_team else {
+            return Ok(None);
+        };
+        let manifest = self.read_env_manifest()?;
+        let team = manifest.get_root().into_iter().chain(manifest.list_envs());
+        let team = team.filter_map(|env| env.get_public_key().ok()?.owner());
+        let mut known: BTreeSet<_> = team.collect();
+        let is_stranger = |key: &&PublicKey| key.owner().is_none_or(|owner| known.insert(owner));
+        let strangers: Vec<_> = keys.iter().filter(is_stranger).cloned().collect();
+        Ok((!strangers.is_empty()).then_some((action, strangers)))
     }
 
     pub fn get_root(&self) -> Result<Option<Environment>, ProfileError> {
@@ -1117,7 +1235,11 @@ pub fn new(
     invalidate_profile_cache(&dir, &dir.join(PROFILE_CONFIG_FILE_NAME).to_string_lossy());
     let data_dir = dir.join(PROFILE_DATA_DIR_NAME);
     let setup_result = match remote_type {
-        "http" => http_setup(data_dir.to_str().unwrap_or(""), &remote_config),
+        "http" => http_setup(
+            profile_name,
+            data_dir.to_str().unwrap_or(""),
+            &remote_config,
+        ),
         "git" => crate::git_profile::setup(data_dir.to_str().unwrap_or(""), &remote_config),
         _ => Err("remote setup not implemented".to_string()),
     };
@@ -1220,16 +1342,55 @@ pub fn find_known_envs(keys: &[PublicKey]) -> Vec<Option<Environment>> {
     keys.iter().map(find).collect()
 }
 
-/// The root environment of the active profile, if there are both. If it can't be read, that is an
-/// error, so that nobody goes on as if there was none.
-pub fn get_active_root() -> Result<Option<Environment>, ProfileError> {
+/// The active profile, if there is one. If it can't be read, that is an error, so that nobody goes on
+/// as if there was none.
+fn find_active_profile() -> Result<Option<Profile>, ProfileError> {
     // Without a folder for profiles, as in many containers, none of them can be active.
     if !manager_config_path().is_ok_and(|path| path.is_file()) {
         return Ok(None);
     }
     match get_active_profile() {
         Err(ProfileError::NoActiveProfileSet) => Ok(None),
-        profile => profile?.get_root(),
+        profile => profile.map(Some),
+    }
+}
+
+/// The root environment of the active profile, if there are both.
+pub fn get_active_root() -> Result<Option<Environment>, ProfileError> {
+    match find_active_profile()? {
+        Some(profile) => profile.get_root(),
+        None => Ok(None),
+    }
+}
+
+/// Everything that gives access to a vault has to ask this first, because the team of the active
+/// profile may have a rule for it. Nothing is new for `readers`, who can open the vault already.
+pub fn check_new_readers(readers: &[PublicKey], named: &[PublicKey]) -> Result<(), ProfileError> {
+    let is_new = |key: &&PublicKey| !readers.iter().any(|reader| reader.has_same_owner(key));
+    let new: Vec<_> = named.iter().filter(is_new).cloned().collect();
+    let profile = match new.is_empty() {
+        true => None,
+        false => find_active_profile()?,
+    };
+    let Some(profile) = profile else {
+        return Ok(());
+    };
+    let Some((action, strangers)) = profile.find_strangers(&new)? else {
+        return Ok(());
+    };
+    let names = Names::of(strangers.clone());
+    let names: Vec<_> = strangers.iter().map(|key| names.name_of(key)).collect();
+    let are = if names.len() == 1 { "is" } else { "are" };
+    let names = commons::enumerate(&names);
+    let problem = format!("{names} {are} not in the profile {}", profile.name);
+    match action {
+        Action::Block => Err(ProfileError::NotInTeam(problem)),
+        Action::Warn => {
+            notices::add(format!(
+                "{problem}, although only its environments should get access"
+            ));
+            Ok(())
+        }
     }
 }
 
@@ -1270,36 +1431,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_profile_on_a_web_server_is_one_file() {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        // Whoever asks for another file never gets an answer.
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buffer = [0u8; 2048];
-            let n = stream.read(&mut buffer).unwrap();
-            let request = String::from_utf8_lossy(&buffer[..n]);
-            assert!(request.contains("/environments.yaml"), "{request}");
-            let body = "root:\n    publicKey: test\n    name: root\n    type: user\n";
-            let response = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream.write_all(response.as_bytes()).unwrap();
-        });
-        let temp = tempfile::tempdir().unwrap();
-        let mut cfg = BTreeMap::new();
-        cfg.insert(CONFIG_HTTP_URL_KEY.to_string(), format!("http://{}", addr));
-        http_setup(temp.path().to_str().unwrap(), &cfg).unwrap();
-        server.join().unwrap();
-        let manifest =
-            EnvManifest::get_manifest(temp.path().join("environments.yaml").to_str().unwrap())
-                .unwrap();
-        assert_eq!(manifest.get_root().unwrap().name, "root");
-    }
-
     type Site = Arc<Mutex<BTreeMap<&'static str, (u16, String)>>>;
 
     /// A web server with these files, which can change. Returns its address and the names of all files
@@ -1326,6 +1457,155 @@ mod tests {
             }
         });
         (address, requests)
+    }
+
+    #[test]
+    fn a_web_server_can_have_rules_next_to_the_list() {
+        let list = "root:\n    publicKey: test\n    name: root\n    type: user\n";
+        let site = Site::default();
+        let set = |name, status, text: &str| {
+            let mut site = site.lock().unwrap();
+            site.insert(name, (status, text.to_string()));
+        };
+        set("environments.yaml", 200, list);
+        let (address, requests) = serve(&site);
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().to_str().unwrap();
+        let config = BTreeMap::from([(CONFIG_HTTP_URL_KEY.to_string(), address.clone())]);
+        let update = || http_pull("team", dir, &config).unwrap();
+        let settings = || http_pull_settings(temp.path(), &address, None);
+        let read = |name: &str| fs::read_to_string(temp.path().join(name)).ok();
+
+        // Most servers have no rules, and not all of them say so in the same way.
+        http_setup("team", dir, &config).unwrap();
+        for (status, text) in [(403, "denied"), (401, ""), (200, " <html>Sign in</html>")] {
+            set("settings.yaml", status, text);
+            assert_eq!(settings(), Ok(()), "{status}");
+        }
+        let manifest = EnvManifest::get_manifest(&format!("{dir}/environments.yaml")).unwrap();
+        assert_eq!(manifest.get_root().unwrap().name, "root");
+        assert!(read("settings.yaml").is_none() && read("settings.yml").is_none());
+        set("settings.yaml", 500, "");
+        assert!(!settings().unwrap_err().0);
+
+        set("settings.yaml", 200, "accessOnlyForTeam: block\n");
+        requests.lock().unwrap().clear();
+        update();
+        assert_eq!(
+            *requests.lock().unwrap(),
+            ["environments.yaml", "settings.yaml"]
+        );
+        assert_eq!(read("settings.yaml").unwrap(), "accessOnlyForTeam: block\n");
+        // If something goes wrong later, the rules stay, and the list is up to date.
+        for (status, text) in [(403, ""), (500, ""), (200, "<html>")] {
+            set("settings.yaml", status, text);
+            assert!(settings().unwrap_err().0, "{status}");
+            assert!(read("settings.yaml").is_some());
+        }
+        set("environments.yaml", 200, "environments: {}\n");
+        update();
+        assert_eq!(read("environments.yaml").unwrap(), "environments: {}\n");
+        // With another name, there is never more than one of them.
+        site.lock().unwrap().remove("settings.yaml");
+        set("settings.yml", 200, "accessOnlyForTeam: warn\n");
+        update();
+        assert!(read("settings.yaml").is_none());
+        assert_eq!(read("settings.yml").unwrap(), "accessOnlyForTeam: warn\n");
+        site.lock().unwrap().remove("settings.yml");
+        update();
+        assert!(read("settings.yml").is_none());
+    }
+
+    #[test]
+    fn a_team_can_keep_its_vaults_for_itself() {
+        let new_env = |name: &str| {
+            let (env, mut key) = Environment::new(name, "user", false).unwrap();
+            // The other key of the same environment.
+            (env, key.public_key(true).unwrap())
+        };
+        let [
+            (root, root_key),
+            (bob, bob_key),
+            (carol, carol_key),
+            (eve, eve_key),
+        ] = ["Root", "Bob", "Carol", "Eve"].map(new_env);
+        let list = |envs: &[&Environment]| {
+            let envs = envs.iter().map(|env| (env.public_key.clone(), env));
+            let envs: BTreeMap<_, _> = envs.collect();
+            serde_json::json!({ "root": root, "environments": envs }).to_string()
+        };
+        let site = Site::default();
+        let set = |name, text: &str| {
+            let mut site = site.lock().unwrap();
+            site.insert(name, (200, text.to_string()));
+        };
+        set("environments.yaml", &list(&[&bob]));
+        let (address, requests) = serve(&site);
+        let temp = tempfile::tempdir().unwrap();
+        let profile = Profile {
+            name: "team".to_string(),
+            dir: temp.path().to_path_buf(),
+            data_dir: temp.path().join("data"),
+        };
+        let set_age = |minutes: i64| {
+            let time = Utc::now() - chrono::Duration::minutes(minutes);
+            let config = serde_json::json!({
+                "type": "http",
+                "syncedAt": time.to_rfc3339(),
+                "config": { "url": address },
+            });
+            invalidate_profile_cache(&profile.dir, &profile.config_file());
+            fs::write(profile.config_file(), config.to_string()).unwrap();
+            requests.lock().unwrap().clear();
+        };
+        let asked = || requests.lock().unwrap().len();
+        let find = |keys: &[&PublicKey]| -> Option<(Action, Vec<String>)> {
+            let keys: Vec<_> = keys.iter().copied().cloned().collect();
+            let (action, strangers) = profile.find_strangers(&keys).unwrap()?;
+            Some((action, strangers.iter().map(PublicKey::short).collect()))
+        };
+
+        // Without a rule, everything stays as it was.
+        set_age(0);
+        assert_eq!(find(&[&eve_key]), None);
+        assert_eq!(asked(), 3);
+        set("settings.yaml", "accessOnlyForTeam: warn\n");
+        set_age(90);
+        let strangers = Some((Action::Warn, vec![eve_key.short()]));
+        assert_eq!(find(&[&eve_key, &bob_key, &root_key]), strangers);
+        assert_eq!(find(&[&bob_key, &root_key]), None);
+        assert_eq!(asked(), 2);
+        // Each of them is there with one key, although it has two.
+        let other_key = eve.get_public_key().unwrap();
+        assert_eq!(find(&[&eve_key, &other_key]), strangers);
+
+        // The copy is only ten minutes old, but in the meantime, Carol has joined and Bob has left.
+        set("environments.yaml", &list(&[&carol]));
+        set("settings.yaml", "accessOnlyForTeam: block\n");
+        assert_eq!(find(&[&carol_key]).unwrap().0, Action::Warn);
+        set_age(10);
+        assert_eq!(find(&[&carol_key]), None);
+        assert_eq!(
+            find(&[&bob_key]),
+            Some((Action::Block, vec![bob_key.short()]))
+        );
+        assert_eq!(asked(), 2);
+        // Nobody asks the server again after every failure.
+        site.lock().unwrap().clear();
+        set("environments.yaml", "<html>");
+        set_age(10);
+        assert_eq!(find(&[&carol_key]), None);
+        assert!(find(&[&eve_key]).is_some());
+        assert_eq!(asked(), 1);
+
+        // Nobody should believe in a rule that doesn't work.
+        let file = profile.data_dir.join("settings.yaml");
+        fs::write(file, "accessOnlyForTeam: yes please\n").unwrap();
+        let error = profile.find_strangers(&[carol_key]).err().unwrap();
+        assert_eq!(
+            error.to_string(),
+            "the file settings.yaml of the profile team can't be used: accessOnlyForTeam has to be block or warn"
+        );
     }
 
     #[test]
@@ -1373,7 +1653,7 @@ mod tests {
         // Nobody has to wait forever for one that is gone, or that never worked.
         assert!(!open().lock().1);
         open().pull_if_older_than(Duration::ZERO).unwrap();
-        assert_eq!(requests.lock().unwrap().len(), 1);
+        assert_eq!(requests.lock().unwrap().len(), 3);
     }
 
     #[test]

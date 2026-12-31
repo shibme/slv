@@ -151,6 +151,10 @@ impl From<ProfileError> for Failure {
                 FAILED,
                 "Or add --allow-http if that is no problem in your network.",
             ),
+            ProfileError::NotInTeam(_) => (
+                FAILED,
+                "If you are sure whose key it is, add it to the profile first, with `slv env add`.",
+            ),
             ProfileError::Refused(_) => (
                 FAILED,
                 "Nothing has changed. If your team looks at changes first, make this one in the repository.",

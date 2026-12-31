@@ -650,6 +650,7 @@ Both take the same options as `slv vault new` to name environments, and both nee
 - **To take it away,** SLV creates a new key for the vault, encrypts every value again, and passes the new key on to everyone who is left. The removed environment can't read this version or any later one. It can still read old versions in Git, so [change the secrets as well](#somebody-leaves).
 - An environment has [two public keys](#post-quantum-or-classic). To take away its access, it is enough to name one of them.
 - SLV refuses to remove the last reader.
+- A team can decide that [only its own environments](#give-access-only-to-your-team) get access.
 
 > [!WARNING]
 > Versions 0.26.0 to 0.27.1 also remove the [root environment](#the-root-environment) of your active profile when you take access away from somebody else. Update SLV. If one of these versions has changed a vault, look at its readers with `slv vault -v shop.slv.yaml`, and give the root environment access again if it is missing.
@@ -779,6 +780,30 @@ Older vaults get it the next time you give somebody access to them. It is enough
 slv vault access grant -v shop.slv.yaml --env-self
 ```
 
+### Give access only to your team
+
+Somebody writes in a chat: "Hi, this is Dana, here is my new key." If it isn't Dana, and you give this key access, a stranger can read your secrets. With a rule in the profile, that can't happen by mistake. Put a file `settings.yaml` next to `environments.yaml`:
+
+```yaml
+accessOnlyForTeam: block
+```
+
+From now on, only environments of the profile get access to a vault:
+
+| Value | If the key of somebody else should get access |
+|---|---|
+| `block` | SLV refuses, and the vault stays as it is |
+| `warn` | It gets access, but SLV warns |
+
+Without this file, everybody can get access. `slv profile sync` tells you whether the rule applies.
+
+- **It counts for everybody,** so add yourself, your pipelines and your clusters to the profile as well.
+- **SLV looks at the newest list** before somebody gets access. Whoever has left your team a minute ago isn't on it any more.
+- **Nobody loses access** because of the rule. Whoever can read a vault today can still read it, and also change it.
+
+> [!NOTE]
+> The rule prevents mistakes, but it doesn't stop anybody who wants to get around it. Whoever can read a vault can also copy its values. And it only applies while the profile is active, in versions after 0.34.0.
+
 ### Find environments
 
 ```bash
@@ -821,7 +846,7 @@ If people should read the profile but not the repository, publish its files:
 slv profile new http --name shop-team --url https://example.com/slv
 ```
 
-SLV loads `environments.yaml` (or `.yml`) from that address. Use `--auth-header "Authorization: Bearer <token>"` if the server asks for it. Only this server gets to see the header, also if it leads to another one. Such a profile is read-only. If the file is missing, SLV shows no error and the profile is empty, so check with `slv env ls`.
+SLV loads `environments.yaml` (or `.yml`) from that address, and `settings.yaml` if your team has [a rule](#give-access-only-to-your-team). Use `--auth-header "Authorization: Bearer <token>"` if the server asks for it. Only this server gets to see the header, also if it leads to another one. Such a profile is read-only. If the file is missing, SLV shows no error and the profile is empty, so check with `slv env ls`.
 
 Use `https://`. With `http://`, somebody on the way could put their own key behind a name, and then read the secrets that are meant for it. SLV warns you every time it loads such a profile, and doesn't send the header without `--allow-http`.
 
@@ -1439,6 +1464,7 @@ An environment has one secret key, and a public key of each kind that belongs to
 - Let SLV ask for values, or pipe them in. What you write behind `--value` stays in the history of your shell.
 - Load secrets with `slv vault run` for one command, instead of for a whole shell or job.
 - Look at the readers before you put something important into a vault: `slv vault -v shop.slv.yaml`.
+- In a team, let [only its own environments](#give-access-only-to-your-team) get access.
 
 ### Report a weakness
 
@@ -1828,7 +1854,7 @@ Connect to a profile on a web server.
 |---|---|---|
 | `slv profile list` | List the profiles on this computer. `--format json` or `yaml` also tells where they come from | `ls` |
 | `slv profile activate --name <name>` | Use this profile from now on | `set`, `set-active`, `active`, `current`, `default` |
-| `slv profile sync` | Update the copy of the active profile now | `pull` |
+| `slv profile sync` | Update the copy of the active profile now, and show the rule of your team | `pull` |
 | `slv profile rm --name <name>` | Remove the copy of a profile that is not active | `remove`, `delete`, `del` |
 
 ### slv web
@@ -2026,7 +2052,13 @@ environments:
         type: service
 ```
 
-Post-quantum keys are too long for a normal YAML name. SLV then writes `? SLV_EPK_…` and `: ` on two lines, which is also valid YAML. A file named `settings.yaml` is reserved for later. SLV doesn't use it yet.
+Post-quantum keys are too long for a normal YAML name. SLV then writes `? SLV_EPK_…` and `: ` on two lines, which is also valid YAML.
+
+`settings.yaml` (or `.yml`) has the rules of your team. It is optional, and there is one rule so far:
+
+| Name | Values | Meaning |
+|---|---|---|
+| `accessOnlyForTeam` | `block`, `warn` | [Who gets access to vaults](#give-access-only-to-your-team) |
 
 ### Messages and what to do
 
@@ -2072,6 +2104,8 @@ Every error starts with `error:`, and often there is a line below it that says w
 | `invalid git URL: …` | The address must end with `.git`. |
 | `reference 'refs/heads/…' not found` | The repository is empty. Add a first commit, then create the profile again. |
 | `the profile has a root environment already` | There can only be one. Change it in `environments.yaml`. |
+| `… is not in the profile …, and only its environments get access` | Your team has [a rule](#give-access-only-to-your-team) for that. Ask the person whose key it is, but not in the chat that it came from. If it belongs to your team, add it to the profile first. |
+| `the file settings.yaml of the profile … can't be used: …` | There is a mistake in it, and the end of the message says which one. Until somebody repairs it in the repository, nobody else gets access to a vault. Everything else still works. |
 | `the root environment can't be read: …` | The profile is damaged, so SLV doesn't know who else has to get access. Repair `environments.yaml` in the repository, or activate another profile. |
 | `others on the way could read the credentials …` | The address starts with `http://`. Use `https://`, or add `--allow-http` if that is no problem in your network. |
 | `failed to read environments.yaml from …`, `the server has answered with 403 …` | The server has answered with something else. If it wants you to sign in, pass a header with `--auth-header`. |
@@ -2096,6 +2130,9 @@ Warnings start with `warning:` or, in the terminal interface, with `Please note:
 | `the profile … can't be updated …` | SLV has used its copy, which may be out of date. `slv profile sync` shows if it works again. |
 | `the profile … comes from … without encryption …` | Its address starts with `http://`, so somebody on the way could change it. Create it again with `https://`. |
 | `… never got from this computer to the server …` | You have changed a profile, but nobody else has seen that: the server has refused it, which versions up to 0.34.0 didn't notice, or somebody has stopped SLV too early. Look at the list with `slv env ls`, and make the change again if it is still missing. |
+| `… is not in the profile …, although only its environments should get access` | Your team wants to know about that, see [Give access only to your team](#give-access-only-to-your-team). If it was a mistake, take the access away with `slv vault access rm -k SLV_EPK_...`, and change the secrets. |
+| `the file settings.yaml of the profile … has something in it that this version of SLV doesn't know: …` | Maybe a name is wrong, and then the rule doesn't apply. Or it is a rule for a newer version, so update SLV. |
+| `the file settings.yaml of the profile … can't be updated …` | The web server has sent the list of the environments, but not this file. Look at its permissions there. |
 | `older changes are missing …`, `some versions of the vault are missing …` | The repository was cloned without them. The command in the message gets them. |
 | `whoever has lost access may still know what was restored …` | These environments can't read the vault any more, but could read the old value. Better put in [a new one](#change-a-secret). |
 | `deref can't turn … into what it was before …` | A value would mean something else in quotes, see [Keep secrets out of configuration files](#keep-secrets-out-of-configuration-files). Or the file is YAML, but its name doesn't end with `.yaml` or `.yml`. |

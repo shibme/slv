@@ -385,6 +385,146 @@ fn a_profile_can_be_used_without_its_server() {
     lab.ok(&["vault", "access", "rm", "-v", "v0.slv.yaml", "-k", &bob]);
 }
 
+/// Everything that gives access has to follow the rule of the team, and nothing else may care.
+#[test]
+fn a_team_can_keep_its_vaults_for_itself() {
+    let lab = Lab::new("team-rule");
+    let [root, bob, stranger, other] =
+        ["recovery", "bob", "stranger", "other"].map(|name| lab.new_env(name).0);
+    let [stranger_in_short, other_in_short] = [&stranger, &other].map(|key| short_key(key));
+    let entry = |key: &str, name: &str| format!("{{publicKey: {key}, name: {name}, type: user}}");
+    let list = format!(
+        "root: {}\nenvironments:\n  {bob}: {}\n",
+        entry(&root, "recovery"),
+        entry(&bob, "bob")
+    );
+    let rules = Arc::new(Mutex::new("accessOnlyForTeam: block\n"));
+    let current = rules.clone();
+    let (url, _) = serve(move |path| match path {
+        "/environments.yaml" => (200, String::new(), list.clone()),
+        "/settings.yaml" => (200, String::new(), current.lock().unwrap().to_string()),
+        _ => (404, String::new(), String::new()),
+    });
+    let own = ["-k", &lab.public_key];
+    // Before there is a rule, somebody has got access who isn't in the team.
+    lab.done(&[&["vault", "new", "-v", "old", "-k", &stranger], &own[..]].concat());
+    lab.done(&[
+        "vault",
+        "put",
+        "-v",
+        "old.slv.yaml",
+        "-n",
+        "A",
+        "--value",
+        "b",
+    ]);
+
+    let create = ["profile", "new", "http", "--name", "team", "--url", &url];
+    assert_eq!(
+        lab.done(&[&create[..], &["--sync-interval", "0s"]].concat()),
+        "Added the profile team, which is active now\nOnly its environments get access to vaults.\n"
+    );
+    let advice =
+        "  If you are sure whose key it is, add it to the profile first, with `slv env add`.\n";
+    let refusal = |who: &str| {
+        format!(
+            "error: {who} not in the profile team, and only its environments get access\n{advice}"
+        )
+    };
+    let new = ["vault", "new", "-v", "shop"];
+    assert_eq!(
+        lab.fails(&[&new[..], &["-s", "bob", "-k", &stranger]].concat()),
+        refusal(&format!("{stranger_in_short} is"))
+    );
+    // Nobody is an exception, not even the one who gives access.
+    let own_file = lab.dir.join("app/.self");
+    let own_env = format!("publicKey: {other}\nname: alice\ntype: user\n");
+    fs::write(&own_file, own_env).unwrap();
+    assert_eq!(
+        lab.fails(&[&new[..], &["-s", "bob", "--env-self"]].concat()),
+        refusal("alice is")
+    );
+    fs::remove_file(own_file).unwrap();
+    assert!(!lab.path("shop.slv.yaml").exists());
+    lab.done(&[&new[..], &["-s", "bob"]].concat());
+    let readers = |vault: &str| lab.read(vault).matches("SLV_EWK_").count();
+    assert_eq!(readers("shop.slv.yaml"), 2);
+
+    let before = lab.read("old.slv.yaml");
+    let grant = ["vault", "access", "grant", "-v", "old.slv.yaml"];
+    assert_eq!(
+        lab.fails(&[&grant[..], &["-k", &other]].concat()),
+        refusal(&format!("{other_in_short} is"))
+    );
+    assert_eq!(lab.read("old.slv.yaml"), before);
+    // This changes nothing for the stranger, but the root environment gets access now.
+    assert_eq!(
+        lab.done(&[&grant[..], &["-k", &stranger], &own].concat()),
+        "recovery can read old.slv.yaml now\n"
+    );
+    lab.done(&[&grant[..], &["-s", "bob"]].concat());
+    assert_eq!(readers("old.slv.yaml"), 4);
+    assert_eq!(
+        lab.done(&[
+            "vault",
+            "access",
+            "rm",
+            "-v",
+            "old.slv.yaml",
+            "-k",
+            &stranger
+        ])
+        .lines()
+        .next(),
+        Some(&*format!(
+            "{stranger_in_short} can't read old.slv.yaml any more"
+        ))
+    );
+    assert_eq!(
+        lab.fails(&[&grant[..], &["-k", &stranger, "-k", &other]].concat()),
+        refusal(&format!("{stranger_in_short} and {other_in_short} are"))
+    );
+
+    *rules.lock().unwrap() = "accessOnlyForTeam: warn\n";
+    assert_eq!(
+        lab.done(&["profile", "sync"]),
+        "Updated the profile team\nSLV warns if others get access to vaults.\n"
+    );
+    assert_eq!(
+        lab.done(&[&grant[..], &["-k", &other]].concat()),
+        format!(
+            "{other_in_short} can read old.slv.yaml now\n\
+             warning: {other_in_short} is not in the profile team, although only its environments should get access\n"
+        )
+    );
+
+    // Nobody should believe in a rule that doesn't work.
+    *rules.lock().unwrap() = "accessOnlyforTeam: block\n";
+    assert_eq!(
+        lab.done(&["profile", "sync"]),
+        "Updated the profile team\nwarning: the file settings.yaml of the profile team has something in it \
+         that this version of SLV doesn't know: accessOnlyforTeam\n"
+    );
+    *rules.lock().unwrap() = "accessOnlyForTeam: true\n";
+    let error = "error: the file settings.yaml of the profile team can't be used: accessOnlyForTeam has to be block or warn\n";
+    assert_eq!(
+        lab.fails(&["profile", "sync"]),
+        format!("Updated the profile team\n{error}")
+    );
+    assert_eq!(lab.fails(&[&grant[..], &["-k", &stranger]].concat()), error);
+    let get = ["vault", "get", "-v", "old.slv.yaml", "-n", "A"];
+    assert_eq!(lab.ok(&get), "b\n");
+    let copy = [&create[..3], &["--name", "copy", "--url", &url]].concat();
+    let message = lab.done(&copy);
+    let warning = error.replace("error:", "warning:").replace("team", "copy");
+    assert!(message.starts_with("Added the profile copy\n"), "{message}");
+    assert!(message.ends_with(&warning), "{message}");
+
+    *rules.lock().unwrap() = "";
+    assert_eq!(lab.done(&["profile", "sync"]), "Updated the profile team\n");
+    lab.done(&[&grant[..], &["-k", &stranger]].concat());
+}
+
 #[test]
 fn a_profile_that_is_being_made_is_left_alone() {
     let lab = Lab::new("profile-parallel");

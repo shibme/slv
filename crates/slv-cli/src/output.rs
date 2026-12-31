@@ -121,12 +121,7 @@ pub fn list(names: &[impl AsRef<str>]) -> String {
 
 /// The same without an end. Whoever has to decide about something wants to see all of it.
 pub fn all(names: &[impl AsRef<str>]) -> String {
-    let names: Vec<&str> = names.iter().map(AsRef::as_ref).collect();
-    match names.as_slice() {
-        [] => String::new(),
-        [one] => one.to_string(),
-        [others @ .., last] => format!("{} and {last}", others.join(", ")),
-    }
+    commons::enumerate(names)
 }
 
 /// A point in time, for people.

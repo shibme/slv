@@ -1,30 +1,38 @@
 # Backlog
 
-This feature was begun in the first version of SLV, which was written in Go, and never finished. Its code
-is gone, but not the idea. It can be built in Rust.
+Ideas that somebody has thought about, but not built yet.
 
-The old code is still in the history. `7bdf15a` is the last commit with it, for example:
+## More rules for a team: `settings.yaml` in a profile
+
+**What there is:** `accessOnlyForTeam`, with `block` or `warn`. The names and values are in
+`crates/slv-core/src/settings.rs`, and everything that gives access to a vault asks
+`profiles::check_new_readers` first.
+
+**What could follow,** one after another:
+
+- **`updateIntervalMinutes`:** how old the copy of a profile may get on every computer. The shorter time
+  wins, this one or `--sync-interval`. With `accessOnlyForTeam`, SLV already gets the newest list before
+  somebody gets access. So this is only about the rest, such as `slv env ls`.
+- **A minimum version of SLV:** whoever has an older one is told to update. Versions from before that rule
+  don't know it.
+- **Changes to the list only with a review:** this needs more thought first. A Git server can enforce that
+  itself with a protected branch, and SLV shows its reason if it refuses a change. SLV could make it easier:
+  push the change to a branch of its own, and show the link for the pull request.
+
+**What applies to all of them:**
+
+- Without the file, or without a certain rule in it, everything is allowed. Otherwise, an update of SLV would
+  lock out teams that exist today.
+- The rules prevent mistakes, but they can't stop anybody. Everyone who can write to the repository can also
+  change the file, and older versions of SLV ignore it.
+- Nobody should believe in a rule that doesn't work. So a wrong value is an error, and an unknown name leads
+  to a warning.
+- The file is optional. If it can't be fetched, the environments still have to be updated.
+
+The first version of SLV, which was written in Go, had a file with this name too, but no command ever looked at
+it. Its fields were `allowChanges`, `allowCreateEnv`, `allowCreateGroup`, `allowGroups`, `allowVaultSharing` and
+`syncInterval`:
 
 ```bash
 git show 7bdf15a:internal/core/settings/settings.go
 ```
-
-## Rules for a team: `settings.yaml` in a profile
-
-**The goal:** a team decides in its profile what people may do, for example create environments or share
-vaults.
-
-**What there was:** SLV downloaded `settings.yaml` together with `environments.yaml`, and could read it
-(`internal/core/settings`). No command ever looked at it. The fields were `allowChanges`,
-`allowCreateEnv`, `allowCreateGroup`, `allowGroups`, `allowVaultSharing` and `syncInterval`.
-
-**To decide first:**
-
-- What does each rule allow? There are no groups yet, for example.
-- What applies without the file, or without one of the fields? A missing field meant "not allowed".
-  That would lock out every team that exists today.
-- Do the rules guide or protect? Everyone who can write to the repository can also change the file, and
-  older versions of SLV ignore it. So it can prevent mistakes, but it can't stop anybody.
-- Which one wins, `syncInterval` or `--sync-interval`?
-
-**Watch out:** the file is optional. If it can't be fetched, the environments still have to be updated.

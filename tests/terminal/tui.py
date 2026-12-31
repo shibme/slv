@@ -120,6 +120,61 @@ def check_root_environment(base: pathlib.Path, env: dict[str, str]) -> str:
     return "" if readers == 2 else f"{readers} readers instead of 2:\n{content}"
 
 
+def check_rule_of_team(base: pathlib.Path, env: dict[str, str]) -> str:
+    """If only the team gets access, nobody else can become a reader of a new vault, or of one that is there."""
+    work, site = base / "rule", base / "site-with-rule"
+    work.mkdir()
+    site.mkdir()
+    env = {**env, "SLV_APP_DATA_DIR": str(base / "app-with-rule")}
+    (bob, secret_key), (stranger, _) = (new_environment(name, work, env) for name in ("bob", "stranger"))
+    (site / "environments.yaml").write_text(f"environments:\n  {bob}: {{publicKey: {bob}, name: bob, type: user}}\n")
+    rule = site / "settings.yaml"
+    rule.write_text("accessOnlyForTeam: block\n")
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(QuietHandler, directory=site))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    address = f"http://127.0.0.1:{server.server_port}"
+    cli(["profile", "new", "http", "--name", "team", "--url", address, "--sync-interval", "0s"], work, env)
+    cli(["vault", "new", "-v", "old.slv.yaml", "--ecc", "-s", "bob"], work, env)
+    env = {**env, "SLV_ENV_SECRET_KEY": secret_key}
+    refusal, unknown = "and only its environments", "No information"
+
+    def use(steps: list[tuple[bytes, str]]) -> str:
+        """Presses keys, and waits every time until this text is there"""
+        proc, master, raw = start(work, env)
+        try:
+            pump(master, raw, 0.8)
+            for keys, expected in [(b" ", "Main Menu"), (b"1", "old.slv.yaml"), *steps]:
+                os.write(master, keys)
+                deadline = time.time() + 20
+                while expected not in screen_text(bytes(raw)):
+                    if time.time() > deadline:
+                        return f"after {keys[:20]!r}, {expected!r} is missing:\n{screen_text(bytes(raw))}"
+                    pump(master, raw, 0.2)
+            os.write(master, b"\x03")
+            if proc.wait(timeout=3) != 0:
+                return f"TUI exited with {proc.returncode}"
+        finally:
+            stop(proc, master)
+        return ""
+
+    try:
+        name = [(b"a", "New Vault at"), (b"shop", "shop.slv.yaml")]
+        create = [*name, (b"\t\t" + stranger.encode() + b"\r", unknown)]
+        problem = use([*create, (b"\x13", refusal), (b"\r", "shop.slv.yaml")])
+        if problem or (work / "shop.slv.yaml").exists():
+            return problem or "there is a vault for a stranger"
+        before = (work / "old.slv.yaml").read_text()
+        edit = [(b"\t\r", "[UNLOCKED]"), (b"e", "Edit Vault at")]
+        problem = use([*edit, (b"\t" + stranger.encode() + b"\r", unknown), (b"\x13", refusal)])
+        if problem or (work / "old.slv.yaml").read_text() != before:
+            return problem or "a stranger has got access"
+        rule.write_text("accessOnlyForTeam: warn\n")
+        problem = use([*create, (b"\x13", "Success: "), (b"\r", "Please note: ")])
+        return problem or ("" if (work / "shop.slv.yaml").exists() else "there is no vault")
+    finally:
+        server.shutdown()
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_: object) -> None:
         pass
@@ -487,6 +542,7 @@ def main() -> int:
             check_history,
             check_stopped_program,
             check_root_environment,
+            check_rule_of_team,
         )
         problem = next(filter(None, (check(base, env) for check in checks)), "")
         if problem:

@@ -26,6 +26,7 @@ pub mod keystore;
 pub mod notices;
 pub mod profiles;
 pub mod session;
+pub mod settings;
 #[cfg(unix)]
 pub(crate) mod terminal;
 pub mod vaults;

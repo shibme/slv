@@ -8,12 +8,38 @@ use reqwest::redirect::Policy;
 use reqwest::{StatusCode, Url};
 use std::io::Read;
 use std::time::Duration;
+use thiserror::Error;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 10;
 /// Far more than any of these files has.
 const MAX_SIZE: usize = 64 * 1024 * 1024;
+
+/// Why there is no file, although the server hasn't said that it doesn't exist.
+#[derive(Debug, Error)]
+pub(crate) enum Problem {
+    #[error("the server has answered with {0}")]
+    Status(StatusCode),
+    #[error("{0}")]
+    Other(String),
+}
+
+impl From<String> for Problem {
+    fn from(text: String) -> Self {
+        Self::Other(text)
+    }
+}
+
+impl Problem {
+    /// Some servers, such as those of Amazon S3, also say that about a file that doesn't exist.
+    pub(crate) fn is_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        )
+    }
+}
 
 /// True if nothing protects the connection to an address, so that others on the way can read and
 /// change everything. Nobody is on the way to this machine itself.
@@ -75,7 +101,7 @@ pub(crate) fn new_client(settings: ClientBuilder) -> Result<Client, String> {
 
 /// Reads a file. It is empty if it doesn't exist. `credentials` is the name and the value of a
 /// header, which only the server of this address will see.
-pub(crate) fn get(address: &str, credentials: Option<(&str, &str)>) -> Result<Vec<u8>, String> {
+pub(crate) fn get(address: &str, credentials: Option<(&str, &str)>) -> Result<Vec<u8>, Problem> {
     get_up_to(address, credentials, MAX_SIZE)
 }
 
@@ -83,7 +109,7 @@ fn get_up_to(
     address: &str,
     mut credentials: Option<(&str, &str)>,
     max_size: usize,
-) -> Result<Vec<u8>, String> {
+) -> Result<Vec<u8>, Problem> {
     let settings = Client::builder()
         .user_agent(config::user_agent())
         .connect_timeout(CONNECT_TIMEOUT)
@@ -112,9 +138,8 @@ fn get_up_to(
             let location = String::from_utf8_lossy(location.as_bytes());
             let next = url.join(&location).map_err(|error| error.to_string())?;
             if !matches!(next.scheme(), "http" | "https") {
-                return Err(format!(
-                    "{address} leads to {next}, which is no web address"
-                ));
+                let text = format!("{address} leads to {next}, which is no web address");
+                return Err(text.into());
             }
             if is_exposed(next.as_str()) && !is_exposed(url.as_str()) {
                 notices::add(format!(
@@ -133,7 +158,7 @@ fn get_up_to(
             return Ok(Vec::new());
         }
         if status != StatusCode::OK {
-            return Err(format!("the server has answered with {status}"));
+            return Err(Problem::Status(status));
         }
         let mut content = Vec::new();
         response
@@ -141,11 +166,11 @@ fn get_up_to(
             .read_to_end(&mut content)
             .map_err(|error| format!("failed to read response body: {error}"))?;
         if content.len() > max_size {
-            return Err(format!("{address} is larger than {max_size} bytes"));
+            return Err(format!("{address} is larger than {max_size} bytes").into());
         }
         return Ok(content);
     }
-    Err(format!("{address} leads to one address after another"))
+    Err(format!("{address} leads to one address after another").into())
 }
 
 /// True if both addresses belong to the same server. It may change to an encrypted connection.
@@ -196,23 +221,27 @@ mod tests {
         let (server, requests) = serve(|path| match path {
             "/ok" => page(200, "", "body-ok"),
             "/missing" => page(404, "", "not here"),
+            "/denied" => page(403, "", "ask somebody"),
             "/loop" => page(302, "Location: /loop\r\n", ""),
             "/file" => page(302, "Location: file:///etc/passwd\r\n", ""),
             _ => page(500, "", "boom"),
         });
-        let get = |path: &str| get_up_to(&format!("{server}{path}"), Some(("X-Test", "value")), 7);
+        let get = |path: &str| {
+            let content = get_up_to(&format!("{server}{path}"), Some(("X-Test", "value")), 7);
+            content.map_err(|problem| (problem.is_refusal(), problem.to_string()))
+        };
         assert_eq!(get("/ok").unwrap(), b"body-ok");
         assert_eq!(get("/missing").unwrap(), b"");
+        let answer = |text: &str| format!("the server has answered with {text}");
         assert_eq!(
             get("/error").unwrap_err(),
-            "the server has answered with 500 Internal Server Error"
+            (false, answer("500 Internal Server Error"))
         );
-        assert!(
-            get("/loop")
-                .unwrap_err()
-                .contains("one address after another")
-        );
-        assert!(get("/file").unwrap_err().contains("no web address"));
+        assert_eq!(get("/denied").unwrap_err(), (true, answer("403 Forbidden")));
+        let (_, error) = get("/loop").unwrap_err();
+        assert!(error.contains("one address after another"), "{error}");
+        let (_, error) = get("/file").unwrap_err();
+        assert!(error.contains("no web address"), "{error}");
         let request = &requests.lock().unwrap()[0];
         assert!(request.starts_with("get /ok http/1.1"), "{request}");
         assert!(request.contains("x-test: value"), "{request}");
@@ -220,6 +249,7 @@ mod tests {
         assert!(super::get("not-a-url", None).is_err());
         assert!(super::get(&server, Some(("bad header", "v"))).is_err());
         let refused = super::get("http://127.0.0.1:1/", None).unwrap_err();
+        let refused = refused.to_string();
         assert!(
             refused.starts_with("http://127.0.0.1 can't be reached: "),
             "{refused}"
@@ -235,6 +265,7 @@ mod tests {
         });
         for path in ["/announced", "/not"] {
             let error = get_up_to(&format!("{server}{path}"), None, 7).unwrap_err();
+            let error = error.to_string();
             assert!(error.ends_with("is larger than 7 bytes"), "{error}");
             assert!(get_up_to(&format!("{server}{path}"), None, 8).is_ok());
         }
