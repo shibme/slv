@@ -30,6 +30,8 @@ import keychain  # noqa: E402
 BIN = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/slv").resolve()
 SLV = keychain.command(BIN)
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# It shows what somebody types, waits for the end of a line, and Ctrl+C ends a program.
+NORMAL = termios.ECHO | termios.ICANON | termios.ISIG
 
 
 def talk(
@@ -60,8 +62,10 @@ def talk(
     else:
         os.kill(pid, signal.SIGKILL)
     _, status = os.waitpid(pid, 0)
+    modes = termios.tcgetattr(master)[3]
     os.close(master)
     assert not steps, f"{args}: {steps[0][0]!r} is missing in {shown!r}"
+    assert modes & NORMAL == NORMAL, f"{args}: the terminal is not back to normal after {shown!r}"
     return os.waitstatus_to_exitcode(status), shown
 
 
@@ -215,7 +219,8 @@ def check_passwords(base: pathlib.Path, env: dict[str, str]) -> None:
     right = "Correct-Horse-1"
     steps = [
         (first, "short\r"), (again, ""), (first, right + "\r"), (second, "Correct-Horse-2\r"), (again, ""),
-        (first, right + "\r"), (second, right + "\r"),
+        # Many don't wait for the second question.
+        (first, f"{right}\r{right}\r"),
     ]
     create = ["env", "new", "self", "-n", "alice", "--ecc"]
     code, shown = talk(create, [(first, "\x04")], work, env)
@@ -234,6 +239,12 @@ def check_passwords(base: pathlib.Path, env: dict[str, str]) -> None:
     for wrong in ("wrong", ""):
         code, shown = talk(get, [(question, wrong + "\r"), ("Try again.", ""), (question, right + "\r")], work, env)
         assert code == 0 and shown.endswith("\nmine\n"), f"{wrong!r}: {code}: {shown}"
+    # It takes a while to try a password. Whoever notices a typo is already typing the right one then, and that
+    # must not be visible, either.
+    code, shown = talk(get, [(question, "wrong\r"), ("\n", right + "\r")], work, env)
+    assert code == 0 and shown.endswith(f"\n{question}\nmine\n") and "orse" not in shown, f"{code}: {shown}"
+    code, shown = talk(get, [(question, right + "\r"), ("\n", "\x03")], work, env)
+    assert (code, shown) == (-signal.SIGINT, f"{question}\n"), f"{code}: {shown}"
     code, shown = talk(get, [(question, "\x04")], work, env)
     assert (code, shown) == (1, f"{question}\nerror: nothing was entered\n"), f"{code}: {shown}"
     code, shown = talk(get, [(question, "wrong\r")] * 3, work, env)

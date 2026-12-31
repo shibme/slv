@@ -1,15 +1,16 @@
-//! Reads from the terminal key by key: an answer that takes only one, or a text of several lines that
-//! stays invisible.
+//! Reads from the terminal key by key: an answer that takes only one, or lines that stay invisible.
 //!
-//! The terminal stays hidden from the first line to the last. If it went back to normal after every
-//! line, it would show what arrives in between. macOS would even mix up a long text then: some parts
-//! of it would arrive twice, and others never.
+//! The terminal is hidden before the question is there, and stays that way until the last line. If it
+//! went back to normal after every line, it would show what arrives in between. macOS would even mix
+//! up a long text then: some parts of it would arrive twice, and others never.
 
 use std::cell::Cell;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, Read, Write};
-use std::thread;
+use std::panic::resume_unwind;
 use std::time::Duration;
+use std::{iter, thread};
 
 use rustix::io::ioctl_fionread;
 use rustix::process::{Signal, getpid, kill_process};
@@ -35,7 +36,8 @@ pub(crate) fn read_text(
     prompt: impl FnOnce(),
     is_rest_of_answer: impl Fn(&[u8]) -> bool,
 ) -> io::Result<Vec<u8>> {
-    let terminal = HiddenTerminal::new(OptionalActions::Now)?;
+    let mut terminal = HiddenTerminal::new(OptionalActions::Now)?;
+    terminal.mark_pasted_text();
     prompt();
     let keys = Keys::new((&terminal.file).bytes(), || false);
     let lines = Cell::new(0);
@@ -58,7 +60,8 @@ pub(crate) fn read_answer(
     is_rest_of_answer: impl Fn(&[u8]) -> bool,
 ) -> io::Result<bool> {
     // Nobody could know the question before it was there, so what was typed until now is no answer.
-    let terminal = HiddenTerminal::new(OptionalActions::Flush)?;
+    let mut terminal = HiddenTerminal::new(OptionalActions::Flush)?;
+    terminal.mark_pasted_text();
     question();
     let keys = Keys::new((&terminal.file).bytes(), || terminal.is_silent());
     let answer = find_answer(keys, is_rest_of_answer);
@@ -67,6 +70,66 @@ pub(crate) fn read_answer(
     }
     drop(terminal);
     answer?.ok_or_else(interrupt)
+}
+
+/// Asks for one line after the other. Nothing that somebody types is visible until this is dropped, also
+/// while SLV is busy between two questions.
+pub(crate) struct HiddenQuestions {
+    terminal: HiddenTerminal,
+    /// What was typed while SLV was busy
+    early: VecDeque<u8>,
+}
+
+impl HiddenQuestions {
+    pub(crate) fn begin() -> io::Result<Self> {
+        Ok(Self {
+            terminal: HiddenTerminal::new(OptionalActions::Now)?,
+            early: VecDeque::new(),
+        })
+    }
+
+    /// Asks with `prompt`, and returns the line that was typed then.
+    #[expect(
+        clippy::unbuffered_bytes,
+        reason = "what somebody types after the line is for the next question"
+    )]
+    pub(crate) fn ask(
+        &mut self,
+        prompt: impl FnOnce(),
+        is_rest_of_answer: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Vec<u8>> {
+        prompt();
+        let mut later = (&self.terminal.file).bytes();
+        let early = &mut self.early;
+        let bytes = iter::from_fn(|| early.pop_front().map(Ok).or_else(|| later.next()));
+        let line = one_line(Keys::new(bytes, || false), is_rest_of_answer);
+        let _ = (&self.terminal.file).write_all(b"\n");
+        line?.ok_or_else(|| self.interrupt())
+    }
+
+    /// Does something that takes a while. Nobody has to wait for it: what is typed in the meantime is for
+    /// the next question, and Ctrl+C ends SLV at once.
+    pub(crate) fn meanwhile<T: Send>(&mut self, work: impl FnOnce() -> T + Send) -> io::Result<T> {
+        thread::scope(|scope| {
+            let work = scope.spawn(work);
+            loop {
+                let is_finished = work.is_finished();
+                self.early.extend(self.terminal.typed());
+                if self.early.contains(&CTRL_C) {
+                    return Err(self.interrupt());
+                }
+                if is_finished {
+                    return Ok(work.join().unwrap_or_else(|panic| resume_unwind(panic)));
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        })
+    }
+
+    fn interrupt(&self) -> io::Error {
+        self.terminal.show_again();
+        interrupt()
+    }
 }
 
 /// Ends SLV like Ctrl+C does. So the terminal has to be back to normal before.
@@ -81,6 +144,7 @@ struct HiddenTerminal {
     before: Termios,
     /// Knows more than plain text.
     is_modern: bool,
+    marks_pasted_text: bool,
 }
 
 impl HiddenTerminal {
@@ -95,19 +159,26 @@ impl HiddenTerminal {
         modes.special_codes[SpecialCodeIndex::VMIN] = 1;
         modes.special_codes[SpecialCodeIndex::VTIME] = 0;
         tcsetattr(&file, when, &modes)?;
-        let mut terminal = Self {
+        Ok(Self {
             file,
             before,
             is_modern: std::env::var_os("TERM").is_some_and(|term| term != "dumb"),
-        };
-        terminal.mark_pasted_text(b"\x1b[?2004h");
-        Ok(terminal)
+            marks_pasted_text: false,
+        })
     }
 
-    fn mark_pasted_text(&mut self, switch: &[u8]) {
+    fn mark_pasted_text(&mut self) {
         if self.is_modern {
-            let _ = self.file.write_all(switch);
+            let _ = self.file.write_all(b"\x1b[?2004h");
+            self.marks_pasted_text = true;
         }
+    }
+
+    fn show_again(&self) {
+        if self.marks_pasted_text {
+            let _ = (&self.file).write_all(b"\x1b[?2004l");
+        }
+        let _ = tcsetattr(&self.file, OptionalActions::Now, &self.before);
     }
 
     /// Whatever comes next belongs right below the question, and not below the lines that Enter has
@@ -123,12 +194,22 @@ impl HiddenTerminal {
         thread::sleep(Duration::from_millis(30));
         ioctl_fionread(&self.file).is_ok_and(|waiting| waiting == 0)
     }
+
+    /// What was typed until now, without waiting for more.
+    fn typed(&self) -> Vec<u8> {
+        let mut bytes = vec![0; ioctl_fionread(&self.file).map_or(0, |waiting| waiting as usize)];
+        let length = match bytes.is_empty() {
+            true => 0,
+            false => (&self.file).read(&mut bytes).unwrap_or(0),
+        };
+        bytes.truncate(length);
+        bytes
+    }
 }
 
 impl Drop for HiddenTerminal {
     fn drop(&mut self) {
-        self.mark_pasted_text(b"\x1b[?2004l");
-        let _ = tcsetattr(&self.file, OptionalActions::Now, &self.before);
+        self.show_again();
     }
 }
 
@@ -238,24 +319,49 @@ fn put_together(
             }
             b'\t' => text.push(byte),
             _ if is_pasted && byte.is_ascii_control() => {}
-            CTRL_H | DELETE => {
-                // A character can have several bytes. All but the first begin with the bits 10.
-                while text.len() > line_start
-                    && text
-                        .pop()
-                        .is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000)
-                {}
-            }
-            CTRL_U => text.truncate(line_start),
-            CTRL_W => {
-                let words = text[line_start..].trim_ascii_end();
-                let last = words.iter().rposition(u8::is_ascii_whitespace);
-                text.truncate(line_start + last.map_or(0, |space| space + 1));
-            }
             CTRL_D if text.is_empty() => break,
             CTRL_D => return Ok(Some(without_empty_lines(text))),
-            _ if byte.is_ascii_control() => {}
-            _ => text.push(byte),
+            _ => change_line(&mut text, line_start, byte),
+        }
+    }
+    Err(io::ErrorKind::UnexpectedEof.into())
+}
+
+/// What a key does to the last line, which begins at `start`.
+fn change_line(text: &mut Vec<u8>, start: usize, byte: u8) {
+    match byte {
+        CTRL_H | DELETE => {
+            // A character can have several bytes. All but the first begin with the bits 10.
+            while text.len() > start
+                && text
+                    .pop()
+                    .is_some_and(|byte| byte & 0b1100_0000 == 0b1000_0000)
+            {}
+        }
+        CTRL_U => text.truncate(start),
+        CTRL_W => {
+            let words = text[start..].trim_ascii_end();
+            let last = words.iter().rposition(u8::is_ascii_whitespace);
+            text.truncate(start + last.map_or(0, |space| space + 1));
+        }
+        _ if byte.is_ascii_control() => {}
+        _ => text.push(byte),
+    }
+}
+
+/// Makes a line of all keys until Enter, or nothing if one of them is Ctrl+C.
+fn one_line(
+    keys: impl Iterator<Item = io::Result<Key>>,
+    is_rest_of_answer: impl Fn(&[u8]) -> bool,
+) -> io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    for key in keys {
+        match key?.byte {
+            CTRL_C => return Ok(None),
+            CTRL_D if line.is_empty() => break,
+            b'\r' | b'\n' if is_rest_of_answer(&line) => line.clear(),
+            b'\r' | b'\n' => return Ok(Some(line)),
+            byte => change_line(&mut line, 0, byte),
         }
     }
     Err(io::ErrorKind::UnexpectedEof.into())
@@ -406,6 +512,45 @@ mod tests {
             let found = put_together(keys(typed), is_rest, || {}).unwrap().unwrap();
             assert_eq!(String::from_utf8(found).unwrap(), text, "{typed:?}");
         }
+    }
+
+    #[test]
+    fn enter_ends_a_line() {
+        let line = |typed: &str| {
+            let line = one_line(keys(typed), |_| false)?;
+            Ok::<_, io::Error>(line.map(|line| String::from_utf8(line).unwrap()))
+        };
+        for (typed, text) in [
+            ("abc\r", "abc"),
+            ("abc\nnext", "abc"),
+            ("\r", ""),
+            (" a b \r", " a b "),
+            ("wrong\x15aüX\x7f\x7fb\r", "ab"),
+            ("\x7f\x7fab\r", "ab"),
+            ("one two\x17three\r", "one three"),
+            (
+                "a\x1b[Db\x1bOCc\x1b[1;5Dd\x1b[3~e\x1bxf\x01g\t\r",
+                "abcdefg",
+            ),
+            // A terminal can also mark what was pasted if nobody has told it to.
+            ("\x1b[200~abc\x1b[201~\r", "abc"),
+            // Ctrl+D is only an answer if there is nothing else.
+            ("abc\x04d\r", "abcd"),
+        ] {
+            assert_eq!(line(typed).unwrap().unwrap(), text, "{typed:?}");
+        }
+        for typed in ["\x03", "abc\x03", "abc\x1b[\x03"] {
+            assert_eq!(line(typed).unwrap(), None, "{typed:?}");
+        }
+        for typed in ["\x04", "", "abc", "abc\x15\x04"] {
+            let error = line(typed).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof, "{typed:?}");
+        }
+        // Only the first line can still belong to another answer.
+        let is_first = Cell::new(true);
+        let is_rest = |line: &[u8]| matches!(line, b"" | b"es") && is_first.replace(false);
+        let line = one_line(keys("es\res\r"), is_rest).unwrap().unwrap();
+        assert_eq!(line, b"es");
     }
 
     #[test]

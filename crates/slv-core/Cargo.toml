@@ -24,7 +24,6 @@ granit-parser = { version = "2.2", default-features = false, features = ["std", 
 git2 = { version = "0.22", default-features = false, features = ["https", "ssh", "vendored-libgit2", "vendored-openssl"] }
 regex = { workspace = true }
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls"] }
-rpassword = "8"
 pem = "4"
 rsa = { version = "0.10", features = ["pkcs1v15"] }
 serde = { version = "1", features = ["derive"] }
@@ -47,6 +46,7 @@ rustix = { version = "1", features = ["process", "termios"] }
 # Also part of ratatui.
 crossterm = "0.29"
 keyring-core = "1"
+rpassword = "8"
 windows-native-keyring-store = { version = "1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]

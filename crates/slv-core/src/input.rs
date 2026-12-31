@@ -176,24 +176,50 @@ fn show(text: &str) {
     let _ = out.write_all(text.as_bytes()).and_then(|()| out.flush());
 }
 
+/// Asks for texts that stay invisible, one after the other.
+pub(crate) enum HiddenInput {
+    Asker(Arc<dyn Asker>),
+    Terminal(HiddenQuestions),
+}
+
+impl HiddenInput {
+    /// From now on, the terminal shows nothing of what somebody types, until this is dropped.
+    pub(crate) fn begin() -> Result<Self, String> {
+        match asker() {
+            Some(asker) => Ok(Self::Asker(asker)),
+            None => HiddenQuestions::begin()
+                .map(Self::Terminal)
+                .map_err(|error| explain(&error)),
+        }
+    }
+
+    pub(crate) fn ask(&mut self, prompt: &str) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Asker(asker) => asker
+                .hidden(prompt.trim_end().trim_end_matches(':'))
+                .ok_or_else(|| NO_ANSWER.to_string()),
+            Self::Terminal(questions) => questions
+                .ask(|| show(prompt), is_rest_of_answer)
+                .map(|line| String::from_utf8_lossy(&line).into_owned().into_bytes())
+                .map_err(|error| explain(&error)),
+        }
+    }
+
+    /// Does something that takes a while before the next question.
+    pub(crate) fn meanwhile<T: Send>(
+        &mut self,
+        work: impl FnOnce() -> T + Send,
+    ) -> Result<T, String> {
+        match self {
+            Self::Asker(_) => Ok(work()),
+            Self::Terminal(questions) => questions.meanwhile(work).map_err(|error| explain(&error)),
+        }
+    }
+}
+
 /// Asks for a text that stays invisible.
 pub fn get_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
-    if let Some(asker) = asker() {
-        let answer = asker.hidden(prompt.trim_end().trim_end_matches(':'));
-        return answer.ok_or_else(|| NO_ANSWER.to_string());
-    }
-    show(prompt);
-    loop {
-        // This also ends the line of the question, but not after Ctrl+D.
-        let text = rpassword::read_password().map_err(|error| {
-            show("\n");
-            explain(&error)
-        })?;
-        if !is_rest_of_answer(text.as_bytes()) {
-            return Ok(text.into_bytes());
-        }
-        show(prompt);
-    }
+    HiddenInput::begin()?.ask(prompt)
 }
 
 /// Asks for a text of several lines that stays invisible. Two empty lines end it.
@@ -207,9 +233,41 @@ pub fn get_multi_line_hidden_input(what: &str) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(unix)]
+pub(crate) use crate::terminal::HiddenQuestions;
+#[cfg(unix)]
 use crate::terminal::{read_answer, read_text as read_hidden_lines};
 
-/// Windows shows nothing that arrives between two lines, so they can come one by one.
+/// Windows shows nothing that arrives between two questions, and Ctrl+C always ends SLV there.
+#[cfg(not(unix))]
+pub(crate) struct HiddenQuestions;
+
+#[cfg(not(unix))]
+impl HiddenQuestions {
+    fn begin() -> io::Result<Self> {
+        Ok(Self)
+    }
+
+    fn ask(
+        &mut self,
+        prompt: impl Fn(),
+        is_rest_of_answer: impl Fn(&[u8]) -> bool,
+    ) -> io::Result<Vec<u8>> {
+        loop {
+            prompt();
+            // This also ends the line of the question, but not after Ctrl+D.
+            let line = rpassword::read_password().inspect_err(|_| show("\n"))?;
+            if !is_rest_of_answer(line.as_bytes()) {
+                return Ok(line.into_bytes());
+            }
+        }
+    }
+
+    fn meanwhile<T>(&mut self, work: impl FnOnce() -> T) -> io::Result<T> {
+        Ok(work())
+    }
+}
+
+/// Windows also shows nothing that arrives between two lines, so they can come one by one.
 #[cfg(not(unix))]
 fn read_hidden_lines(
     prompt: impl FnOnce(),
@@ -361,15 +419,17 @@ pub fn new_password_from_user(policy: Option<&PasswordPolicy>) -> Result<Vec<u8>
     if let Some(policy) = policy {
         show(&format!("Your password needs {}.\n", policy.rules()));
     }
+    // Many type it twice without waiting for the second question.
+    let mut input = HiddenInput::begin()?;
     loop {
-        let password = get_hidden_input("New password: ")?;
+        let password = input.ask("New password: ")?;
         if let Some(policy) = policy
             && let Err(problem) = policy.validate(&String::from_utf8_lossy(&password))
         {
             show(&format!("Try again: {problem}.\n"));
             continue;
         }
-        if password == get_hidden_input("The same again: ")? {
+        if password == input.ask("The same again: ")? {
             return Ok(password);
         }
         show("Try again: the two were not the same.\n");

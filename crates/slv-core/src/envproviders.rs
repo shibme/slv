@@ -344,10 +344,13 @@ fn unbind_with_password_ref(
 fn ask_until_open(sealed: &[u8]) -> Result<(Vec<u8>, Vec<u8>), ProviderError> {
     const ATTEMPTS: usize = 3;
     let mut attempt = 1;
+    let mut input = input::HiddenInput::begin().map_err(ProviderError::Message)?;
     loop {
-        let password = input::get_hidden_input("Password of your environment: ");
+        let password = input.ask("Password of your environment: ");
         let password = password.map_err(ProviderError::Message)?;
-        match open_sealed_key(sealed, &password) {
+        // It takes time to try a password. Whoever has noticed a typo is already typing the right one.
+        let opened = input.meanwhile(|| open_sealed_key(sealed, &password));
+        match opened.map_err(ProviderError::Message)? {
             Ok(secret_key_bytes) => return Ok((password, secret_key_bytes)),
             Err(ProviderError::InvalidPassword)
                 if attempt < ATTEMPTS && input::asks_in_terminal() =>
