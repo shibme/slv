@@ -760,6 +760,8 @@ slv vault new -v shop.slv.yaml -s alice -s ci
 > [!NOTE]
 > `slv env new self --add` adds your new environment to the profile in one step. Your secret binding stays out of it, so save it yourself.
 
+If the branch is protected, the server refuses the change, and SLV shows you its reason. Then edit [`environments.yaml`](#the-files-of-a-profile) in a branch of your own and open a pull request.
+
 ### The root environment
 
 The root environment is your spare key. SLV gives it access to every vault that you create, and every time you give someone else access, while the profile is active. If everybody loses their keys, the root environment can still open the vaults. In the terminal interface, you see it in the list of readers, where you can also take it off.
@@ -1966,6 +1968,7 @@ The operator also has the options `--leader-elect`, `--metrics-bind-address` (`:
 | `profiles/.profiles.yaml` | Which profile is active |
 | `profiles/.setup.lock` | Always empty. It keeps two commands apart that create a profile at the same time |
 | `profiles/<name>/.profile.yaml` | Where the profile comes from. Tokens and keys are encrypted |
+| `profiles/<name>/.update.lock` | Always empty. It keeps two commands apart that update or change the profile at the same time |
 | `profiles/<name>/data/` | The copy of the profile |
 | `keystore/` | Replaces the keychain if there is none |
 | `tui-recent.json` | Vaults that you opened last in the terminal interface |
@@ -2064,6 +2067,7 @@ Every error starts with `error:`, and often there is a line below it that says w
 | `the value of … has a zero byte in it …` | No environment variable can have that. Store it as Base64, or in a vault of its own. |
 | `there is no active profile` (`active profile not set`) | Create a profile, or choose one with `slv profile activate`. |
 | `the profile … can only be read` | It is on a web server, or somebody has added it with `--read-only`. |
+| `the server has refused the change: …` | Maybe the branch is protected and needs a review. The end of the message is what the server says. Up to version 0.34.0, SLV said that the change was made, although nobody else had it. |
 | `the active profile can't be removed` | Activate another profile first. |
 | `invalid git URL: …` | The address must end with `.git`. |
 | `reference 'refs/heads/…' not found` | The repository is empty. Add a first commit, then create the profile again. |
@@ -2091,6 +2095,7 @@ Warnings start with `warning:` or, in the terminal interface, with `Please note:
 | `… contains the values of a Kubernetes secret in plain text …` | The file came from a secret in a cluster, with a copy of all values in an annotation. [Change these secrets](#turn-a-secret-into-a-vault). |
 | `the profile … can't be updated …` | SLV has used its copy, which may be out of date. `slv profile sync` shows if it works again. |
 | `the profile … comes from … without encryption …` | Its address starts with `http://`, so somebody on the way could change it. Create it again with `https://`. |
+| `… never got from this computer to the server …` | You have changed a profile, but nobody else has seen that: the server has refused it, which versions up to 0.34.0 didn't notice, or somebody has stopped SLV too early. Look at the list with `slv env ls`, and make the change again if it is still missing. |
 | `older changes are missing …`, `some versions of the vault are missing …` | The repository was cloned without them. The command in the message gets them. |
 | `whoever has lost access may still know what was restored …` | These environments can't read the vault any more, but could read the old value. Better put in [a new one](#change-a-secret). |
 | `deref can't turn … into what it was before …` | A value would mean something else in quotes, see [Keep secrets out of configuration files](#keep-secrets-out-of-configuration-files). Or the file is YAML, but its name doesn't end with `.yaml` or `.yml`. |

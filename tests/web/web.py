@@ -444,6 +444,20 @@ def team(browser: Browser, home: Home) -> None:
         visit.dialog().locator("[data-do=remove-environment]").click()
         visit.submit()
         expect(card).to_have_count(0)
+
+        # From now on, the list only changes with a review.
+        hook = repositories / "team.git" / "hooks" / "update"
+        hook.write_text("#!/bin/sh\necho 'error: Changes must be made through a pull request.' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        page.locator(".env-card", has_text="prod").click()
+        visit.dialog().locator("[data-do=remove-environment]").click()
+        visit.dialog().locator("button[type=submit]").click()
+        expect(visit.dialog()).to_contain_text("The server has refused the change: ")
+        expect(visit.dialog()).to_contain_text("Changes must be made through a pull request.")
+        page.keyboard.press("Escape")
+        expect(page.locator("dialog")).to_have_count(0)
+        expect(page.locator(".env-card", has_text="prod")).to_be_visible()
+
     server.shutdown()
 
 

@@ -151,6 +151,10 @@ impl From<ProfileError> for Failure {
                 FAILED,
                 "Or add --allow-http if that is no problem in your network.",
             ),
+            ProfileError::Refused(_) => (
+                FAILED,
+                "Nothing has changed. If your team looks at changes first, make this one in the repository.",
+            ),
             _ => (FAILED, ""),
         };
         Self::new(code, error.to_string()).with_advice(advice)

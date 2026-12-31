@@ -1,9 +1,10 @@
 //! Profiles in a Git repository, with libgit2. The Rust library `gix` can't push yet.
 
 use crate::commons;
+use crate::profiles::ProfileError;
 use git2::{
-    Cred, CredentialType, FetchOptions, IndexAddOption, PushOptions, RemoteCallbacks, Repository,
-    Signature, build::CheckoutBuilder,
+    Commit, Cred, CredentialType, FetchOptions, IndexAddOption, PushOptions, RemoteCallbacks,
+    Repository, ResetType, Signature,
 };
 use regex::Regex;
 use std::collections::BTreeMap;
@@ -13,6 +14,8 @@ use std::sync::Once;
 const CONNECT_TIMEOUT_MS: i32 = 10_000;
 /// How long a server may say nothing at all.
 const SERVER_TIMEOUT_MS: i32 = 60_000;
+/// More than any server has to say about a refusal.
+const MAX_EXPLANATION: usize = 500;
 
 const GIT_URL_REGEX_PATTERN: &str = r"(?i)^(?:(https?|git|ssh)://[A-Za-z0-9_.@\-~:/]+\.git|git@[A-Za-z0-9_.\-]+:[A-Za-z0-9_./~\-]+\.git)$";
 
@@ -244,16 +247,41 @@ fn current_branch(repo: &Repository) -> Result<String, String> {
     head.shorthand().map(str::to_string).map_err(map_git_error)
 }
 
+/// The branch as it was on the server the last time.
+fn on_server(branch: &str) -> String {
+    format!("refs/remotes/origin/{branch}")
+}
+
+/// Makes the copy what it is in this commit. The files come first. If they can't be written, the next
+/// pull has to know that.
+fn follow(repo: &Repository, commit: &Commit<'_>) -> Result<(), String> {
+    repo.reset(commit.as_object(), ResetType::Hard, None)
+        .map_err(map_git_error)
+}
+
+/// Takes back a change that hasn't got to the server, without asking it.
+pub(crate) fn undo(dir: &str) -> Result<(), String> {
+    let repo = open_repo(dir)?;
+    let known = repo.find_reference(&on_server(&current_branch(&repo)?));
+    let known = known.and_then(|reference| reference.peel_to_commit());
+    follow(&repo, &known.map_err(map_git_error)?)
+}
+
+/// Makes the copy the same as what is on the server. Returns how many changes were only here: the
+/// server has refused them, or somebody has stopped SLV before it could send them.
 fn pull_impl(
     dir: &str,
     config: &BTreeMap<String, String>,
     allow_file_url: bool,
     ssh_auth_sock: Option<&str>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let auth = auth_for(config, allow_file_url, ssh_auth_sock)?;
     let repo = open_repo(dir)?;
     let branch = current_branch(&repo)?;
-    let refspec = format!("+refs/heads/{branch}:refs/remotes/origin/{branch}");
+    let on_server = on_server(&branch);
+    let refspec = format!("+refs/heads/{branch}:{on_server}");
+    // As it was the last time.
+    let known = repo.refname_to_id(&on_server);
     let mut remote = repo
         .find_remote("origin")
         .map_err(|e| format!("failed to find git remote origin: {e}"))?;
@@ -262,39 +290,25 @@ fn pull_impl(
     remote
         .fetch(&[refspec.as_str()], Some(&mut fetch_options), None)
         .map_err(map_git_error)?;
-    let remote_ref = repo
-        .find_reference(&format!("refs/remotes/origin/{branch}"))
+    let remote_commit = repo
+        .find_reference(&on_server)
+        .and_then(|reference| reference.peel_to_commit())
         .map_err(map_git_error)?;
-    let remote_commit = remote_ref.peel_to_commit().map_err(map_git_error)?;
     let head_commit = repo
         .head()
         .and_then(|h| h.peel_to_commit())
         .map_err(map_git_error)?;
     if head_commit.id() == remote_commit.id() {
-        return Ok(());
+        return Ok(0);
     }
-    let annotated = repo
-        .reference_to_annotated_commit(&remote_ref)
-        .map_err(map_git_error)?;
-    let (analysis, _) = repo.merge_analysis(&[&annotated]).map_err(map_git_error)?;
-    if analysis.is_up_to_date() {
-        return Ok(());
-    }
-    if !analysis.is_fast_forward() {
-        return Err(
-            "non-fast-forward pull is not supported for profiles; resolve conflicts manually"
-                .to_string(),
-        );
-    }
-    // The files come first. If they can't be written, the next pull has to know that.
-    let files = remote_commit.as_object();
-    repo.checkout_tree(files, Some(CheckoutBuilder::new().force()))
-        .map_err(map_git_error)?;
-    let mut head_ref = repo.head().map_err(map_git_error)?;
-    head_ref
-        .set_target(remote_commit.id(), "pull: Fast-forward")
-        .map_err(map_git_error)?;
-    Ok(())
+    let only_here = match head_commit.tree_id() == remote_commit.tree_id() {
+        true => 0,
+        false => known
+            .and_then(|known| repo.graph_ahead_behind(head_commit.id(), known))
+            .map_or(0, |(ahead, _)| ahead),
+    };
+    follow(&repo, &remote_commit)?;
+    Ok(only_here)
 }
 
 fn commit_impl(dir: &str, config: &BTreeMap<String, String>, message: &str) -> Result<(), String> {
@@ -333,7 +347,7 @@ fn commit_impl(dir: &str, config: &BTreeMap<String, String>, message: &str) -> R
     }
     let signature = Signature::now(&name, &email).map_err(map_git_error)?;
     let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
-    let parents: Vec<&git2::Commit<'_>> = parent.iter().collect();
+    let parents: Vec<&Commit<'_>> = parent.iter().collect();
     repo.commit(
         Some("HEAD"),
         &signature,
@@ -346,12 +360,29 @@ fn commit_impl(dir: &str, config: &BTreeMap<String, String>, message: &str) -> R
     Ok(())
 }
 
+/// Why a server has refused a change. GitHub, GitLab and others explain it in what they say
+/// meanwhile, between lines about their progress.
+fn explain_refusal(status: &str, said: &[u8]) -> String {
+    let said = String::from_utf8_lossy(said);
+    let lines = said.split(['\n', '\r']).map(str::trim);
+    let lines = lines.map(|line| line.trim_start_matches("error:").trim_start());
+    let lines: Vec<_> = lines
+        .filter(|line| !line.is_empty() && !line.contains("% ("))
+        .collect();
+    let said: String = lines.join(" ").chars().take(MAX_EXPLANATION).collect();
+    match said.is_empty() {
+        true => status.to_string(),
+        false => format!("{status} ({said})"),
+    }
+}
+
+/// Returns why the server has refused the change, if it has.
 fn push_impl(
     dir: &str,
     config: &BTreeMap<String, String>,
     allow_file_url: bool,
     ssh_auth_sock: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<String>, String> {
     let auth = auth_for(config, allow_file_url, ssh_auth_sock)?;
     let repo = open_repo(dir)?;
     let branch = current_branch(&repo)?;
@@ -359,12 +390,23 @@ fn push_impl(
         .find_remote("origin")
         .map_err(|e| format!("failed to find git remote origin: {e}"))?;
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
+    let (mut refusal, mut said) = (None, Vec::new());
+    let mut callbacks = callbacks(&auth);
+    // To take the data but not the change is no error for libgit2, so it only tells that here.
+    callbacks.push_update_reference(|_, status| {
+        refusal = status.map(str::to_string);
+        Ok(())
+    });
+    callbacks.sideband_progress(|text| {
+        said.extend(text.iter().take(MAX_EXPLANATION * 10));
+        true
+    });
     let mut push_options = PushOptions::new();
-    push_options.remote_callbacks(callbacks(&auth));
-    remote
-        .push(&[refspec.as_str()], Some(&mut push_options))
-        .map_err(map_git_error)?;
-    Ok(())
+    push_options.remote_callbacks(callbacks);
+    let result = remote.push(&[refspec.as_str()], Some(&mut push_options));
+    drop(push_options);
+    result.map_err(map_git_error)?;
+    Ok(refusal.map(|status| explain_refusal(&status, &said)))
 }
 
 pub(crate) fn setup(dir: &str, config: &BTreeMap<String, String>) -> Result<(), String> {
@@ -372,7 +414,7 @@ pub(crate) fn setup(dir: &str, config: &BTreeMap<String, String>) -> Result<(), 
     setup_impl(dir, config, false, sock.as_deref())
 }
 
-pub(crate) fn pull(dir: &str, config: &BTreeMap<String, String>) -> Result<(), String> {
+pub(crate) fn pull(dir: &str, config: &BTreeMap<String, String>) -> Result<usize, String> {
     let sock = std::env::var("SSH_AUTH_SOCK").ok();
     pull_impl(dir, config, false, sock.as_deref())
 }
@@ -381,15 +423,17 @@ pub(crate) fn push(
     dir: &str,
     config: &BTreeMap<String, String>,
     message: &str,
-) -> Result<(), String> {
+) -> Result<(), ProfileError> {
     let sock = std::env::var("SSH_AUTH_SOCK").ok();
-    commit_impl(dir, config, message)?;
-    push_impl(dir, config, false, sock.as_deref())
+    commit_impl(dir, config, message).map_err(ProfileError::Message)?;
+    let refusal = push_impl(dir, config, false, sock.as_deref()).map_err(ProfileError::Message)?;
+    refusal.map_or(Ok(()), |reason| Err(ProfileError::Refused(reason)))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use git2::build::CheckoutBuilder;
     use std::fs;
 
     #[test]
@@ -426,14 +470,11 @@ mod tests {
         config
     }
 
-    #[test]
-    fn git_clone_commit_push_pull_round_trip_local() {
-        let work = test_dir("git-profile");
+    /// A repository with a first commit on its branch `main`. Returns its address.
+    fn new_remote(work: &Path) -> String {
         let bare_path = work.join("remote.git");
         Repository::init_bare(&bare_path).unwrap();
         let bare_url = format!("file://{}", bare_path.to_str().unwrap());
-
-        // Seed an initial commit directly in a bootstrap clone.
         let seed_path = work.join("seed");
         let mut init_opts = git2::RepositoryInitOptions::new();
         init_opts.initial_head("main").unwrap();
@@ -456,7 +497,101 @@ mod tests {
         assert!(!commit_id.is_zero());
         let bare_repo = Repository::open(&bare_path).unwrap();
         bare_repo.set_head("refs/heads/main").unwrap();
+        bare_url
+    }
 
+    #[test]
+    fn a_server_can_refuse_a_change() {
+        let work = test_dir("git-refusal");
+        let url = new_remote(&work);
+        let config = git_config(&url);
+        let [mine, other] = ["mine", "other"].map(|name| {
+            let dir = work.join(name).to_str().unwrap().to_string();
+            setup_impl(&dir, &config, true, None).unwrap();
+            dir
+        });
+        let change = |dir: &str, content: &str| {
+            fs::write(Path::new(dir).join("environments.yaml"), content).unwrap();
+            commit_impl(dir, &config, "Change").unwrap();
+            push_impl(dir, &config, true, None).unwrap()
+        };
+        let pull = |dir: &str| pull_impl(dir, &config, true, None).unwrap();
+        let read = |dir: &str| fs::read_to_string(Path::new(dir).join("environments.yaml")).ok();
+        // If there is nobody to name in the history, nothing is left of the change.
+        let nobody = BTreeMap::from([(CONFIG_COMMITTER_NAME_KEY.to_string(), "\0".to_string())]);
+        fs::write(Path::new(&mine).join("environments.yaml"), "zero").unwrap();
+        commit_impl(&mine, &nobody, "Change").unwrap_err();
+        undo(&mine).unwrap();
+        assert_eq!(read(&mine), None);
+        assert_eq!(change(&mine, "one"), None);
+        assert_eq!((pull(&mine), pull(&other), pull(&other)), (0, 0, 0));
+
+        // Nobody can change a branch that is locked.
+        let lock = work.join("remote.git/refs/heads/main.lock");
+        fs::write(&lock, "").unwrap();
+        for content in ["two", "three"] {
+            let reason = change(&mine, content).unwrap();
+            assert!(reason.contains("lock"), "{reason}");
+        }
+        assert_eq!(read(&mine).unwrap(), "three");
+        // The next time, the copy is what everybody else has.
+        assert_eq!((pull(&mine), pull(&mine)), (2, 0));
+        assert_eq!(read(&mine).unwrap(), "one");
+        // Nobody has to ask the server for that.
+        change(&mine, "two").unwrap();
+        undo(&mine).unwrap();
+        assert_eq!(read(&mine).unwrap(), "one");
+        assert_eq!(pull(&mine), 0);
+
+        // It is no problem either if others have changed something in the meantime.
+        change(&mine, "four").unwrap();
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(change(&other, "five"), None);
+        assert_eq!((pull(&mine), pull(&mine)), (1, 0));
+        assert_eq!(read(&mine).unwrap(), "five");
+
+        // Or if they have made the same change.
+        fs::write(&lock, "").unwrap();
+        change(&mine, "six").unwrap();
+        fs::remove_file(&lock).unwrap();
+        assert_eq!(change(&other, "six"), None);
+        assert_eq!((pull(&mine), pull(&mine)), (0, 0));
+
+        // If the past of the repository is another one now, no change of this computer is lost.
+        let bare = Repository::open(work.join("remote.git")).unwrap();
+        let mut main = bare.find_reference("refs/heads/main").unwrap();
+        let before = main.peel_to_commit().unwrap().parent_id(0).unwrap();
+        main.set_target(before, "somebody has taken back a change")
+            .unwrap();
+        assert_eq!((pull(&mine), pull(&other)), (0, 0));
+        assert_eq!((read(&mine), read(&other)).0.unwrap(), "five");
+        assert_eq!(change(&mine, "seven"), None);
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_refusal_comes_with_the_words_of_the_server() {
+        let github = b"Resolving deltas:   0% (0/1)\rResolving deltas: 100% (1/1), done.\n\
+            error: GH006: Protected branch update failed for refs/heads/main.\n\
+            error: Changes must be made through a pull request.\n";
+        assert_eq!(
+            explain_refusal("protected branch hook declined", github),
+            "protected branch hook declined (GH006: Protected branch update failed for \
+             refs/heads/main. Changes must be made through a pull request.)"
+        );
+        let gitlab = "\nGitLab: You are not allowed to push code to protected branches.\n\n";
+        assert_eq!(
+            explain_refusal("pre-receive hook declined", gitlab.as_bytes()),
+            "pre-receive hook declined (GitLab: You are not allowed to push code to protected branches.)"
+        );
+        assert_eq!(explain_refusal("stale info", b"\n"), "stale info");
+        assert!(explain_refusal("no", "é".repeat(5000).as_bytes()).len() < 1100);
+    }
+
+    #[test]
+    fn git_clone_commit_push_pull_round_trip_local() {
+        let work = test_dir("git-profile");
+        let bare_url = new_remote(&work);
         let config = git_config(&bare_url);
         let profile1 = work.join("profile1");
         setup_impl(profile1.to_str().unwrap(), &config, true, None).unwrap();

@@ -4,7 +4,7 @@ use crate::commons;
 use crate::config;
 use crate::crypto::PublicKey;
 use crate::download;
-use crate::environments::{EnvManifest, Environment};
+use crate::environments::{EnvManifest, Environment, EnvironmentError};
 use crate::history;
 use crate::keystore;
 use crate::notices;
@@ -12,9 +12,10 @@ use base64::Engine;
 use chrono::{DateTime, Local, Utc};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::{self, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::thread;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 
@@ -29,7 +30,11 @@ pub const PROFILE_CRYPTO_KEY_NAME: &[u8] = b"slv_profiles";
 pub const ENV_MANIFEST_FILE_NAMES: &[&str] = &[DEFAULT_ENV_MANIFEST_FILE_NAME, "environments.yml"];
 
 const PROFILE_SETUP_LOCK_FILE_NAME: &str = ".setup.lock";
+const PROFILE_UPDATE_LOCK_FILE_NAME: &str = ".update.lock";
 const PATIENCE_WITH_HISTORY: Duration = Duration::from_secs(1);
+/// How long SLV waits for another one that works with the same copy of a profile. Somebody may have
+/// stopped that one with Ctrl+Z.
+const PATIENCE_WITH_OTHERS: Duration = Duration::from_secs(30);
 const CONFIG_HTTP_URL_KEY: &str = "url";
 const CONFIG_HTTP_HEADER_KEY: &str = "auth-header";
 
@@ -61,6 +66,8 @@ pub enum ProfileError {
     RemoteTypeDoesNotExist,
     #[error("the profile can only be read")]
     RemotePushNotSupported,
+    #[error("the server has refused the change: {0}")]
+    Refused(String),
     #[error(
         "others on the way could read the credentials, because the connection has no encryption. Use https:// instead"
     )]
@@ -617,16 +624,22 @@ fn known_profile_dir(profile_name: &str) -> Result<PathBuf, ProfileError> {
     Ok(profiles_root()?.join(profile_name))
 }
 
+/// A lock ends with the process at the latest. Windows only locks a file that may be written, which is
+/// more than the right to append to it.
+fn open_lock(path: &Path) -> std::io::Result<fs::File> {
+    let mut options = fs::File::options();
+    options.create(true).truncate(false).write(true).open(path)
+}
+
 /// Whoever makes a profile shares this lock. So nobody takes a folder for rubbish while it is made.
 fn open_setup_lock(root: &Path) -> std::io::Result<fs::File> {
-    let path = root.join(PROFILE_SETUP_LOCK_FILE_NAME);
-    fs::File::options().create(true).append(true).open(path)
+    open_lock(&root.join(PROFILE_SETUP_LOCK_FILE_NAME))
 }
 
 /// Removes what is left of a profile if its setup was interrupted, unless it is still going on.
 fn remove_unfinished_profiles(root: &Path, dirs: &[PathBuf]) -> Result<(), ProfileError> {
     let lock = open_setup_lock(root);
-    let in_use = |lock: &fs::File| matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock));
+    let in_use = |lock: &fs::File| matches!(lock.try_lock(), Err(TryLockError::WouldBlock));
     if lock.as_ref().is_ok_and(in_use) {
         return Ok(());
     }
@@ -784,6 +797,7 @@ impl Profile {
             "git" => {
                 if commons::dir_exists(&self.data_dir) {
                     crate::git_profile::pull(self.data_dir.to_str().unwrap_or(""), &config.config)
+                        .map(|only_here| self.report_undone(only_here))
                 } else {
                     crate::git_profile::setup(self.data_dir.to_str().unwrap_or(""), &config.config)
                 }
@@ -800,6 +814,19 @@ impl Profile {
         }
     }
 
+    /// Whoever has made these changes believes that others have them too.
+    fn report_undone(&self, changes: usize) {
+        let (what, they_are) = match changes {
+            0 => return,
+            1 => ("a change".to_string(), "it is"),
+            _ => (format!("{changes} changes"), "they are"),
+        };
+        notices::add(format!(
+            "{what} to the profile {} never got from this computer to the server, so {they_are} undone here",
+            self.name
+        ));
+    }
+
     /// Nobody updates it again in this process, unless the user wants that.
     fn set_loaded(&self) {
         let dir = self.dir.to_string_lossy().into_owned();
@@ -812,7 +839,22 @@ impl Profile {
         loaded.contains(&*self.dir.to_string_lossy())
     }
 
+    /// Only one SLV at a time updates or changes the copy, and all others wait for it. Returns the lock,
+    /// and whether somebody else had it. Where files can't be locked, nobody waits.
+    fn lock(&self) -> (Option<fs::File>, bool) {
+        let lock = open_lock(&self.dir.join(PROFILE_UPDATE_LOCK_FILE_NAME)).ok();
+        let is_taken = |lock: &fs::File| matches!(lock.try_lock(), Err(TryLockError::WouldBlock));
+        let start = Instant::now();
+        let mut has_waited = false;
+        while lock.as_ref().is_some_and(is_taken) && start.elapsed() < PATIENCE_WITH_OTHERS {
+            has_waited = true;
+            thread::sleep(Duration::from_millis(20));
+        }
+        (lock, has_waited)
+    }
+
     pub fn pull(&mut self) -> Result<(), ProfileError> {
+        let _lock = self.lock();
         let mut config = self.get_config()?;
         if !matches!(config.remote_type.as_str(), "http" | "git") {
             return Err(ProfileError::RemoteTypeDoesNotExist);
@@ -821,50 +863,62 @@ impl Profile {
         self.pull_with_config(&mut config)
     }
 
-    /// Updates the copy of the profile if it is too old. If that isn't possible, for example without
-    /// a network, the old copy has to do.
+    /// Updates the copy of the profile if it is too old, once in each process.
     fn pull_on_due(&self) -> Result<(), ProfileError> {
-        let has_copy = commons::dir_exists(&self.data_dir);
-        if has_copy && self.is_loaded() {
+        if commons::dir_exists(&self.data_dir) && self.is_loaded() {
             return Ok(());
         }
+        self.pull_if_older_than(self.get_config()?.sync_interval)?;
+        self.set_loaded();
+        Ok(())
+    }
+
+    /// If the copy can't be updated, for example without a network, the old one has to do.
+    fn pull_if_older_than(&self, age: Duration) -> Result<(), ProfileError> {
+        let has_copy = || commons::dir_exists(&self.data_dir);
+        let start = Utc::now();
+        let limit = chrono::Duration::from_std(age).unwrap_or(chrono::Duration::MAX);
+        let is_new =
+            |synced_at| synced_at >= start || start.signed_duration_since(synced_at) < limit;
         let mut config = self.get_config()?;
-        let synced_at = config.synced_at;
-        let interval =
-            chrono::Duration::from_std(config.sync_interval).unwrap_or(chrono::Duration::MAX);
-        if !has_copy || Utc::now().signed_duration_since(synced_at) >= interval {
-            let result = config
+        if has_copy() && is_new(config.synced_at) {
+            return Ok(());
+        }
+        let (_lock, has_waited) = self.lock();
+        if has_waited {
+            // Somebody else has done the same in the meantime, or at least tried it.
+            config = ProfileConfig::load(&config.file)?;
+            cache_profile_config(&config);
+            if has_copy() && is_new(config.synced_at) {
+                return Ok(());
+            }
+        }
+        let (has_copy, synced_at) = (has_copy(), config.synced_at);
+        let result = match has_waited && has_copy {
+            true => Err(ProfileError::Message(
+                "another SLV on this computer has just tried it".to_string(),
+            )),
+            false => config
                 .decrypt()
-                .and_then(|()| self.pull_with_config(&mut config));
-            match result {
-                Err(error) if has_copy => notices::add(format!(
+                .and_then(|()| self.pull_with_config(&mut config)),
+        };
+        match result {
+            Err(error) if has_copy => {
+                notices::add(format!(
                     "the profile {} can't be updated, so its copy from {} is used: {error}",
                     self.name,
                     synced_at.with_timezone(&Local).format("%Y-%m-%d %H:%M")
-                )),
-                result => result?,
+                ));
+                Ok(())
             }
+            result => result,
         }
-        self.set_loaded();
-        Ok(())
     }
 
     pub fn is_push_supported(&self) -> bool {
         self.get_config()
             .map(|config| config.remote_type == "git" && !config.read_only)
             .unwrap_or(false)
-    }
-
-    pub fn push(&mut self, note: &str) -> Result<(), ProfileError> {
-        let mut config = self.get_config()?;
-        if config.read_only || config.remote_type != "git" {
-            return Err(ProfileError::RemotePushNotSupported);
-        }
-        config.decrypt()?;
-        crate::git_profile::push(self.data_dir.to_str().unwrap_or(""), &config.config, note)
-            .map_err(ProfileError::Message)?;
-        config.write()?;
-        Ok(())
     }
 
     /// Finds one of the files that SLV reads or changes in a profile. Whoever can write to the
@@ -972,59 +1026,48 @@ impl Profile {
         found
     }
 
-    fn get_env_manifest_to_write(&mut self) -> Result<EnvManifest, ProfileError> {
+    /// Changes the list for everybody, beginning with the newest one. `edit` also returns what the
+    /// history says about the change. If it can't get to the server, it doesn't stay here either.
+    fn change<T>(
+        &mut self,
+        edit: impl FnOnce(&mut EnvManifest) -> Result<(T, String), EnvironmentError>,
+    ) -> Result<T, ProfileError> {
         if !self.is_push_supported() {
             return Err(ProfileError::RemotePushNotSupported);
         }
-        self.pull()?;
-        self.get_env_manifest()
-    }
-
-    fn push_and_undo_on_error(&mut self, note: &str) -> Result<(), ProfileError> {
-        if let Err(err) = self.push(note) {
-            if self.data_dir.exists()
-                && let Err(remove_err) = fs::remove_dir_all(&self.data_dir)
-            {
-                return Err(ProfileError::Message(remove_err.to_string()));
-            }
-            return Err(err);
+        let _lock = self.lock();
+        let mut config = self.get_config()?;
+        config.decrypt()?;
+        self.pull_with_config(&mut config)?;
+        let mut manifest = self.read_env_manifest()?;
+        let (result, note) =
+            edit(&mut manifest).map_err(|error| ProfileError::Message(error.to_string()))?;
+        let dir = self.data_dir.to_str().unwrap_or("");
+        let pushed = crate::git_profile::push(dir, &config.config, &note);
+        if pushed.is_err() && crate::git_profile::undo(dir).is_err() {
+            // Whoever needs the profile next gets a new copy.
+            let _ = fs::remove_dir_all(&self.data_dir);
         }
-        Ok(())
+        pushed.map(|()| result)
     }
 
     pub fn put_env(&mut self, env: Environment) -> Result<(), ProfileError> {
-        let mut manifest = self.get_env_manifest_to_write()?;
-        manifest
-            .put_env(env.clone())
-            .map_err(|e| ProfileError::Message(e.to_string()))?;
-        self.push_and_undo_on_error(&format!(
-            "Adding environment: {} [{}]",
-            env.public_key, env.name
-        ))
+        let note = format!("Adding environment: {} [{}]", env.public_key, env.name);
+        self.change(|manifest| Ok((manifest.put_env(env)?, note)))
     }
 
     pub fn set_root(&mut self, env: Environment) -> Result<(), ProfileError> {
-        let mut manifest = self.get_env_manifest_to_write()?;
-        let note = format!(
-            "Setting root environment: {} [{}]",
-            env.public_key, env.name
-        );
-        manifest
-            .set_root(env)
-            .map_err(|e| ProfileError::Message(e.to_string()))?;
-        self.push_and_undo_on_error(&note)
+        let (key, name) = (&env.public_key, &env.name);
+        let note = format!("Setting root environment: {key} [{name}]");
+        self.change(|manifest| Ok((manifest.set_root(env)?, note)))
     }
 
     pub fn delete_env(&mut self, id: &str) -> Result<Environment, ProfileError> {
-        let mut manifest = self.get_env_manifest_to_write()?;
-        let env = manifest
-            .delete_env(id)
-            .map_err(|e| ProfileError::Message(e.to_string()))?;
-        self.push_and_undo_on_error(&format!(
-            "Removing environment: {} [{}]",
-            env.public_key, env.name
-        ))?;
-        Ok(env)
+        self.change(|manifest| {
+            let env = manifest.delete_env(id)?;
+            let note = format!("Removing environment: {} [{}]", env.public_key, env.name);
+            Ok((env, note))
+        })
     }
 }
 
@@ -1212,7 +1255,7 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-    use std::thread;
+    use std::sync::Arc;
 
     #[test]
     fn durations_are_read_as_they_are_written() {
@@ -1255,6 +1298,82 @@ mod tests {
             EnvManifest::get_manifest(temp.path().join("environments.yaml").to_str().unwrap())
                 .unwrap();
         assert_eq!(manifest.get_root().unwrap().name, "root");
+    }
+
+    type Site = Arc<Mutex<BTreeMap<&'static str, (u16, String)>>>;
+
+    /// A web server with these files, which can change. Returns its address and the names of all files
+    /// that somebody has asked for.
+    fn serve(site: &Site) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}", listener.local_addr().unwrap());
+        let (site, requests) = (site.clone(), Arc::<Mutex<Vec<String>>>::default());
+        let seen = requests.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut buffer = [0u8; 2048];
+                let length = stream.read(&mut buffer).unwrap();
+                let request = String::from_utf8_lossy(&buffer[..length]);
+                let name = request.split(['/', ' ']).nth(2).unwrap_or_default();
+                seen.lock().unwrap().push(name.to_string());
+                let site = site.lock().unwrap();
+                let nothing = (404, String::new());
+                let (status, body) = site.get(name).unwrap_or(&nothing);
+                let length = body.len();
+                let head = format!("HTTP/1.1 {status} X\r\nContent-Length: {length}");
+                let _ = write!(stream, "{head}\r\nConnection: close\r\n\r\n{body}");
+            }
+        });
+        (address, requests)
+    }
+
+    #[test]
+    fn several_programs_update_a_profile_only_once() {
+        let site = Site::default();
+        let list = "environments: {}\n".to_string();
+        site.lock()
+            .unwrap()
+            .insert("environments.yaml", (200, list));
+        let (address, requests) = serve(&site);
+        let temp = tempfile::tempdir().unwrap();
+        let open = || Profile {
+            name: "team".to_string(),
+            dir: temp.path().to_path_buf(),
+            data_dir: temp.path().join("data"),
+        };
+        fs::create_dir(open().data_dir).unwrap();
+        let set_time = |time: DateTime<Utc>| {
+            let config = serde_json::json!({
+                "type": "http",
+                "syncedAt": time.to_rfc3339(),
+                "config": { "url": address },
+            });
+            fs::write(open().config_file(), config.to_string()).unwrap();
+        };
+        set_time(Utc::now() - chrono::Duration::hours(2));
+        // While somebody else is at it, `in_the_meantime` happens. Returns how old the copy is then.
+        let wait_for_other = |in_the_meantime: &dyn Fn()| {
+            let lock = open().lock();
+            assert!(!lock.1);
+            thread::scope(|scope| {
+                let waiting = scope.spawn(|| open().pull_if_older_than(Duration::ZERO));
+                thread::sleep(Duration::from_millis(100));
+                assert!(!waiting.is_finished());
+                in_the_meantime();
+                drop(lock);
+                waiting.join().unwrap().unwrap();
+            });
+            Utc::now() - open().get_config().unwrap().synced_at
+        };
+        let (minute, hour) = (chrono::Duration::minutes(1), chrono::Duration::hours(1));
+        assert!(wait_for_other(&|| ()) > hour);
+        assert!(wait_for_other(&|| set_time(Utc::now())) < minute);
+        assert_eq!(*requests.lock().unwrap(), Vec::<String>::new());
+        // Nobody has to wait forever for one that is gone, or that never worked.
+        assert!(!open().lock().1);
+        open().pull_if_older_than(Duration::ZERO).unwrap();
+        assert_eq!(requests.lock().unwrap().len(), 1);
     }
 
     #[test]

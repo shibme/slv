@@ -24,7 +24,9 @@ import termios
 import threading
 import time
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+HERE = pathlib.Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "web")]
+import gitserver  # noqa: E402
 import keychain  # noqa: E402
 
 BIN = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else "target/debug/slv").resolve()
@@ -397,6 +399,68 @@ def check_root_environment(base: pathlib.Path, env: dict[str, str]) -> None:
         server.shutdown()
 
 
+def check_refused_change(base: pathlib.Path, env: dict[str, str]) -> None:
+    """On a protected branch, the list of a team only changes with a review. SLV has to say so, and may not
+    believe in a change that nobody else has."""
+    work, repositories, copy = base / "work", base / "repositories", base / "app/profiles/reviewed/data"
+    repositories.mkdir()
+    bare = gitserver.make_repository(repositories)
+    server = gitserver.serve(repositories)
+
+    def names() -> list[str]:
+        listed = json.loads(run_isolated(["env", "ls", "--format", "json"], work, env).stdout)
+        return sorted(entry["name"] for entry in listed)
+
+    def refused(*args: str) -> None:
+        proc = subprocess.run([*SLV, *args], cwd=work, env=env, capture_output=True, text=True, timeout=30)
+        assert proc.returncode == 1, f"{args}: {proc.returncode} {proc.stdout}{proc.stderr}"
+        assert "the server has refused the change: " in proc.stderr, proc.stderr
+        assert "Changes must be made through a pull request." in proc.stderr, proc.stderr
+        assert "\nAdded" not in proc.stderr and "Removed" not in proc.stderr, proc.stderr
+        assert "name: bob" in (copy / "environments.yaml").read_text(), "the copy of the profile is gone"
+
+    try:
+        address = f"http://127.0.0.1:{server.server_port}/{bare.name}"
+        who = ["--committer-name", "Alice", "--committer-email", "alice@example.com"]
+        run_isolated(["profile", "new", "git", "--name", "reviewed", "--repo", address, *who], work, env)
+        run_isolated(["profile", "activate", "--name", "reviewed"], work, env)
+        run_isolated(["env", "new", "service", "direct", "--name", "bob", "--add"], work, env)
+
+        hook = bare / "hooks" / "update"
+        hook.write_text("#!/bin/sh\necho 'error: Changes must be made through a pull request.' >&2\nexit 1\n")
+        hook.chmod(0o755)
+        refused("env", "rm", "-s", "bob", "--yes")
+        refused("env", "new", "service", "direct", "--name", "dana", "--add")
+        assert names() == ["bob"], names()
+
+        # Up to version 0.34.0, SLV believed in such a change, and could never update its copy again.
+        (copy / "environments.yaml").write_text("environments: {}\n")
+        gitserver.git("commit", "--quiet", "--all", "-m", "Removing environment", cwd=copy)
+        assert names() == [], names()
+        hook.unlink()
+        gitserver.git("clone", "--quiet", str(bare), "other", cwd=repositories)
+        (repositories / "other/README.md").write_text("# With a review\n")
+        gitserver.git("commit", "--quiet", "--all", "-m", "Say more", cwd=repositories / "other")
+        gitserver.git("push", "--quiet", cwd=repositories / "other")
+        warning = run_isolated(["profile", "sync"], work, env).stderr
+        assert "a change to the profile reviewed never got from this computer to the server" in warning, warning
+        assert names() == ["bob"], names()
+        assert "warning" not in run_isolated(["profile", "sync"], work, env).stderr
+
+        # Several changes at the same time wait for each other, so all of them get to the others.
+        jobs = [f"job-{number}" for number in range(4)]
+        create = [*SLV, "env", "new", "service", "direct", "--add", "--name"]
+        output = {"stdout": subprocess.DEVNULL, "stderr": subprocess.PIPE, "text": True}
+        running = [subprocess.Popen([*create, job], cwd=work, env=env, **output) for job in jobs]
+        for proc in running:
+            _, problem = proc.communicate(timeout=60)
+            assert proc.returncode == 0, problem
+        listed = gitserver.git("show", "main:environments.yaml", cwd=bare)
+        assert all(f"name: {name}\n" in listed for name in ["bob", *jobs]), listed
+    finally:
+        server.shutdown()
+
+
 def main() -> int:
     if not BIN.exists():
         print(f"missing slv binary: {BIN}", file=sys.stderr)
@@ -435,6 +499,7 @@ def main() -> int:
         check_without_data_directory(work, env, sk)
         check_restore(work, env, sk)
         check_root_environment(base, env)
+        check_refused_change(base, env)
         check_passwords(base, env)
     print("questions of slv: ok")
     return 0
