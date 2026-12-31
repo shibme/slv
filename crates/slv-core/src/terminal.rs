@@ -50,13 +50,14 @@ pub(crate) fn read_text(
     text?.ok_or_else(interrupt)
 }
 
-/// Asks with `question`, and waits for the key that answers it.
+/// Asks with `question`, and waits for the key that answers it. `enter` is what Enter means.
 #[expect(
     clippy::unbuffered_bytes,
     reason = "what somebody types after the answer is for the next question"
 )]
 pub(crate) fn read_answer(
     question: impl FnOnce(),
+    enter: bool,
     is_rest_of_answer: impl Fn(&[u8]) -> bool,
 ) -> io::Result<bool> {
     // Nobody could know the question before it was there, so what was typed until now is no answer.
@@ -64,7 +65,7 @@ pub(crate) fn read_answer(
     terminal.mark_pasted_text();
     question();
     let keys = Keys::new((&terminal.file).bytes(), || terminal.is_silent());
-    let answer = find_answer(keys, is_rest_of_answer);
+    let answer = find_answer(keys, enter, is_rest_of_answer);
     if matches!(answer, Ok(None)) {
         let _ = (&terminal.file).write_all(b"\n");
     }
@@ -377,6 +378,7 @@ fn without_empty_lines(mut text: Vec<u8>) -> Vec<u8> {
 /// True for yes, or nothing if one of the keys is Ctrl+C.
 fn find_answer(
     keys: impl Iterator<Item = io::Result<Key>>,
+    enter: bool,
     is_rest_of_answer: impl Fn(&[u8]) -> bool,
 ) -> io::Result<Option<bool>> {
     for key in keys {
@@ -387,7 +389,8 @@ fn find_answer(
             _ if paste.is_some() => {}
             b'y' | b'Y' => return Ok(Some(true)),
             b'\r' | b'\n' if is_rest_of_answer(b"") => {}
-            b'n' | b'N' | b'\r' | b'\n' | CTRL_D | ESCAPE => return Ok(Some(false)),
+            b'\r' | b'\n' => return Ok(Some(enter)),
+            b'n' | b'N' | CTRL_D | ESCAPE => return Ok(Some(false)),
             _ => {}
         }
     }
@@ -555,7 +558,7 @@ mod tests {
 
     #[test]
     fn a_single_key_is_an_answer() {
-        let answer = |typed: &str| find_answer(keys(typed), |_| false).unwrap();
+        let answer = |typed: &str| find_answer(keys(typed), false, |_| false).unwrap();
         for typed in [
             "y",
             "Y",
@@ -578,12 +581,24 @@ mod tests {
             assert_eq!(answer(typed), Some(false), "{typed:?}");
         }
         assert_eq!(answer("x\x03y"), None);
-        assert!(find_answer(keys("x"), |_| false).is_err());
+        assert!(find_answer(keys("x"), false, |_| false).is_err());
+        // Where Enter means yes, everything else stays the same.
+        let answer = |typed: &str| find_answer(keys(typed), true, |_| false).unwrap();
+        for (typed, expected) in [
+            ("\r", Some(true)),
+            ("x\n", Some(true)),
+            ("n\r", Some(false)),
+            ("\x04", Some(false)),
+            ("\x03", None),
+            ("\x1b[200~\r\x1b[201~n", Some(false)),
+        ] {
+            assert_eq!(answer(typed), expected, "{typed:?}");
+        }
 
         // Esc alone means no, but it also begins what the arrow keys send.
         let answer = |typed: &str| {
             let keys = Keys::new(typed.bytes().map(Ok), || typed.len() == 1);
-            find_answer(keys, |_| false).unwrap()
+            find_answer(keys, false, |_| false).unwrap()
         };
         assert_eq!(
             (answer("\x1b"), answer("\x1b[Dy")),
@@ -593,7 +608,7 @@ mod tests {
         // The Enter after another answer is none for the next question.
         let is_late = Cell::new(false);
         let rest = |_: &[u8]| !is_late.replace(true);
-        assert_eq!(find_answer(keys("\ry"), rest).unwrap(), Some(true));
-        assert_eq!(find_answer(keys("\ry"), rest).unwrap(), Some(false));
+        assert_eq!(find_answer(keys("\ry"), false, rest).unwrap(), Some(true));
+        assert_eq!(find_answer(keys("\ry"), false, rest).unwrap(), Some(false));
     }
 }

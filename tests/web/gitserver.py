@@ -28,6 +28,22 @@ def make_repository(folder: pathlib.Path, name: str = "team.git") -> pathlib.Pat
     return bare
 
 
+def protect(bare: pathlib.Path, refs: str = "refs/heads/main") -> None:
+    """From now on, the server refuses changes to these branches. Like others, it says where to open a pull request
+    for the rest."""
+    hooks = {
+        "update": f"""case $1 in ({refs}) echo 'error: Changes must be made through a pull request.' >&2; exit 1;; esac""",
+        "post-receive": """while read -r _ _ ref; do
+            echo; echo "Create a pull request for '${ref#refs/heads/}' by visiting:"
+            echo "     https://git.example.com/our-team/profile/pull/new/${ref#refs/heads/}"; echo
+        done""",
+    }
+    for name, script in hooks.items():
+        hook = bare / "hooks" / name
+        hook.write_text(f"#!/bin/sh\n{script}\n")
+        hook.chmod(0o755)
+
+
 def serve(folder: pathlib.Path) -> http.server.ThreadingHTTPServer:
     """Hands out all repositories in a folder, and takes changes to them."""
 

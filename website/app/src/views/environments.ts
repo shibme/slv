@@ -2,6 +2,7 @@ import { one } from '../../../src/client/dom.ts';
 import { html, type Html } from '../../../src/html.ts';
 import { icon } from '../../../src/icons.ts';
 import { copySecret, copyText } from '../clipboard.ts';
+import { Refusal } from '../connection.ts';
 import { confirm, openDialog } from '../dialog.ts';
 import { fill, make, settled, sync, when, type Entry } from '../dom.ts';
 import { count, quote, short, words } from '../format.ts';
@@ -136,6 +137,60 @@ ${canWrite && isInProfile && html`<div class="actions env-actions"><button type=
   });
 }
 
+/** A change that waits on a branch of its own, until somebody has looked at it. */
+interface Proposal {
+  branch: string;
+  into: string;
+  link: string | null;
+}
+
+const waiting = ({ branch, into, link }: Proposal): Html => html`<p>It is on the branch <code>${branch}</code>. The profile stays as it is until somebody merges that into <code>${into}</code>.${!link && ' Open a pull request for it on your Git server.'}</p>`;
+
+const pullRequest = ({ link }: Proposal): Html | null => link ? html`<a class="button primary" href="${link}" target="_blank" rel="noopener noreferrer" autofocus>${icon('branch')}Open the pull request</a>` : null;
+
+/** What came of a change. Without a proposal, the list is like that now. */
+interface Changed {
+  proposal: Proposal | null;
+}
+
+const propose = (action: string, details: object): Promise<Changed> => ask<Changed>(action, { ...details, propose: true });
+
+/** Offers a branch for a change that the server doesn’t take. There is no answer if the user doesn’t want that. */
+const offerBranch = (reason: string, action: string, details: object): Promise<Changed | undefined> =>
+  new Promise((resolve) => {
+    let changed: Changed | undefined;
+    openDialog({
+      title: 'Put it on a branch?',
+      icon: 'branch',
+      guide: 'review-changes-to-the-profile',
+      body: html`<div class="sheet-text"><p>${reason}</p><p>SLV can put this change on a branch of its own. Others can look at it there, and your profile changes when somebody merges it.</p></div>`,
+      submit: 'Put it on a branch',
+      act: async () => void (changed = await propose(action, details)),
+      closed: () => resolve(changed),
+    });
+  });
+
+/** Changes the list of the team, with a review if its server wants one. Returns false if nothing was changed. */
+async function changeList(action: string, details: object, said: string): Promise<boolean> {
+  const changed = await ask<Changed>(action, details).catch((error: unknown) => {
+    if (error instanceof Refusal && error.kind === 'refused') return offerBranch(error.message, action, details);
+    throw error;
+  });
+  if (!changed) return false;
+  const { proposal } = changed;
+  if (proposal) {
+    // Whatever happens to the list now, the user needs the link.
+    refresh().catch(report);
+    const link = pullRequest(proposal);
+    const body = html`<div class="sheet-text">${waiting(proposal)}${link && html`<p>${link}</p>`}</div>`;
+    setTimeout(() => openDialog({ title: 'Your change waits for a review', icon: 'branch', guide: 'review-changes-to-the-profile', body }), 180);
+    return true;
+  }
+  await refresh();
+  say(said);
+  return true;
+}
+
 const closeAll = (): void => {
   for (const dialog of document.querySelectorAll<HTMLDialogElement>('dialog.sheet')) dialog.close();
 };
@@ -150,11 +205,7 @@ function openEdit(env: Environment): void {
     guide: 'find-environments',
     submit: 'Save',
     body: html`<div class="fields">${field({ name: 'name', label: 'Name', value: env.name ?? '', isRequired: true })}${field({ name: 'email', label: 'Email', type: 'email', value: env.email ?? '' })}${field({ name: 'tags', label: 'Tags', value: (env.tags ?? []).join(', '), hint: 'Separated by commas. They help to find environments, and to give access to many at once.', isWide: true })}</div><p class="quiet">SLV writes this into the profile ${profileName()}, for your whole team.</p>`,
-    act: async ({ value }) => {
-      await ask('environment.edit', { key: env.key, name: value('name'), email: value('email'), tags: words(value('tags')) });
-      await refresh();
-      say('Saved for your team');
-    },
+    act: ({ value }) => changeList('environment.edit', { key: env.key, name: value('name'), email: value('email'), tags: words(value('tags')) }, 'Saved for your team'),
   });
 }
 
@@ -186,18 +237,15 @@ async function openAdd(): Promise<void> {
       });
       one('textarea', element).addEventListener('input', look);
     },
-    act: async ({ value, checked }) => {
-      await ask('environment.add', { definition: value('definition'), asRoot: checked('asRoot') });
-      await refresh();
-      say(`Added to ${profile.name}`);
-    },
+    act: ({ value, checked }) => changeList('environment.add', { definition: value('definition'), asRoot: checked('asRoot') }, `Added to ${profile.name}`),
   });
 }
 
 interface Created {
   environment: Environment;
   hasSecretKey: boolean;
-  problem: string | null;
+  /** Why it isn’t in the profile, although it should be. */
+  problem: { kind: string; text: string } | null;
 }
 
 const PROVIDERS: Record<string, { command: string; fields: { id: string; label: string; placeholder: string; option: string; isRequired?: boolean }[] }> = {
@@ -275,13 +323,15 @@ ${commandLine('slv env new')}`,
 async function showCreated({ environment: env, hasSecretKey, problem }: Created, provider: string): Promise<void> {
   const details = await ask<Details>('environment', { key: env.key });
   const isSelf = provider === 'password';
-  if (problem) say(`The environment exists, but SLV couldn’t add it to the profile: ${problem}`, 'bad');
+  const isRefused = problem?.kind === 'refused';
+  if (problem && !isRefused) say(`The environment exists, but SLV couldn’t add it to the profile: ${problem.text}`, 'bad');
   openDialog({
     title: `${env.name} is ready`,
     icon: 'check',
     guide: isSelf ? 'pass-on-an-environment' : hasSecretKey ? 'a-machine-with-a-plain-key' : 'which-key-slv-uses',
     body: html`<div class="env-details">
 ${hasSecretKey && html`${hidden('Secret key', env.key, 'key', 'SLV doesn’t keep it, so this is the only moment to save it. Store it as SLV_ENV_SECRET_KEY where the machine runs.')}`}
+${isRefused && html`<div class="passage"><div><h3>${icon('branch')}Not in your profile yet</h3><p>${problem.text} SLV can put the new environment on a branch of its own, where others can look at it.</p></div><div class="passage-line"><button type="button" class="button" data-do="propose-environment" data-id="${env.key}">Put it on a branch</button></div></div>`}
 ${details.binding && !isSelf && hidden('Secret binding', env.key, 'binding', 'Set it as SLV_ENV_SECRET_BINDING where the machine runs. It only works with the permission to use the KMS key.')}
 ${isSelf && html`<p class="sheet-lead">SLV uses it on this computer from now on. Send your definition to somebody who can read the vaults of your team, and they can give you access.</p>`}
 ${details.definition ? passage('Definition', details.definition, 'Copied the definition', DEFINITION_HINT) : ''}
@@ -327,22 +377,28 @@ when({
       `Make ${nameOf(env)} the root environment?`,
       'It gets access to every vault that somebody in your team creates or shares from now on. There can only be one, and SLV can’t change it later.',
       'Make it the root environment',
-      async () => {
-        await ask('environment.root', { key: env.key });
-        await refresh();
-        say(`${nameOf(env)} is the root environment now`);
-      },
+      () => changeList('environment.root', { key: env.key }, `${nameOf(env)} is the root environment now`),
       'shield',
     );
   },
   'remove-environment': ({ dataset }) => {
     const env = byKey(dataset.id!);
     closeAll();
-    confirm(`Remove ${nameOf(env)} from ${profileName()}?`, 'Your team doesn’t find it by its name any more. It can still read every vault that it has access to, so take that away first.', 'Remove', async () => {
-      await ask('environment.remove', { key: env.key });
-      await refresh();
-      say(`Removed ${nameOf(env)}`);
-    });
+    confirm(`Remove ${nameOf(env)} from ${profileName()}?`, 'Your team doesn’t find it by its name any more. It can still read every vault that it has access to, so take that away first.', 'Remove', () => changeList('environment.remove', { key: env.key }, `Removed ${nameOf(env)}`));
+  },
+  // The dialog stays open, because it may show a secret key that nobody can get again.
+  'propose-environment': async (button) => {
+    const place = button.closest('.passage')!;
+    button.classList.add('busy');
+    try {
+      const { proposal } = await propose('environment.add', { key: button.dataset.id });
+      if (!proposal) return place.remove();
+      const link = pullRequest(proposal);
+      fill(place, html`<div><h3>${icon('branch')}Waiting for a review</h3>${waiting(proposal)}</div>${link && html`<div class="passage-line">${link}</div>`}`);
+      place.querySelector('a')?.focus();
+    } finally {
+      button.classList.remove('busy');
+    }
   },
   'register-self': () => {
     openDialog({

@@ -15,9 +15,9 @@ Ideas that somebody has thought about, but not built yet.
   somebody gets access. So this is only about the rest, such as `slv env ls`.
 - **A minimum version of SLV:** whoever has an older one is told to update. Versions from before that rule
   don't know it.
-- **Changes to the list only with a review:** this needs more thought first. A Git server can enforce that
-  itself with a protected branch, and SLV shows its reason if it refuses a change. SLV could make it easier:
-  push the change to a branch of its own, and show the link for the pull request.
+- **Changes to the profile only with a review:** a Git server can enforce that itself with a protected branch.
+  SLV then offers to put a change on a branch of its own. A rule could make SLV do that in any case, for teams
+  whose server can't protect a branch. Until then, everybody has to think of `--propose` there.
 
 **What applies to all of them:**
 

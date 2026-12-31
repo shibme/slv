@@ -1,13 +1,15 @@
 //! Profiles in a Git repository, with libgit2. The Rust library `gix` can't push yet.
 
 use crate::commons;
-use crate::profiles::ProfileError;
+use crate::profiles::{ProfileError, Proposal};
 use git2::{
-    Commit, Cred, CredentialType, FetchOptions, IndexAddOption, PushOptions, RemoteCallbacks,
-    Repository, ResetType, Signature,
+    Commit, Cred, CredentialType, Direction, FetchOptions, IndexAddOption, PushOptions, Remote,
+    RemoteCallbacks, Repository, ResetType, Signature,
 };
+use percent_encoding::percent_decode_str;
 use regex::Regex;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::iter;
 use std::path::Path;
 use std::sync::Once;
 
@@ -16,6 +18,8 @@ const CONNECT_TIMEOUT_MS: i32 = 10_000;
 const SERVER_TIMEOUT_MS: i32 = 60_000;
 /// More than any server has to say about a refusal.
 const MAX_EXPLANATION: usize = 500;
+/// The folder for branches with a change that somebody has to look at first.
+const OWN_BRANCHES: &str = "slv";
 
 const GIT_URL_REGEX_PATTERN: &str = r"(?i)^(?:(https?|git|ssh)://[A-Za-z0-9_.@\-~:/]+\.git|git@[A-Za-z0-9_.\-]+:[A-Za-z0-9_./~\-]+\.git)$";
 
@@ -311,7 +315,12 @@ fn pull_impl(
     Ok(only_here)
 }
 
-fn commit_impl(dir: &str, config: &BTreeMap<String, String>, message: &str) -> Result<(), String> {
+/// Returns false if there is nothing to commit.
+fn commit_impl(
+    dir: &str,
+    config: &BTreeMap<String, String>,
+    message: &str,
+) -> Result<bool, String> {
     let repo = open_repo(dir)?;
     let mut index = repo.index().map_err(map_git_error)?;
     index
@@ -322,6 +331,13 @@ fn commit_impl(dir: &str, config: &BTreeMap<String, String>, message: &str) -> R
         .map_err(map_git_error)?;
     index.write().map_err(map_git_error)?;
     let tree_id = index.write_tree().map_err(map_git_error)?;
+    let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
+    if parent
+        .as_ref()
+        .is_some_and(|last| last.tree_id() == tree_id)
+    {
+        return Ok(false);
+    }
     let tree = repo.find_tree(tree_id).map_err(map_git_error)?;
 
     let mut name = config
@@ -346,7 +362,6 @@ fn commit_impl(dir: &str, config: &BTreeMap<String, String>, message: &str) -> R
         }
     }
     let signature = Signature::now(&name, &email).map_err(map_git_error)?;
-    let parent = repo.head().ok().and_then(|head| head.peel_to_commit().ok());
     let parents: Vec<&Commit<'_>> = parent.iter().collect();
     repo.commit(
         Some("HEAD"),
@@ -357,13 +372,12 @@ fn commit_impl(dir: &str, config: &BTreeMap<String, String>, message: &str) -> R
         &parents,
     )
     .map_err(map_git_error)?;
-    Ok(())
+    Ok(true)
 }
 
 /// Why a server has refused a change. GitHub, GitLab and others explain it in what they say
 /// meanwhile, between lines about their progress.
-fn explain_refusal(status: &str, said: &[u8]) -> String {
-    let said = String::from_utf8_lossy(said);
+fn explain_refusal(status: &str, said: &str) -> String {
     let lines = said.split(['\n', '\r']).map(str::trim);
     let lines = lines.map(|line| line.trim_start_matches("error:").trim_start());
     let lines: Vec<_> = lines
@@ -374,6 +388,33 @@ fn explain_refusal(status: &str, said: &[u8]) -> String {
         true => status.to_string(),
         false => format!("{status} ({said})"),
     }
+}
+
+/// Sends something to the server. Returns why it has refused that, if it has, and what else it says.
+fn send(
+    remote: &mut Remote<'_>,
+    auth: &GitAuth,
+    refspec: &str,
+) -> Result<(Option<String>, String), String> {
+    let (mut refusal, mut said) = (None, Vec::new());
+    let mut callbacks = callbacks(auth);
+    // To take the data but not the change is no error for libgit2, so it only tells that here.
+    callbacks.push_update_reference(|_, status| {
+        refusal = status.map(str::to_string);
+        Ok(())
+    });
+    callbacks.sideband_progress(|text| {
+        said.extend(text.iter().take(MAX_EXPLANATION * 10));
+        true
+    });
+    let mut push_options = PushOptions::new();
+    push_options.remote_callbacks(callbacks);
+    let result = remote.push(&[refspec], Some(&mut push_options));
+    drop(push_options);
+    result.map_err(map_git_error)?;
+    let said = String::from_utf8_lossy(&said).into_owned();
+    let refusal = refusal.map(|status| explain_refusal(&status, &said));
+    Ok((refusal, said))
 }
 
 /// Returns why the server has refused the change, if it has.
@@ -390,23 +431,65 @@ fn push_impl(
         .find_remote("origin")
         .map_err(|e| format!("failed to find git remote origin: {e}"))?;
     let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    let (mut refusal, mut said) = (None, Vec::new());
-    let mut callbacks = callbacks(&auth);
-    // To take the data but not the change is no error for libgit2, so it only tells that here.
-    callbacks.push_update_reference(|_, status| {
-        refusal = status.map(str::to_string);
-        Ok(())
+    Ok(send(&mut remote, &auth, &refspec)?.0)
+}
+
+/// A name for a branch of a change, which no other one has.
+fn free_branch(change: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    // Git can't have a branch and a folder with the same name.
+    let separator = if is_taken(OWN_BRANCHES) { '-' } else { '/' };
+    let name = format!("{OWN_BRANCHES}{separator}{change}");
+    let others = (2..).map(|number| format!("{name}-{number}"));
+    let mut names = iter::once(name.clone()).chain(others);
+    names.find(|name| !is_taken(name)).unwrap_or(name)
+}
+
+/// Where the server offers to open a pull request for the branch, whatever it calls that. It may name
+/// other addresses as well.
+fn find_link(said: &str, branch: &str) -> Option<String> {
+    let is_link = |word: &&str| word.starts_with("https://") || word.starts_with("http://");
+    let is_for_branch =
+        |link: &&str| (percent_decode_str(link).decode_utf8_lossy()).contains(branch);
+    let mut links = said.split_whitespace().filter(is_link);
+    links.find(is_for_branch).map(str::to_string)
+}
+
+/// Puts the newest commit on a branch of its own.
+fn propose_impl(
+    dir: &str,
+    config: &BTreeMap<String, String>,
+    allow_file_url: bool,
+    ssh_auth_sock: Option<&str>,
+    change: &str,
+) -> Result<Result<Proposal, ProfileError>, String> {
+    let auth = auth_for(config, allow_file_url, ssh_auth_sock)?;
+    let repo = open_repo(dir)?;
+    let into = current_branch(&repo)?;
+    let head = repo.head().and_then(|head| head.peel_to_commit());
+    let commit = head.map_err(map_git_error)?.id();
+    // Without a name, libgit2 doesn't keep a copy of the new branch, which nobody needs here.
+    let mut remote = repo
+        .find_remote("origin")
+        .and_then(|origin| repo.remote_anonymous(origin.url()?))
+        .map_err(|e| format!("failed to find git remote origin: {e}"))?;
+    let mut connection = remote
+        .connect_auth(Direction::Push, Some(callbacks(&auth)), None)
+        .map_err(map_git_error)?;
+    let on_server = connection.list().map_err(map_git_error)?.iter();
+    let on_server: BTreeSet<_> = on_server.map(|head| head.name().to_string()).collect();
+    let branch = free_branch(change, |name| {
+        on_server.contains(&format!("refs/heads/{name}"))
     });
-    callbacks.sideband_progress(|text| {
-        said.extend(text.iter().take(MAX_EXPLANATION * 10));
-        true
-    });
-    let mut push_options = PushOptions::new();
-    push_options.remote_callbacks(callbacks);
-    let result = remote.push(&[refspec.as_str()], Some(&mut push_options));
-    drop(push_options);
-    result.map_err(map_git_error)?;
-    Ok(refusal.map(|status| explain_refusal(&status, &said)))
+    let refspec = format!("{commit}:refs/heads/{branch}");
+    let (refusal, said) = send(connection.remote(), &auth, &refspec)?;
+    Ok(match refusal {
+        Some(reason) => Err(ProfileError::RefusedBranch(branch, reason)),
+        None => Ok(Proposal {
+            link: find_link(&said, &branch),
+            branch,
+            into,
+        }),
+    })
 }
 
 pub(crate) fn setup(dir: &str, config: &BTreeMap<String, String>) -> Result<(), String> {
@@ -419,15 +502,33 @@ pub(crate) fn pull(dir: &str, config: &BTreeMap<String, String>) -> Result<usize
     pull_impl(dir, config, false, sock.as_deref())
 }
 
+/// Makes a change for everybody, unless there is none.
 pub(crate) fn push(
     dir: &str,
     config: &BTreeMap<String, String>,
     message: &str,
 ) -> Result<(), ProfileError> {
     let sock = std::env::var("SSH_AUTH_SOCK").ok();
-    commit_impl(dir, config, message).map_err(ProfileError::Message)?;
+    if !commit_impl(dir, config, message).map_err(ProfileError::Message)? {
+        return Ok(());
+    }
     let refusal = push_impl(dir, config, false, sock.as_deref()).map_err(ProfileError::Message)?;
     refusal.map_or(Ok(()), |reason| Err(ProfileError::Refused(reason)))
+}
+
+/// Puts a change on a branch of its own, with `change` in its name. Nothing comes back if there is none.
+pub(crate) fn propose(
+    dir: &str,
+    config: &BTreeMap<String, String>,
+    message: &str,
+    change: &str,
+) -> Result<Option<Proposal>, ProfileError> {
+    let sock = std::env::var("SSH_AUTH_SOCK").ok();
+    if !commit_impl(dir, config, message).map_err(ProfileError::Message)? {
+        return Ok(None);
+    }
+    let proposal = propose_impl(dir, config, false, sock.as_deref(), change);
+    proposal.map_err(ProfileError::Message)?.map(Some)
 }
 
 #[cfg(test)]
@@ -571,7 +672,7 @@ mod tests {
 
     #[test]
     fn a_refusal_comes_with_the_words_of_the_server() {
-        let github = b"Resolving deltas:   0% (0/1)\rResolving deltas: 100% (1/1), done.\n\
+        let github = "Resolving deltas:   0% (0/1)\rResolving deltas: 100% (1/1), done.\n\
             error: GH006: Protected branch update failed for refs/heads/main.\n\
             error: Changes must be made through a pull request.\n";
         assert_eq!(
@@ -581,11 +682,102 @@ mod tests {
         );
         let gitlab = "\nGitLab: You are not allowed to push code to protected branches.\n\n";
         assert_eq!(
-            explain_refusal("pre-receive hook declined", gitlab.as_bytes()),
+            explain_refusal("pre-receive hook declined", gitlab),
             "pre-receive hook declined (GitLab: You are not allowed to push code to protected branches.)"
         );
-        assert_eq!(explain_refusal("stale info", b"\n"), "stale info");
-        assert!(explain_refusal("no", "é".repeat(5000).as_bytes()).len() < 1100);
+        assert_eq!(explain_refusal("stale info", "\n"), "stale info");
+        assert!(explain_refusal("no", &"é".repeat(5000)).len() < 1100);
+    }
+
+    #[test]
+    fn a_change_can_wait_on_a_branch_of_its_own() {
+        let work = test_dir("git-proposal");
+        let config = git_config(&new_remote(&work));
+        let dir = work.join("mine").to_str().unwrap().to_string();
+        setup_impl(&dir, &config, true, None).unwrap();
+        let list = Path::new(&dir).join("environments.yaml");
+        let propose = |content: &str| {
+            fs::write(&list, content).unwrap();
+            assert!(commit_impl(&dir, &config, "Add dana").unwrap());
+            let proposal = propose_impl(&dir, &config, true, None, "add-dana").unwrap();
+            undo(&dir).unwrap();
+            proposal
+        };
+        let proposal = |branch: &str| Proposal {
+            branch: branch.to_string(),
+            into: "main".to_string(),
+            link: None,
+        };
+        assert_eq!(propose("one"), Ok(proposal("slv/add-dana")));
+        assert_eq!(propose("two"), Ok(proposal("slv/add-dana-2")));
+        let server = Repository::open(work.join("remote.git")).unwrap();
+        let content_of = |branch: &str| {
+            let file = server.revparse_single(&format!("{branch}:environments.yaml"));
+            Some(file.ok()?.peel_to_blob().unwrap().content().to_vec())
+        };
+        assert_eq!(content_of("slv/add-dana").unwrap(), b"one");
+        assert_eq!(content_of("slv/add-dana-2").unwrap(), b"two");
+        // Nobody has it before somebody has looked at it, and that includes this computer.
+        assert_eq!(content_of("main"), None);
+        assert_eq!(pull_impl(&dir, &config, true, None), Ok(0));
+        assert!(!list.exists());
+        let here = open_repo(&dir).unwrap();
+        assert!(here.revparse_single("origin/slv/add-dana").is_err());
+
+        // The server can refuse that as well.
+        let lock = work.join("remote.git/refs/heads/slv/add-dana-3.lock");
+        fs::write(&lock, "").unwrap();
+        match propose("three") {
+            Err(ProfileError::RefusedBranch(branch, reason)) => {
+                assert_eq!(branch, "slv/add-dana-3");
+                assert!(reason.contains("lock"), "{reason}");
+            }
+            result => panic!("{result:?}"),
+        }
+        // Without a difference, there is nothing to look at.
+        assert!(!commit_impl(&dir, &config, "Add nobody").unwrap());
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    #[test]
+    fn a_branch_for_a_change_gets_a_name_that_is_free() {
+        for (taken, name) in [
+            (&[][..], "slv/add-dana"),
+            (&["main", "slv/add-dan", "add-dana"], "slv/add-dana"),
+            (&["slv/add-dana", "slv/add-dana-3"], "slv/add-dana-2"),
+            // The list itself may be on such a branch.
+            (&["slv"], "slv-add-dana"),
+            (&["slv", "slv-add-dana"], "slv-add-dana-2"),
+        ] {
+            assert_eq!(free_branch("add-dana", |name| taken.contains(&name)), name);
+        }
+    }
+
+    #[test]
+    fn a_server_says_where_to_open_a_pull_request() {
+        let github = "\nCreate a pull request for 'slv/add-dana' on GitHub by visiting:\n     \
+            https://github.com/our-team/profile/pull/new/slv/add-dana\n\n";
+        let gitlab = "\nTo create a merge request for slv/add-dana, visit:\n  https://gitlab.com/our-team/\
+            profile/-/merge_requests/new?merge_request%5Bsource_branch%5D=slv%2Fadd-dana\n\n";
+        let bitbucket = "\nCreate pull request for slv/add-dana:\n  \
+            https://bitbucket.org/our-team/profile/pull-requests/new?source=slv/add-dana&t=1\n";
+        let gitea = "\nCreate a new pull request for 'slv/add-dana':\n  \
+            http://git.example.com/our-team/profile/pulls/new/slv/add-dana\n";
+        for said in [github, gitlab, bitbucket, gitea] {
+            let mut words = said.split_whitespace();
+            let link = words.find(|word| word.starts_with("http")).unwrap();
+            assert_eq!(find_link(said, "slv/add-dana").as_deref(), Some(link));
+            // There are also other servers and hooks, and not every address is meant for this.
+            let said = format!("Our rules: https://wiki.example.com/rules\n{said}");
+            assert_eq!(find_link(&said, "slv/add-dana").as_deref(), Some(link));
+            assert_eq!(find_link(&said, "slv/add-bob"), None);
+        }
+        let link = "https://github.com/our-team/profile/pull/new/slv/add-zo%C3%AB";
+        assert_eq!(find_link(link, "slv/add-zoë").as_deref(), Some(link));
+        assert_eq!(
+            find_link("Processing changes: refs: 1, new: 1, done", "x"),
+            None
+        );
     }
 
     #[test]

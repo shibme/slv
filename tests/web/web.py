@@ -455,17 +455,8 @@ def team(browser: Browser, home: Home) -> None:
         gitserver.git("add", ".", cwd=clone)
         gitserver.git("commit", "--quiet", "-m", "Only let the team in", cwd=clone)
         gitserver.git("push", "--quiet", cwd=clone)
-        hook = bare / "hooks" / "update"
-        hook.write_text("#!/bin/sh\necho 'error: Changes must be made through a pull request.' >&2\nexit 1\n")
-        hook.chmod(0o755)
-        page.locator(".env-card", has_text="prod").click()
-        visit.dialog().locator("[data-do=remove-environment]").click()
-        visit.dialog().locator("button[type=submit]").click()
-        expect(visit.dialog()).to_contain_text("The server has refused the change: ")
-        expect(visit.dialog()).to_contain_text("Changes must be made through a pull request.")
-        page.keyboard.press("Escape")
-        expect(page.locator("dialog")).to_have_count(0)
-        expect(page.locator(".env-card", has_text="prod")).to_be_visible()
+        gitserver.protect(bare)
+        check_proposals(visit, bare)
 
         visit.go("vaults")
         page.locator("[data-do=new-vault]").first.click()
@@ -492,6 +483,79 @@ def team(browser: Browser, home: Home) -> None:
         expect(page.locator("dialog")).to_have_count(0)
         expect(page.locator(".reader")).to_have_count(3)
     server.shutdown()
+
+
+def check_proposals(visit: Visit, bare: pathlib.Path) -> None:
+    """If the server only takes changes with a review, they can wait on a branch of their own."""
+    page, title = visit.page, visit.page.locator("dialog.sheet:last-of-type h2").first
+
+    def branches() -> list[str]:
+        return gitserver.git("branch", "--format=%(refname:short)", cwd=bare).split()
+
+    def listed(branch: str) -> str:
+        return gitserver.git("show", f"{branch}:environments.yaml", cwd=bare)
+
+    def check_link(place: Locator, branch: str) -> None:
+        expect(place).to_contain_text(f"It is on the branch {branch}.")
+        expect(place).to_contain_text("The profile stays as it is until somebody merges that into main.")
+        link = place.get_by_role("link", name="Open the pull request")
+        expect(link).to_have_attribute("href", f"https://git.example.com/our-team/profile/pull/new/{branch}")
+        expect(link).to_have_attribute("target", "_blank")
+        expect(link).to_be_focused()
+
+    # Whoever says no is where they have been before, and nothing has changed.
+    prod = page.locator(".env-card", has_text="prod")
+    prod.click()
+    visit.dialog().locator("[data-do=remove-environment]").click()
+    visit.dialog().locator("button[type=submit]").click()
+    expect(title).to_have_text("Put it on a branch?")
+    expect(visit.dialog()).to_contain_text("Your team reviews changes to the profile team first.")
+    page.keyboard.press("Escape")
+    expect(title).to_have_text("Remove prod from team?")
+    assert branches() == ["main"], branches()
+
+    visit.dialog().locator("button[type=submit]").click()
+    expect(title).to_have_text("Put it on a branch?")
+    visit.dialog().locator("button[type=submit]").click()
+    expect(title).to_have_text("Your change waits for a review")
+    check_link(visit.dialog(), "slv/remove-prod")
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(prod).to_be_visible()
+    assert "name: prod" in listed("main") and "name: prod" not in listed("slv/remove-prod")
+
+    # The secret key of a new environment is only there once, so its dialog has to stay.
+    page.locator("[data-do=new-environment]").click()
+    visit.dialog().locator("[name=name]").fill("dana")
+    visit.dialog().locator("button[type=submit]").click()
+    expect(title).to_have_text("dana is ready")
+    place = visit.dialog().locator(".passage", has_text="Not in your profile yet")
+    expect(place).to_contain_text("Your team reviews changes to the profile team first.")
+    place.get_by_role("button", name="Put it on a branch").click()
+    check_link(visit.dialog().locator(".passage", has_text="Waiting for a review"), "slv/add-dana")
+    visit.dialog().locator("[data-do=reveal-part][data-part=key]").click()
+    expect(visit.dialog().locator(".secret-passage code").first).to_contain_text("SLV_ESK_")
+    page.keyboard.press("Escape")
+    expect(page.locator("dialog")).to_have_count(0)
+    expect(page.locator(".env-card", has_text="dana")).to_have_count(0)
+    assert "name: dana" in listed("slv/add-dana") and "name: prod" in listed("slv/add-dana")
+    assert branches() == ["main", "slv/add-dana", "slv/remove-prod"], branches()
+
+    # Any other reason comes from the server itself. Some don't take a branch either.
+    gitserver.protect(bare, "refs/heads/*")
+    prod.click()
+    visit.dialog().locator("[data-do=edit-environment]").click()
+    visit.dialog().locator("[name=email]").fill("team@example.com")
+    visit.dialog().locator("button[type=submit]").click()
+    expect(title).to_have_text("Put it on a branch?")
+    visit.dialog().locator("button[type=submit]").click()
+    expect(visit.dialog()).to_contain_text("The server has refused the branch slv/change-prod: ")
+    expect(visit.dialog()).to_contain_text("Changes must be made through a pull request.")
+    page.keyboard.press("Escape")
+    expect(title).to_have_text("Change prod")
+    expect(visit.dialog().locator("[name=email]")).to_have_value("team@example.com")
+    visit.dialog().get_by_role("button", name="Cancel").click()
+    expect(page.locator("dialog")).to_have_count(0)
 
 
 def history(browser: Browser, home: Home) -> None:

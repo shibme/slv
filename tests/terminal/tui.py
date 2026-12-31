@@ -209,6 +209,40 @@ def check_early_keys(base: pathlib.Path, env: dict[str, str]) -> str:
     return problem or follow(remove, base, env, b"y\x03")
 
 
+def check_review(base: pathlib.Path, env: dict[str, str]) -> str:
+    """If the server only takes changes to a profile with a review, they can wait on a branch of their own."""
+    server, bare, env = use_git(base / "review", env)
+    gitserver.protect(bare)
+    question, link = "Put this change on a branch of its own?", "https://git.example.com/our-team/profile/pull/new/"
+    still_there = "EDS has been copied to clipboard"  # A dialog covers that as well.
+    remove = [(b"3", NO_DIALOG), (b"d", "Are you sure")]
+    # Pressing a key twice while the server is busy doesn't answer the next question before anybody has seen it.
+    refused = [*remove, (b"yy", question)]
+    create = [
+        (b"3", NO_DIALOG), (b"a", "Select Provider"), (b"\x1b[B\r", "Environment Metadata"),
+        (b"dana\x13", "Add to active profile"), (b" \x13", question),
+    ]
+    try:
+        for steps, branches in [
+            ([*refused, (b"\x1b", NO_DIALOG)], ["main"]),
+            ([*refused, (b"\r", f"{link}slv/remove-bob"), (b"\x1b", NO_DIALOG)], ["main", "slv/remove-bob"]),
+            # The secret key is only there once, so it has to be there afterwards.
+            ([*create, (b"\r", f"{link}slv/add-dana"), (b"\x1b", still_there), (b"\x1b[B" * 4 + b"x", "SLV_ESK_")],
+             ["main", "slv/add-dana", "slv/remove-bob"]),
+        ]:
+            if problem := follow(steps, base, env):
+                return problem
+            there = gitserver.git("branch", "--format=%(refname:short)", cwd=bare).split()
+            if there != branches:
+                return f"the server has {there} instead of {branches}"
+        listed = {name: gitserver.git("show", f"{name}:environments.yaml", cwd=bare) for name in there}
+        names = {branch: [name for name in ("bob", "dana") if f"name: {name}" in text] for branch, text in listed.items()}
+        wanted = {"main": ["bob"], "slv/add-dana": ["bob", "dana"], "slv/remove-bob": []}
+        return "" if names == wanted else f"the branches have {names} instead of {wanted}"
+    finally:
+        server.shutdown()
+
+
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_: object) -> None:
         pass
@@ -580,6 +614,7 @@ def main() -> int:
             check_root_environment,
             check_rule_of_team,
             check_early_keys,
+            check_review,
         )
         problem = next(filter(None, (check(base, env) for check in checks)), "")
         if problem:

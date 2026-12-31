@@ -28,7 +28,7 @@ use slv_core::helpers;
 use slv_core::history::Names;
 use slv_core::input;
 use slv_core::notices;
-use slv_core::profiles::{self, Profile, ProfileError};
+use slv_core::profiles::{self, Change, Profile, ProfileError, Proposal};
 use slv_core::session;
 use slv_core::settings::Action;
 use slv_core::vaults::{Vault, VaultError, is_vault_file_name};
@@ -159,6 +159,9 @@ enum EnvCommands {
         /// Make it the root environment, which gets access to every new vault
         #[arg(long = "root")]
         root: bool,
+        /// Put the change on a branch of its own, so that others can review it first
+        #[arg(long = "propose")]
+        propose: bool,
     },
     /// List the environments of the active profile
     #[command(name = "ls", aliases = ["list", "search", "find", "get"])]
@@ -203,6 +206,9 @@ enum EnvCommands {
         /// The environment of the current Kubernetes cluster
         #[arg(long = "env-k8s")]
         env_k8s: bool,
+        /// Put the change on a branch of its own, so that others can review it first
+        #[arg(long = "propose")]
+        propose: bool,
         /// Don't ask
         #[arg(short = 'y', long = "yes")]
         yes: bool,
@@ -316,6 +322,9 @@ struct EnvNewService {
     /// Also add it to the active profile
     #[arg(long = "add", global = true)]
     add: bool,
+    /// The same on a branch of its own, so that others can review it first
+    #[arg(long = "propose", global = true)]
+    propose: bool,
     #[command(subcommand)]
     sub: EnvNewServiceSub,
 }
@@ -394,6 +403,9 @@ struct EnvNewUser {
     /// Also add it to the active profile, without its binding
     #[arg(long = "add")]
     add: bool,
+    /// The same on a branch of its own, so that others can review it first
+    #[arg(long = "propose")]
+    propose: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -1152,24 +1164,30 @@ fn handle_env(command: EnvCommands) -> Result<(), Failure> {
                 EnvNewSub::User(user) => create_own_env(user, pq, new.format),
             }
         }
-        EnvCommands::Add { env_def, root } => {
+        EnvCommands::Add {
+            env_def,
+            root,
+            propose,
+        } => {
             let env = Environment::from_def_str(&env_def)?;
             let mut profile = profile_to_change()?;
             let name = name_of(&env);
-            if root {
-                profile.set_root(env)?;
-                done!(
-                    "{name} is the root environment of the profile {} now",
-                    profile.name()
-                );
-                return Ok(());
-            }
             let known = profile.list_known_envs().unwrap_or_default();
             let is_known = known.iter().any(|known| known.public_key == env.public_key);
-            profile.put_env(env)?;
-            match is_known {
-                true => done!("Updated {name} in the profile {}", profile.name()),
-                false => done!("Added {name} to the profile {}", profile.name()),
+            let change = match root {
+                true => Change::Root(env),
+                false => Change::Put(env),
+            };
+            let branch = Branch::new(propose, true);
+            if change_profile(&mut profile, &change, branch)?.is_done()? {
+                let profile = profile.name();
+                match (root, is_known) {
+                    (true, _) => {
+                        done!("{name} is the root environment of the profile {profile} now")
+                    }
+                    (_, true) => done!("Updated {name} in the profile {profile}"),
+                    _ => done!("Added {name} to the profile {profile}"),
+                }
             }
             Ok(())
         }
@@ -1203,6 +1221,7 @@ fn handle_env(command: EnvCommands) -> Result<(), Failure> {
             env_search,
             env_self,
             env_k8s,
+            propose,
             yes,
         } => {
             let mut profile = profile_to_change()?;
@@ -1229,13 +1248,12 @@ fn handle_env(command: EnvCommands) -> Result<(), Failure> {
                 let advice = "Run this in a terminal, or add --yes.";
                 confirm(&question, Failure::from(otherwise).with_advice(advice))?;
             }
-            for env in &envs {
-                profile.delete_env(&env.public_key)?;
-                done!(
-                    "Removed {} from the profile {}",
-                    name_of(env),
-                    profile.name()
-                );
+            let names: Vec<_> = envs.iter().map(name_of).collect();
+            let branch = Branch::new(propose, !yes);
+            if change_profile(&mut profile, &Change::Remove(envs), branch)?.is_done()? {
+                for name in names {
+                    done!("Removed {name} from the profile {}", profile.name());
+                }
             }
             note!("This doesn't change who can read a vault. `slv vault access rm` does.");
             Ok(())
@@ -1321,7 +1339,8 @@ fn create_service_env(
         let failure = Failure::wrong_use("the new environment needs a name");
         return Err(failure.with_advice("Give it one with -n, such as -n ci."));
     }
-    let profile = service.add.then(profile_to_change).transpose()?;
+    let is_for_team = service.add || service.propose;
+    let profile = is_for_team.then(profile_to_change).transpose()?;
     let provider = match service.sub {
         EnvNewServiceSub::Direct => None,
         EnvNewServiceSub::Aws { arn, rsa_pubkey } => Some((
@@ -1377,14 +1396,15 @@ fn create_service_env(
             "Keep the secret key in a safe place. SLV doesn't store it, so nobody can show it again."
         );
     }
-    add_to_profile(profile, env)
+    add_to_profile(profile, env, service.propose)
 }
 
 fn create_own_env(user: EnvNewUser, pq: bool, format: Option<DataFormat>) -> Result<(), Failure> {
     if let Some(own) = Environment::get_self() {
         confirm_other_self(&own)?;
     }
-    let profile = user.add.then(profile_to_change).transpose()?;
+    let is_for_team = user.add || user.propose;
+    let profile = is_for_team.then(profile_to_change).transpose()?;
     let policy = input::PasswordPolicy::default();
     let password = input::new_password_from_user(Some(&policy))?;
     let password = String::from_utf8_lossy(&password).into_owned();
@@ -1399,7 +1419,7 @@ fn create_own_env(user: EnvNewUser, pq: bool, format: Option<DataFormat>) -> Res
     note!(
         "Keep the secret binding in a safe place, such as a password manager. Without it, nobody can bring the environment back."
     );
-    add_to_profile(profile, env)
+    add_to_profile(profile, env, user.propose)
 }
 
 /// Only what somebody has chosen.
@@ -1422,16 +1442,121 @@ fn profile_to_change() -> Result<Profile, Failure> {
     }
 }
 
-fn add_to_profile(profile: Option<Profile>, env: Environment) -> Result<(), Failure> {
+/// When a change goes to a branch of its own, so that others can look at it first.
+#[derive(Clone, Copy)]
+enum Branch {
+    Always,
+    /// If the server doesn't take the change otherwise, and the user wants that
+    Offered,
+    /// Nobody may be asked.
+    Never,
+}
+
+impl Branch {
+    fn new(propose: bool, may_ask: bool) -> Self {
+        match (propose, may_ask) {
+            (true, _) => Self::Always,
+            (_, true) => Self::Offered,
+            _ => Self::Never,
+        }
+    }
+}
+
+/// What has become of a change to a profile
+enum Outcome {
+    Done,
+    /// It waits on a branch of its own.
+    Proposed,
+    Declined,
+}
+
+impl Outcome {
+    /// Returns false if the profile is still the same.
+    fn is_done(&self) -> Result<bool, Failure> {
+        match self {
+            Self::Done => Ok(true),
+            Self::Proposed => Ok(false),
+            Self::Declined => Err(Failure::declined("Nothing was changed.")),
+        }
+    }
+}
+
+fn change_profile(
+    profile: &mut Profile,
+    change: &Change,
+    on: Branch,
+) -> Result<Outcome, ProfileError> {
+    if !matches!(on, Branch::Always) {
+        let reason = match profile.change(change) {
+            Ok(()) => return Ok(Outcome::Done),
+            Err(ProfileError::Refused(reason)) => reason,
+            Err(error) => return Err(error),
+        };
+        let question = "Put this change on a branch of its own?";
+        let question = format!("{}\n{question}", profile.describe_refusal(&reason));
+        let answer = match on {
+            Branch::Never => None,
+            _ => input::offer(&printable(&question)),
+        };
+        match answer {
+            Some(true) => {}
+            Some(false) => return Ok(Outcome::Declined),
+            None => return Err(ProfileError::Refused(reason)),
+        }
+    }
+    let Some(proposal) = profile.propose(change)? else {
+        return Ok(Outcome::Done);
+    };
+    let Proposal { branch, into, link } = proposal;
+    done!("Sent the change to the branch {branch}");
+    note!(
+        "The profile {} stays as it is until somebody merges that into {into}.",
+        profile.name()
+    );
+    // Without this, nothing happens at all, so it is there with --quiet as well.
+    write_error(&one_line(&match link {
+        Some(link) => format!("Open the pull request: {link}"),
+        None => format!("Open a pull request for the branch {branch} on your Git server."),
+    }));
+    Ok(Outcome::Proposed)
+}
+
+/// Adds an environment that has just been created.
+fn add_to_profile(
+    profile: Option<Profile>,
+    env: Environment,
+    propose: bool,
+) -> Result<(), Failure> {
     let Some(mut profile) = profile else {
         return Ok(());
     };
     let name = name_of(&env);
-    profile.put_env(env).map_err(|error| {
-        let profile = profile.name();
-        format!("the environment was not added to the profile {profile}: {error}")
-    })?;
-    done!("Added {name} to the profile {}", profile.name());
+    let branch = Branch::new(propose, true);
+    let result = change_profile(&mut profile, &Change::Put(env), branch);
+    let profile = profile.name();
+    match result {
+        Ok(Outcome::Done) => done!("Added {name} to the profile {profile}"),
+        Ok(Outcome::Proposed) => {}
+        Ok(Outcome::Declined) => {
+            return Err(Failure::declined(format!(
+                "{name} was not added to the profile {profile}. `slv env add` can do that later."
+            )));
+        }
+        Err(error) => {
+            // The same command would only create one more environment.
+            let advice = match error {
+                ProfileError::Refused(_) => {
+                    "It exists now, so add it with `slv env add` and its definition. If your team reviews changes first, --propose puts it on a branch of its own."
+                }
+                ProfileError::RefusedBranch(..) => {
+                    "It exists now, so add it to environments.yaml yourself, on a branch that the server takes."
+                }
+                _ => "It exists now, so add it with `slv env add` and its definition.",
+            };
+            let text = format!("the environment was not added to the profile {profile}: {error}");
+            return Err(Failure::from(text).with_advice(advice));
+        }
+    }
     Ok(())
 }
 

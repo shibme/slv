@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import collections.abc
 import contextlib
 import fcntl
 import functools
@@ -416,6 +417,7 @@ def check_refused_change(base: pathlib.Path, env: dict[str, str]) -> None:
         assert proc.returncode == 1, f"{args}: {proc.returncode} {proc.stdout}{proc.stderr}"
         assert "the server has refused the change: " in proc.stderr, proc.stderr
         assert "Changes must be made through a pull request." in proc.stderr, proc.stderr
+        assert "--propose" in proc.stderr and "[Y/n]" not in proc.stderr, proc.stderr
         assert "\nAdded" not in proc.stderr and "Removed" not in proc.stderr, proc.stderr
         assert "name: bob" in (copy / "environments.yaml").read_text(), "the copy of the profile is gone"
 
@@ -426,25 +428,24 @@ def check_refused_change(base: pathlib.Path, env: dict[str, str]) -> None:
         run_isolated(["profile", "activate", "--name", "reviewed"], work, env)
         run_isolated(["env", "new", "service", "direct", "--name", "bob", "--add"], work, env)
 
-        hook = bare / "hooks" / "update"
-        hook.write_text("#!/bin/sh\necho 'error: Changes must be made through a pull request.' >&2\nexit 1\n")
-        hook.chmod(0o755)
+        gitserver.protect(bare)
         refused("env", "rm", "-s", "bob", "--yes")
         refused("env", "new", "service", "direct", "--name", "dana", "--add")
         assert names() == ["bob"], names()
+        check_proposals(bare, work, env, names)
 
         # Up to version 0.34.0, SLV believed in such a change, and could never update its copy again.
         (copy / "environments.yaml").write_text("environments: {}\n")
         gitserver.git("commit", "--quiet", "--all", "-m", "Removing environment", cwd=copy)
         assert names() == [], names()
-        hook.unlink()
+        (bare / "hooks/update").unlink()
         gitserver.git("clone", "--quiet", str(bare), "other", cwd=repositories)
         (repositories / "other/README.md").write_text("# With a review\n")
         gitserver.git("commit", "--quiet", "--all", "-m", "Say more", cwd=repositories / "other")
         gitserver.git("push", "--quiet", cwd=repositories / "other")
         warning = run_isolated(["profile", "sync"], work, env).stderr
         assert "a change to the profile reviewed never got from this computer to the server" in warning, warning
-        assert names() == ["bob"], names()
+        assert names() == ["bob", "dana"], names()
         assert "warning" not in run_isolated(["profile", "sync"], work, env).stderr
 
         # Several changes at the same time wait for each other, so all of them get to the others.
@@ -456,9 +457,84 @@ def check_refused_change(base: pathlib.Path, env: dict[str, str]) -> None:
             _, problem = proc.communicate(timeout=60)
             assert proc.returncode == 0, problem
         listed = gitserver.git("show", "main:environments.yaml", cwd=bare)
-        assert all(f"name: {name}\n" in listed for name in ["bob", *jobs]), listed
+        assert all(f"name: {name}\n" in listed for name in ["bob", "dana", *jobs]), listed
+
+        # If the server is gone, the new environment is still there, and nobody talks about a review.
+        server.shutdown()
+        server.server_close()
+        result = subprocess.run([*create, "eve"], cwd=work, env=env, capture_output=True, text=True, timeout=60)
+        assert result.returncode == 1 and "Secret Key: " in result.stdout, result
+        assert "It exists now, so add it with `slv env add` and its definition.\n" in result.stderr, result.stderr
     finally:
         server.shutdown()
+
+
+def check_proposals(
+    bare: pathlib.Path, work: pathlib.Path, env: dict[str, str], names: collections.abc.Callable[[], list[str]],
+) -> None:
+    """If the server only takes changes with a review, SLV can put them on a branch of their own."""
+
+    def branches() -> list[str]:
+        return gitserver.git("branch", "--format=%(refname:short)", cwd=bare).split()
+
+    def listed(branch: str) -> list[str]:
+        return sorted(re.findall(r"name: (.+)", gitserver.git("show", f"{branch}:environments.yaml", cwd=bare)))
+
+    created = run_isolated(["env", "new", "service", "direct", "--name", "dana", "--format", "json"], work, env)
+    dana = json.loads(created.stdout)["definition"]
+    add = ["env", "add", "--env-def", dana]
+    question = (
+        "Your team reviews changes to the profile reviewed first.\nPut this change on a branch of its own? [Y/n] "
+    )
+    for keys in ("n", "\x1b", "\x1b[200~y\r\x1b[201~n"):
+        code, shown = talk(add, [(question, keys)], work, env)
+        assert (code, shown) == (1, f"{question}n\nNothing was changed.\n"), f"{keys!r}: {code} {shown}"
+    # What somebody typed while the server was busy isn't an answer to this, such as an Enter behind the last answer.
+    for args, first in ((add, ("", "y\r\r")), (["env", "rm", "-s", "bob"], ("[y/N] ", "y\r"))):
+        code, shown = talk(args, [first, (question, "n")], work, env)
+        assert code == 1 and shown.endswith(f"{question}n\nNothing was changed.\n"), f"{code} {shown}"
+    assert branches() == ["main"], branches()
+
+    # An option that says "Don't ask" means every question.
+    code, shown = talk(["env", "rm", "-s", "bob", "--yes"], [], work, env)
+    assert code == 1 and "[Y/n]" not in shown and "--propose puts this one on a branch" in shown, f"{code} {shown}"
+    assert branches() == ["main"], branches()
+
+    # Whoever wants to add somebody most likely wants this as well, so Enter means yes here.
+    code, shown = talk(add, [(question, "\r")], work, env)
+    assert code == 0, shown
+    assert shown == (
+        f"{question}y\n"
+        "✓ Sent the change to the branch slv/add-dana\n"
+        "The profile reviewed stays as it is until somebody merges that into main.\n"
+        "Open the pull request: https://git.example.com/our-team/profile/pull/new/slv/add-dana\n"
+    ), shown
+    assert (names(), listed("main"), listed("slv/add-dana")) == (["bob"], ["bob"], ["bob", "dana"])
+    commit = gitserver.git("log", "-1", "--format=%an: %s", "slv/add-dana", cwd=bare)
+    assert commit == "Alice: Add the environment dana", commit
+
+    # A script says that in advance. So nobody has to wait for the server to refuse something first.
+    for args in (["rm", "-s", "bob", "--yes"], ["new", "service", "direct", "--name", "Carol (ops)"], add[1:]):
+        result = run_isolated(["env", *args, "--propose"], work, env)
+        assert "Sent the change to the branch slv/" in result.stderr and "slv/" not in result.stdout, result
+    proposed = ["main", "slv/add-carol-ops", "slv/add-dana", "slv/add-dana-2", "slv/remove-bob"]
+    assert (names(), branches()) == (["bob"], proposed), branches()
+    assert (listed("slv/remove-bob"), listed("slv/add-carol-ops")) == ([], ["Carol (ops)", "bob"])
+
+    # Once somebody has merged it, it is like every other change.
+    gitserver.git("update-ref", "refs/heads/main", "slv/add-dana", cwd=bare)
+    run_isolated(["profile", "sync"], work, env)
+    assert names() == ["bob", "dana"], names()
+    result = run_isolated([*add, "--propose"], work, env)
+    assert (result.stderr, branches()) == ("Updated dana in the profile reviewed\n", proposed), result
+
+    # Some servers don't take every branch either.
+    gitserver.protect(bare, "refs/heads/*")
+    result = subprocess.run(
+        [*SLV, "env", "rm", "-s", "bob", "--yes", "--propose"], cwd=work, env=env, capture_output=True, text=True,
+    )
+    assert result.returncode == 1 and "refused the branch slv/remove-bob-2: " in result.stderr, result
+    assert (names(), branches()) == (["bob", "dana"], proposed), branches()
 
 
 def main() -> int:

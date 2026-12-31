@@ -10,7 +10,7 @@ use slv_core::crypto::{PublicKey, SecretKey};
 use slv_core::environments::Environment;
 use slv_core::envproviders;
 use slv_core::export::{self, Entry, Format};
-use slv_core::profiles::{self, ProfileError};
+use slv_core::profiles::{self, Change, ProfileError};
 use slv_core::session;
 use slv_core::vaults::VaultError;
 use std::collections::BTreeMap;
@@ -301,17 +301,9 @@ impl App {
                 } else {
                     env.name.clone()
                 };
-                match profiles::get_active_profile() {
-                    Ok(mut profile) => match profile.put_env(env) {
-                        Ok(()) => {
-                            self.set_message(format!("Updated environment: {label}"));
-                            self.refresh_environments_page();
-                        }
-                        Err(error) => {
-                            self.show_error(format!("Error updating environment: {error}"))
-                        }
-                    },
-                    Err(error) => self.show_error(format!("No active profile: {error}")),
+                if self.change_profile(Change::Put(env), "Error updating environment") {
+                    self.set_message(format!("Updated environment: {label}"));
+                    self.refresh_environments_page();
                 }
             }
             FormKind::FilterVaults => {

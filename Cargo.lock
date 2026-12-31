@@ -4601,6 +4601,7 @@ dependencies = [
  "keyring-core",
  "kube",
  "pem",
+ "percent-encoding",
  "regex",
  "reqwest",
  "rpassword",

@@ -8,7 +8,7 @@ use slv_core::crypto::{PublicKey, SecretKey};
 use slv_core::environments::{Environment, SERVICE, USER};
 use slv_core::envproviders;
 use slv_core::notices;
-use slv_core::profiles;
+use slv_core::profiles::{self, Change, Profile, ProfileError, Proposal};
 use slv_core::session;
 use slv_core::vaults::{Vault, VaultItem};
 use std::collections::BTreeMap;
@@ -3710,21 +3710,11 @@ impl App {
             _ => return,
         }
         if push {
-            match profiles::get_active_profile() {
-                Ok(mut profile) => match profile.put_env(env.clone()) {
-                    Ok(()) => {
-                        self.set_message(format!("Successfully pushed {field} changes to profile"));
-                    }
-                    Err(error) => {
-                        self.show_error(format!("Error pushing changes to profile: {error}"));
-                        return;
-                    }
-                },
-                Err(error) => {
-                    self.show_error(format!("Error getting active profile: {error}"));
-                    return;
-                }
+            let change = Change::Put(env.clone());
+            if !self.change_profile(change, "Error pushing changes to profile") {
+                return;
             }
+            self.set_message(format!("Successfully pushed {field} changes to profile"));
         } else {
             self.set_message(format!("Applied temporary local change to {field}"));
         }
@@ -3849,17 +3839,74 @@ impl App {
             "Delete",
             "Cancel",
             true,
-            move |app| match profiles::get_active_profile() {
-                Ok(mut profile) => match profile.delete_env(&env.public_key) {
-                    Ok(_) => {
-                        app.set_message(format!("Deleted environment: {label}"));
-                        app.refresh_environments_page();
-                    }
-                    Err(error) => app.show_error(format!("Error deleting environment: {error}")),
-                },
-                Err(error) => app.show_error(format!("No active profile: {error}")),
+            move |app| {
+                let change = Change::Remove(vec![env]);
+                if app.change_profile(change, "Error deleting environment") {
+                    app.set_message(format!("Deleted environment: {label}"));
+                    app.refresh_environments_page();
+                }
             },
         );
+    }
+
+    /// Changes the active profile. Returns false if it is still the same, and tells the user why. If its
+    /// server doesn't take the change, it can go to a branch of its own.
+    pub(crate) fn change_profile(&mut self, change: Change, problem: &str) -> bool {
+        let mut profile = match profiles::get_active_profile() {
+            Ok(profile) => profile,
+            Err(error) => {
+                self.show_error(format!("No active profile: {error}"));
+                return false;
+            }
+        };
+        match profile.change(&change) {
+            Ok(()) => return true,
+            Err(ProfileError::Refused(reason)) => self.offer_branch(profile, change, &reason),
+            Err(error) => self.show_error(format!("{problem}: {error}")),
+        }
+        false
+    }
+
+    fn offer_branch(&mut self, mut profile: Profile, change: Change, reason: &str) {
+        self.show_confirm(
+            "Review Required",
+            format!(
+                "{}\n\nPut this change on a branch of its own?",
+                profile.describe_refusal(reason)
+            ),
+            "Put on Branch",
+            "Cancel",
+            false,
+            move |app| match profile.propose(&change) {
+                Ok(Some(proposal)) => app.show_proposal(profile.name(), proposal),
+                Ok(None) => app.show_info("The profile is like this already."),
+                Err(error) => app.show_error(error.to_string()),
+            },
+        );
+        // Whoever wants to change the profile most likely wants this as well.
+        if let Some(Overlay::Confirm(question)) = &mut self.overlay {
+            question.selected = 1;
+        }
+    }
+
+    fn show_proposal(&mut self, profile: &str, proposal: Proposal) {
+        let mut lines = vec![
+            format!("Profile: {profile}"),
+            format!("Branch: {}", proposal.branch),
+            format!(
+                "Nothing changes until somebody merges it into {}.",
+                proposal.into
+            ),
+        ];
+        let (what, value) = match proposal.link {
+            Some(link) => ("Open the pull request:", link),
+            None => (
+                "Open a pull request for this branch on your Git server:",
+                proposal.branch,
+            ),
+        };
+        lines.push(what.to_string());
+        self.show_details("Change on a Branch", lines, value, false);
     }
 
     pub fn refresh_environments_page(&mut self) {
@@ -3881,35 +3928,16 @@ impl App {
         } else {
             env.name.clone()
         };
-        let mut profile = match profiles::get_active_profile() {
-            Ok(profile) => profile,
-            Err(error) => {
-                self.show_error(format!("No active profile: {error}"));
-                return;
-            }
+        let (change, message) = match as_root {
+            true => (
+                Change::Root(env),
+                format!("Set {label} as root environment"),
+            ),
+            false => (Change::Put(env), format!("Added environment: {label}")),
         };
-        if !profile.is_push_supported() {
-            self.show_error(format!(
-                "Profile ({}) does not support adding environments",
-                profile.name()
-            ));
-            return;
-        }
-        let result = if as_root {
-            profile.set_root(env)
-        } else {
-            profile.put_env(env)
-        };
-        match result {
-            Ok(()) => {
-                if as_root {
-                    self.set_message(format!("Set {label} as root environment"));
-                } else {
-                    self.set_message(format!("Added environment: {label}"));
-                }
-                self.refresh_environments_page();
-            }
-            Err(error) => self.show_error(format!("Error adding environment: {error}")),
+        if self.change_profile(change, "Error adding environment") {
+            self.set_message(message);
+            self.refresh_environments_page();
         }
     }
 
@@ -3993,17 +4021,12 @@ impl App {
             danger: false,
             action: Box::new({
                 let env_name = env_name.clone();
-                move |app| match profiles::get_active_profile() {
-                    Ok(mut profile) => match profile.set_root(env_root.clone()) {
-                        Ok(()) => {
-                            app.set_message(format!("Set {} as root environment", env_name));
-                            app.refresh_environments_page();
-                        }
-                        Err(error) => {
-                            app.show_error(format!("Error setting root environment: {error}"))
-                        }
-                    },
-                    Err(error) => app.show_error(format!("No active profile: {error}")),
+                move |app| {
+                    let change = Change::Root(env_root);
+                    if app.change_profile(change, "Error setting root environment") {
+                        app.set_message(format!("Set {env_name} as root environment"));
+                        app.refresh_environments_page();
+                    }
                 }
             }),
         });
@@ -4069,46 +4092,11 @@ impl App {
                 app.show_form(form);
             }),
         });
-        let env_delete = env.clone();
         items.push(ActionItem {
             label: "Delete from active profile".to_string(),
             description: "Remove this environment from the active profile".to_string(),
             danger: true,
-            action: Box::new(move |app| {
-                let label = if env_delete.name.is_empty() { "Unnamed".to_string() } else { env_delete.name.clone() };
-                let profile = match profiles::get_active_profile() {
-                    Ok(profile) => profile,
-                    Err(error) => {
-                        app.show_error(format!("No active profile: {error}"));
-                        return;
-                    }
-                };
-                if !profile.is_push_supported() {
-                    app.show_error(format!(
-                        "Profile ({}) does not support deleting environments",
-                        profile.name()
-                    ));
-                    return;
-                }
-                let profile_name = profile.name().to_string();
-                app.show_confirm(
-                    "Confirm Destructive Action",
-                    format!("Are you sure you want to delete environment '{label}' from profile '{profile_name}'?"),
-                    "Delete",
-                    "Cancel",
-                    true,
-                    move |app| match profiles::get_active_profile() {
-                        Ok(mut profile) => match profile.delete_env(&env_delete.public_key) {
-                            Ok(_) => {
-                                app.set_message(format!("Deleted environment: {label}"));
-                                app.refresh_environments_page();
-                            }
-                            Err(error) => app.show_error(format!("Error deleting environment: {error}")),
-                        },
-                        Err(error) => app.show_error(format!("No active profile: {error}")),
-                    },
-                );
-            }),
+            action: Box::new(|app| app.delete_selected_env()),
         });
         self.show_action_menu(&format!("Environment Actions: {env_name}"), items);
     }
@@ -4578,14 +4566,20 @@ impl App {
                 }
                 let secret_key_str = secret_key.map(|sk| sk.to_slv_string());
                 // It exists in any case, so the result has to be shown.
-                if let Some(mut profile) = profile
-                    && let Err(error) = profile.put_env(env.clone())
-                {
-                    self.env_wizard.add_to_profile = false;
-                    self.show_error(format!(
-                        "The environment was created, but not added to the profile {}: {error}\n\nYou can add it later with its EDS.",
-                        profile.name()
-                    ));
+                if let Some(mut profile) = profile {
+                    let change = Change::Put(env.clone());
+                    let result = profile.change(&change);
+                    self.env_wizard.add_to_profile = result.is_ok();
+                    match result {
+                        Ok(()) => {}
+                        Err(ProfileError::Refused(reason)) => {
+                            self.offer_branch(profile, change, &reason);
+                        }
+                        Err(error) => self.show_error(format!(
+                            "The environment was created, but not added to the profile {}: {error}\n\nYou can add it later with its EDS.",
+                            profile.name()
+                        )),
+                    }
                 }
                 if let Ok(eds) = envproviders::shareable_definition(&env)
                     && !self.isolated

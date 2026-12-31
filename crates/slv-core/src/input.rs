@@ -296,10 +296,11 @@ fn read_hidden_lines(
     Ok(input)
 }
 
-/// Asks with `question`, and waits for the key that answers it.
+/// Asks with `question`, and waits for the key that answers it. `enter` is what Enter means.
 #[cfg(not(unix))]
 fn read_answer(
     question: impl FnOnce(),
+    enter: bool,
     is_rest_of_answer: impl Fn(&[u8]) -> bool,
 ) -> io::Result<bool> {
     use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
@@ -319,7 +320,8 @@ fn read_answer(
             }
             KeyCode::Char('y' | 'Y') => return Ok(Some(true)),
             KeyCode::Enter if is_rest_of_answer(b"") => {}
-            KeyCode::Char('n' | 'N') | KeyCode::Enter | KeyCode::Esc => return Ok(Some(false)),
+            KeyCode::Enter => return Ok(Some(enter)),
+            KeyCode::Char('n' | 'N') | KeyCode::Esc => return Ok(Some(false)),
             _ => {}
         }
     };
@@ -358,18 +360,31 @@ pub fn confirm(question: &str) -> Result<bool, String> {
     if let Some(asker) = asker() {
         return Ok(asker.confirm(question));
     }
-    if io::stdin().is_terminal() {
-        let ask = || show(&format!("{question} [y/N] "));
-        if let Ok(answer) = read_answer(ask, is_rest_of_answer) {
-            show(if answer { "y\n" } else { "n\n" });
-            *ANSWERED.lock().expect("answer lock") = Some(Instant::now());
-            return Ok(answer);
-        }
+    if io::stdin().is_terminal()
+        && let Ok(answer) = ask_for_key(&format!("{question} [y/N] "), false)
+    {
+        return Ok(answer);
     }
     let answer = read_line()?;
     Ok(["y", "yes"]
         .iter()
         .any(|yes| answer.eq_ignore_ascii_case(yes)))
+}
+
+/// Offers something that most people want in this moment, so Enter means yes. There is no answer if
+/// nobody sees the question.
+pub fn offer(question: &str) -> Option<bool> {
+    let is_visible = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let ask = || ask_for_key(&format!("{question} [Y/n] "), true).ok();
+    is_visible.then(ask).flatten()
+}
+
+/// A single key is enough, and `enter` is what Enter means.
+fn ask_for_key(question: &str, enter: bool) -> io::Result<bool> {
+    let answer = read_answer(|| show(question), enter, is_rest_of_answer)?;
+    show(if answer { "y\n" } else { "n\n" });
+    *ANSWERED.lock().expect("answer lock") = Some(Instant::now());
+    Ok(answer)
 }
 
 /// Asks before something that nobody can undo, so a single key is not enough.

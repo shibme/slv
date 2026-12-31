@@ -157,7 +157,11 @@ impl From<ProfileError> for Failure {
             ),
             ProfileError::Refused(_) => (
                 FAILED,
-                "Nothing has changed. If your team looks at changes first, make this one in the repository.",
+                "Nothing has changed. If your team reviews changes first, --propose puts this one on a branch of its own.",
+            ),
+            ProfileError::RefusedBranch(..) => (
+                FAILED,
+                "Nothing has changed. Add the change to environments.yaml yourself, on a branch that the server takes.",
             ),
             _ => (FAILED, ""),
         };

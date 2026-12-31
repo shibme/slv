@@ -11,7 +11,7 @@ use slv_core::crypto::PublicKey;
 use slv_core::environments::{Environment, SERVICE, USER};
 use slv_core::envproviders::{self, ProviderError, SecretBinding};
 use slv_core::input::{Asker, PasswordPolicy};
-use slv_core::profiles::{self, Profile};
+use slv_core::profiles::{self, Change, Profile, ProfileError};
 use slv_core::session::{self, SessionError};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -240,8 +240,6 @@ pub fn reveal(shared: &Shared, wanted: Reveal) -> Outcome {
 #[derive(Deserialize)]
 pub struct Definition {
     definition: String,
-    #[serde(default, rename = "asRoot")]
-    as_root: bool,
 }
 
 fn parse(definition: &str) -> Result<Environment, Failure> {
@@ -251,7 +249,7 @@ fn parse(definition: &str) -> Result<Environment, Failure> {
     Ok(env)
 }
 
-pub fn read_definition(shared: &Shared, Definition { definition, .. }: Definition) -> Outcome {
+pub fn read_definition(shared: &Shared, Definition { definition }: Definition) -> Outcome {
     let env = parse(&definition)?;
     let people = People::known(shared);
     let is_there = owner_of(&env).is_some_and(|owner| people.find(&owner).is_some());
@@ -270,18 +268,51 @@ fn writable_profile() -> Result<Profile, Failure> {
     }
 }
 
-pub fn add(shared: &Shared, new: Definition) -> Outcome {
-    let env = parse(&new.definition)?;
+/// Changes the active profile. If its server doesn't take that, the page asks the user, and may come back
+/// for a branch of its own.
+fn change(shared: &Shared, what: &'static str, change: &Change, propose: bool) -> Outcome {
     let _profiles = shared.profiles();
     let mut profile = writable_profile()?;
-    let name = env.name.clone();
+    let result = match propose {
+        true => profile.propose(change),
+        false => profile.change(change).map(|()| None),
+    };
+    let proposal = result.map_err(|error| match error {
+        ProfileError::Refused(reason) => Failure::new("refused", profile.describe_refusal(&reason)),
+        error => error.into(),
+    })?;
+    let names: Vec<_> = change.envs().iter().map(|env| env.name.as_str()).collect();
+    let (what, place) = match &proposal {
+        Some(proposal) => ("proposed", proposal.branch.as_str()),
+        None => (what, profile.name()),
+    };
+    shared.log(what, names.join(", "), place);
+    Ok(json!({ "proposal": proposal }))
+}
+
+#[derive(Deserialize)]
+pub struct Newcomer {
+    /// What somebody has sent
+    #[serde(default)]
+    definition: String,
+    /// Instead of that, the key of an environment that SLV knows, such as a new one
+    #[serde(default)]
+    key: String,
+    #[serde(default, rename = "asRoot")]
+    as_root: bool,
+    #[serde(default)]
+    propose: bool,
+}
+
+pub fn add(shared: &Shared, new: Newcomer) -> Outcome {
+    let env = match new.key.is_empty() {
+        true => parse(&new.definition)?,
+        false => find(shared, &new.key)?,
+    };
     match new.as_root {
-        true => profile.set_root(env)?,
-        false => profile.put_env(env)?,
+        true => change(shared, "new root", &Change::Root(env), new.propose),
+        false => change(shared, "added", &Change::Put(env), new.propose),
     }
-    let what = if new.as_root { "new root" } else { "added" };
-    shared.log(what, name, profile.name());
-    Ok(Value::Null)
 }
 
 #[derive(Deserialize)]
@@ -290,6 +321,8 @@ pub struct Edit {
     name: String,
     email: String,
     tags: Vec<String>,
+    #[serde(default)]
+    propose: bool,
 }
 
 pub fn edit(shared: &Shared, new: Edit) -> Outcome {
@@ -301,30 +334,24 @@ pub fn edit(shared: &Shared, new: Edit) -> Outcome {
     env.set_email(new.email.trim());
     env.tags.clear();
     env.add_tags(&new.tags);
-    let _profiles = shared.profiles();
-    let mut profile = writable_profile()?;
-    let name = env.name.clone();
-    profile.put_env(env)?;
-    shared.log("changed", name, profile.name());
-    Ok(Value::Null)
+    change(shared, "changed", &Change::Put(env), new.propose)
 }
 
-pub fn set_root(shared: &Shared, ByKey { key }: ByKey) -> Outcome {
+#[derive(Deserialize)]
+pub struct Member {
+    key: String,
+    #[serde(default)]
+    propose: bool,
+}
+
+pub fn set_root(shared: &Shared, Member { key, propose }: Member) -> Outcome {
     let env = find(shared, &key)?;
-    let _profiles = shared.profiles();
-    let mut profile = writable_profile()?;
-    let name = env.name.clone();
-    profile.set_root(env)?;
-    shared.log("new root", name, profile.name());
-    Ok(Value::Null)
+    change(shared, "new root", &Change::Root(env), propose)
 }
 
-pub fn remove(shared: &Shared, ByKey { key }: ByKey) -> Outcome {
-    let _profiles = shared.profiles();
-    let mut profile = writable_profile()?;
-    let env = profile.delete_env(&key)?;
-    shared.log("removed", env.name, profile.name());
-    Ok(Value::Null)
+pub fn remove(shared: &Shared, Member { key, propose }: Member) -> Outcome {
+    let env = find(shared, &key)?;
+    change(shared, "removed", &Change::Remove(vec![env]), propose)
 }
 
 #[derive(Deserialize)]
@@ -404,9 +431,7 @@ pub fn create(shared: &Shared, new: New) -> Outcome {
     // It exists in any case, so the page has to show it.
     let mut problem = None;
     if new.add {
-        let _profiles = shared.profiles();
-        let result = writable_profile().and_then(|mut profile| Ok(profile.put_env(env.clone())?));
-        problem = result.err().map(|failure| failure.text);
+        problem = change(shared, "added", &Change::Put(env.clone()), false).err();
     }
     let card = People::known(shared).card(&env);
     let has_key = secret_key.is_some();
@@ -477,7 +502,7 @@ const SAVE_DETAILS: &str =
     "It goes into the keychain of this system, and SLV doesn't ask for it the next time.";
 
 /// Uses a definition with a binding as the environment of this computer.
-pub fn register(shared: &Shared, Definition { definition, .. }: Definition) -> Outcome {
+pub fn register(shared: &Shared, Definition { definition }: Definition) -> Outcome {
     let mut env = parse(&definition)?;
     if env.env_type != USER {
         return Err("Only the environment of a person can be your own.".into());

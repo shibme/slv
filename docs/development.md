@@ -93,6 +93,9 @@ as well, under "Results and messages", "Data for scripts" and "Exit codes".
   more fields, but none may go away or get another name. A table or a sentence can change at any time.
 - Names and values can come from anybody. The macros write everything that would control the terminal in another
   way, and `print_value` does so if stdout is a terminal.
+- A question takes a single key, and Enter means no. Only for an offer that most people want (`input::offer`),
+  Enter means yes. If nobody can answer, a command stops and names the option that makes the question
+  unnecessary.
 - Sentences are short and name the thing: `Added API_KEY to shop.slv.yaml`. Errors and warnings start with a
   small letter and have no full stop, because `error:` stands in front of them.
 

@@ -2,19 +2,22 @@
 
 use crate::commons;
 use crate::config;
-use crate::crypto::PublicKey;
+use crate::crypto::{PublicKey, shorten_key};
 use crate::download;
 use crate::environments::{EnvManifest, Environment, EnvironmentError};
+use crate::git_profile;
 use crate::history::{self, Names};
 use crate::keystore;
 use crate::notices;
 use crate::settings::{Action, SETTINGS_FILE_NAMES, Settings};
 use base64::Engine;
 use chrono::{DateTime, Local, Utc};
+use serde::Serialize;
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, TryLockError};
 use std::path::{Path, PathBuf};
+use std::slice;
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -39,6 +42,8 @@ const PATIENCE_WITH_OTHERS: Duration = Duration::from_secs(30);
 /// How old the list of a team may be when it decides who gets access. Whoever gives access to many
 /// vaults in a row doesn't have to wait for the server every time.
 const NEWEST: Duration = Duration::from_secs(60);
+/// Nobody wants to read more of a name in the name of a branch.
+const MAX_BRANCH_NAME: usize = 50;
 const CONFIG_HTTP_URL_KEY: &str = "url";
 const CONFIG_HTTP_HEADER_KEY: &str = "auth-header";
 
@@ -72,6 +77,8 @@ pub enum ProfileError {
     RemotePushNotSupported,
     #[error("the server has refused the change: {0}")]
     Refused(String),
+    #[error("the server has refused the branch {0}: {1}")]
+    RefusedBranch(String, String),
     #[error("{0}, and only its environments get access")]
     NotInTeam(String),
     #[error(
@@ -861,10 +868,10 @@ impl Profile {
             }
             "git" => {
                 if commons::dir_exists(&self.data_dir) {
-                    crate::git_profile::pull(self.data_dir.to_str().unwrap_or(""), &config.config)
+                    git_profile::pull(self.data_dir.to_str().unwrap_or(""), &config.config)
                         .map(|only_here| self.report_undone(only_here))
                 } else {
-                    crate::git_profile::setup(self.data_dir.to_str().unwrap_or(""), &config.config)
+                    git_profile::setup(self.data_dir.to_str().unwrap_or(""), &config.config)
                 }
             }
             _ => return Err(ProfileError::RemoteTypeDoesNotExist),
@@ -1144,49 +1151,150 @@ impl Profile {
         found
     }
 
-    /// Changes the list for everybody, beginning with the newest one. `edit` also returns what the
-    /// history says about the change. If it can't get to the server, it doesn't stay here either.
-    fn change<T>(
+    /// Changes the list for everybody.
+    pub fn change(&mut self, change: &Change) -> Result<(), ProfileError> {
+        self.send(change, false).map(drop)
+    }
+
+    /// Leaves the list as it is, and puts the change on a branch of its own, so that others can look at
+    /// it first. Nothing comes back if the list is like that already.
+    pub fn propose(&mut self, change: &Change) -> Result<Option<Proposal>, ProfileError> {
+        self.send(change, true)
+    }
+
+    /// Makes a change to the newest list. If others don't have it afterwards, it doesn't stay here either.
+    fn send(
         &mut self,
-        edit: impl FnOnce(&mut EnvManifest) -> Result<(T, String), EnvironmentError>,
-    ) -> Result<T, ProfileError> {
+        change: &Change,
+        is_proposal: bool,
+    ) -> Result<Option<Proposal>, ProfileError> {
         if !self.is_push_supported() {
             return Err(ProfileError::RemotePushNotSupported);
         }
         let _lock = self.lock();
         let mut config = self.get_config()?;
         config.decrypt()?;
-        self.pull_with_config(&mut config)?;
+        // Mostly, the server has just refused the same change. Then nobody has to wait for it once more.
+        let age = Utc::now().signed_duration_since(config.synced_at);
+        let is_new = age.to_std().is_ok_and(|age| age < NEWEST) && self.data_dir.is_dir();
+        if !(is_proposal && is_new) {
+            self.pull_with_config(&mut config)?;
+        }
         let mut manifest = self.read_env_manifest()?;
-        let (result, note) =
-            edit(&mut manifest).map_err(|error| ProfileError::Message(error.to_string()))?;
+        let (note, branch) = change
+            .make(&mut manifest)
+            .map_err(|error| ProfileError::Message(error.to_string()))?;
         let dir = self.data_dir.to_str().unwrap_or("");
-        let pushed = crate::git_profile::push(dir, &config.config, &note);
-        if pushed.is_err() && crate::git_profile::undo(dir).is_err() {
+        let result = match is_proposal {
+            true => git_profile::propose(dir, &config.config, &note, &branch),
+            false => git_profile::push(dir, &config.config, &note).map(|()| None),
+        };
+        if (is_proposal || result.is_err()) && git_profile::undo(dir).is_err() {
             // Whoever needs the profile next gets a new copy.
             let _ = fs::remove_dir_all(&self.data_dir);
         }
-        pushed.map(|()| result)
+        result
     }
 
-    pub fn put_env(&mut self, env: Environment) -> Result<(), ProfileError> {
-        let note = format!("Adding environment: {} [{}]", env.public_key, env.name);
-        self.change(|manifest| Ok((manifest.put_env(env)?, note)))
+    /// Why the server hasn't taken a change, for a person who can put it on a branch instead.
+    pub fn describe_refusal(&self, reason: &str) -> String {
+        let name = &self.name;
+        match wants_review(reason) {
+            true => format!("Your team reviews changes to the profile {name} first."),
+            false => {
+                let reason = reason.trim_end_matches('.');
+                format!("The server of the profile {name} has refused the change: {reason}.")
+            }
+        }
+    }
+}
+
+/// Whether a server has refused a change because others have to look at it first. All kinds of servers
+/// say that in their own words, and there can be other reasons, such as a commit without a signature.
+fn wants_review(reason: &str) -> bool {
+    const WORDS: [&str; 4] = [
+        "pull request",
+        "merge request",
+        "approving review",
+        "to protected branch",
+    ];
+    let reason = reason.to_lowercase();
+    WORDS.iter().any(|words| reason.contains(words))
+}
+
+/// What should be different in the list of a team.
+#[derive(Clone, Debug)]
+pub enum Change {
+    /// Adds an environment, or replaces what is known about it.
+    Put(Environment),
+    Root(Environment),
+    Remove(Vec<Environment>),
+}
+
+/// A change that waits on a branch of its own, until somebody has looked at it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Proposal {
+    pub branch: String,
+    /// The branch with the list
+    pub into: String,
+    /// Where to open a pull request, if the server has said that
+    pub link: Option<String>,
+}
+
+impl Change {
+    pub fn envs(&self) -> &[Environment] {
+        match self {
+            Self::Put(env) | Self::Root(env) => slice::from_ref(env),
+            Self::Remove(envs) => envs,
+        }
     }
 
-    pub fn set_root(&mut self, env: Environment) -> Result<(), ProfileError> {
-        let (key, name) = (&env.public_key, &env.name);
-        let note = format!("Setting root environment: {key} [{name}]");
-        self.change(|manifest| Ok((manifest.set_root(env)?, note)))
+    /// Makes the change. Returns what the history says about it, and a name for its branch. Servers take
+    /// the first line as the title of a pull request.
+    fn make(&self, list: &mut EnvManifest) -> Result<(String, String), EnvironmentError> {
+        let envs = self.envs();
+        let (what, name) = match envs {
+            [env] => ("the environment ", name_of(env)),
+            _ => ("", format!("{} environments", envs.len())),
+        };
+        let is_known = |env: &Environment| list.get_env(&env.public_key).is_some();
+        let (verb, title) = match self {
+            Self::Put(env) if is_known(env) => ("change", format!("Change {what}{name}")),
+            Self::Put(_) => ("add", format!("Add {what}{name}")),
+            Self::Root(_) => ("root", format!("Make {name} the root environment")),
+            Self::Remove(_) => ("remove", format!("Remove {what}{name}")),
+        };
+        match self {
+            Self::Put(env) => list.put_env(env.clone())?,
+            Self::Root(env) => list.set_root(env.clone())?,
+            Self::Remove(envs) => {
+                for env in envs {
+                    list.delete_env(&env.public_key)?;
+                }
+            }
+        }
+        let keys = envs.iter().map(|env| (name_of(env), &env.public_key));
+        let keys: String = keys.map(|(name, key)| format!("{name}: {key}\n")).collect();
+        let note = format!("{title}\n\n{keys}");
+        Ok((note, name_for_branch(&format!("{verb} {name}"))))
     }
+}
 
-    pub fn delete_env(&mut self, id: &str) -> Result<Environment, ProfileError> {
-        self.change(|manifest| {
-            let env = manifest.delete_env(id)?;
-            let note = format!("Removing environment: {} [{}]", env.public_key, env.name);
-            Ok((env, note))
-        })
+/// What people call an environment, in one line.
+fn name_of(env: &Environment) -> String {
+    match env.name.trim().is_empty() {
+        true => shorten_key(&env.public_key),
+        false => env.name.replace(char::is_control, " "),
     }
+}
+
+/// `add Dana (ops)` becomes `add-dana-ops`.
+fn name_for_branch(text: &str) -> String {
+    let words = text.split(|ch: char| !ch.is_alphanumeric());
+    let words: Vec<_> = words.filter(|word| !word.is_empty()).collect();
+    let name = words.join("-").to_lowercase();
+    let name: String = name.chars().take(MAX_BRANCH_NAME).collect();
+    name.trim_end_matches('-').to_string()
 }
 
 /// True if a path is really a place in the repository, and none that belongs to git itself.
@@ -1240,7 +1348,7 @@ pub fn new(
             data_dir.to_str().unwrap_or(""),
             &remote_config,
         ),
-        "git" => crate::git_profile::setup(data_dir.to_str().unwrap_or(""), &remote_config),
+        "git" => git_profile::setup(data_dir.to_str().unwrap_or(""), &remote_config),
         _ => Err("remote setup not implemented".to_string()),
     };
     if let Err(err) = setup_result {
@@ -1606,6 +1714,131 @@ mod tests {
             error.to_string(),
             "the file settings.yaml of the profile team can't be used: accessOnlyForTeam has to be block or warn"
         );
+    }
+
+    #[test]
+    fn a_change_says_what_it_does() {
+        let temp = tempfile::tempdir().unwrap();
+        let file = temp.path().join(DEFAULT_ENV_MANIFEST_FILE_NAME);
+        let mut list = EnvManifest::new_manifest(&file.to_string_lossy()).unwrap();
+        let env = |key: &str, name: &str| Environment {
+            public_key: key.to_string(),
+            name: name.to_string(),
+            ..Environment::default()
+        };
+        let (dana, bob) = (env("KEY-1", "dana"), env("KEY-2", "Bob (ops)"));
+        let nameless = env("SLV_EPK_0123456789ABCDEF", " ");
+        let mut make = |change: Change| {
+            let (note, branch) = change.make(&mut list).unwrap();
+            let (title, keys) = note.split_once("\n\n").unwrap();
+            (title.to_string(), keys.to_string(), branch)
+        };
+        let says = |title: &str, keys: &str, branch: &str| {
+            (title.to_string(), keys.to_string(), branch.to_string())
+        };
+        for (change, title, keys, branch) in [
+            (
+                Change::Put(dana.clone()),
+                "Add the environment dana",
+                "dana: KEY-1\n",
+                "add-dana",
+            ),
+            (
+                Change::Put(dana.clone()),
+                "Change the environment dana",
+                "dana: KEY-1\n",
+                "change-dana",
+            ),
+            (
+                Change::Put(bob.clone()),
+                "Add the environment Bob (ops)",
+                "Bob (ops): KEY-2\n",
+                "add-bob-ops",
+            ),
+            (
+                Change::Put(nameless.clone()),
+                "Add the environment SLV_EPK_0123…CDEF",
+                "SLV_EPK_0123…CDEF: SLV_EPK_0123456789ABCDEF\n",
+                "add-slv-epk-0123-cdef",
+            ),
+            (
+                Change::Root(env("KEY-3", "recovery")),
+                "Make recovery the root environment",
+                "recovery: KEY-3\n",
+                "root-recovery",
+            ),
+            (
+                Change::Remove(vec![dana.clone()]),
+                "Remove the environment dana",
+                "dana: KEY-1\n",
+                "remove-dana",
+            ),
+            (
+                Change::Remove(vec![bob, nameless]),
+                "Remove 2 environments",
+                "Bob (ops): KEY-2\nSLV_EPK_0123…CDEF: SLV_EPK_0123456789ABCDEF\n",
+                "remove-2-environments",
+            ),
+        ] {
+            assert_eq!(make(change), says(title, keys, branch));
+        }
+        assert!(Change::Remove(vec![dana]).make(&mut list).is_err());
+        let list = EnvManifest::get_manifest(&file.to_string_lossy()).unwrap();
+        assert_eq!((list.list_envs().len(), list.root.is_some()), (0, true));
+
+        // Everybody can choose a name, and it must not become something else in Git.
+        assert_eq!(name_for_branch("add Zoë 山田"), "add-zoë-山田");
+        assert_eq!(
+            name_for_branch("add ../../main.lock @{0}~"),
+            "add-main-lock-0"
+        );
+        assert_eq!(
+            name_for_branch(&format!("add {}", "x-".repeat(99))).len(),
+            49
+        );
+        assert_eq!(
+            name_of(&env("KEY", "dana\n\nReviewed-by: bob")),
+            "dana  Reviewed-by: bob"
+        );
+    }
+
+    #[test]
+    fn many_servers_say_that_somebody_has_to_look_first() {
+        for reason in [
+            "protected branch hook declined (GH006: Protected branch update failed for refs/heads/main. Changes must be made through a pull request.)",
+            "protected branch hook declined (GH006: Protected branch update failed for refs/heads/main. At least 1 approving review is required by reviewers with write access.)",
+            "push declined due to repository rule violations (GH013: Repository rule violations found for refs/heads/main. - Changes must be made through a pull request.)",
+            "pre-receive hook declined (GitLab: You are not allowed to push code to protected branches on this project.)",
+            "pre-receive hook declined (Gitea: Not allowed to push to protected branch main)",
+            "TF402455: Pushes to this branch are not permitted; you must use a pull request to update this branch.",
+        ] {
+            assert!(wants_review(reason), "{reason}");
+        }
+        for reason in [
+            "failed to update ref",
+            "protected branch hook declined (GH006: Protected branch update failed for refs/heads/main. Commits must have verified signatures.)",
+            "push declined due to repository rule violations (GH013: Repository rule violations found for refs/heads/main. - Push cannot contain secrets)",
+            "pre-receive hook declined (GitLab: Commit message does not follow the pattern)",
+        ] {
+            assert!(!wants_review(reason), "{reason}");
+        }
+        let profile = Profile {
+            name: "team".to_string(),
+            dir: PathBuf::new(),
+            data_dir: PathBuf::new(),
+        };
+        for (reason, sentence) in [
+            (
+                "Changes must be made through a pull request.",
+                "Your team reviews changes to the profile team first.",
+            ),
+            (
+                "This needs the number of a ticket.",
+                "The server of the profile team has refused the change: This needs the number of a ticket.",
+            ),
+        ] {
+            assert_eq!(profile.describe_refusal(reason), sentence);
+        }
     }
 
     #[test]

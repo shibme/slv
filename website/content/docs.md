@@ -761,7 +761,7 @@ slv vault new -v shop.slv.yaml -s alice -s ci
 > [!NOTE]
 > `slv env new self --add` adds your new environment to the profile in one step. Your secret binding stays out of it, so save it yourself.
 
-If the branch is protected, the server refuses the change, and SLV shows you its reason. Then edit [`environments.yaml`](#the-files-of-a-profile) in a branch of your own and open a pull request.
+Should a second person look at every change first? SLV helps you to [review changes to the profile](#review-changes-to-the-profile).
 
 ### The root environment
 
@@ -803,6 +803,35 @@ Without this file, everybody can get access. `slv profile sync` tells you whethe
 
 > [!NOTE]
 > The rule prevents mistakes, but it doesn't stop anybody who wants to get around it. Whoever can read a vault can also copy its values. And it only applies while the profile is active, in versions after 0.34.0.
+
+### Review changes to the profile
+
+Whoever can change the profile decides which key belongs to a name. If somebody gets into Bob's computer, they could add their own key to your team, and maybe nobody notices. It is safer if a second person has to agree to every change.
+
+**1. Protect the branch on your Git server,** so that every change needs a pull request that somebody else has approved. This is a setting of the repository there, and it should apply to administrators as well. Only the server can make sure of that, because whoever may write to the repository can also change the profile without SLV. It protects [the rule of your team](#give-access-only-to-your-team) too.
+
+**2. Go on as before.** If the server doesn't take a change, SLV offers to put it on a branch of its own:
+
+```
+$ slv env add --env-def SLV_EDS_...
+Your team reviews changes to the profile shop-team first.
+Put this change on a branch of its own? [Y/n] y
+✓ Sent the change to the branch slv/add-dana
+The profile shop-team stays as it is until somebody merges that into main.
+Open the pull request: https://git.example.com/…/slv/add-dana
+```
+
+The web interface and the terminal interface ask the same.
+
+**3. Somebody else looks at the pull request,** above all whether the key really belongs to Dana. The best sign is that Dana has opened it, with their own account. With this command, Dana creates an environment and puts it on a branch:
+
+```bash
+slv env new self --name dana --propose
+```
+
+Otherwise, ask Dana to compare the key with the one from `slv env show self`, but not in the chat that it came from.
+
+> `--propose` puts a change on a branch right away, without a question. A script needs it, because nobody can answer there. It also helps if your server can't protect a branch, or only in a paid plan. But then, everybody has to think of it.
 
 ### Find environments
 
@@ -1448,6 +1477,7 @@ An environment has one secret key, and a public key of each kind that belongs to
 |---|---|
 | Somebody copies your repository | They see names, not values. |
 | Somebody can change your repository | They can replace or remove secrets and readers, or put a value under another name, but not read any. They could even swap the key of the vault, so that secrets added later are readable for them. Protect the branch, and look twice at changes to `slvConfig` in a review. |
+| Somebody can change your profile | They can put their own key behind a name, and get what is meant for somebody else from then on. [Let a second person look](#review-changes-to-the-profile) at every change. |
 | Somebody watches the network | Vaults and profiles come over HTTPS or SSH, and values are only decrypted on your machine. With an address that starts with `http://`, they could exchange a vault, or the key behind a name. SLV warns about that. |
 | A laptop is stolen | The key is protected by the password. If it was saved in the keychain, by the login of the computer. Remove the environment and change the secrets. |
 | The secret key of an environment leaks | Every vault that it can read is open, also in old versions. Remove it and change the secrets. |
@@ -1464,7 +1494,7 @@ An environment has one secret key, and a public key of each kind that belongs to
 - Let SLV ask for values, or pipe them in. What you write behind `--value` stays in the history of your shell.
 - Load secrets with `slv vault run` for one command, instead of for a whole shell or job.
 - Look at the readers before you put something important into a vault: `slv vault -v shop.slv.yaml`.
-- In a team, let [only its own environments](#give-access-only-to-your-team) get access.
+- In a team, let [only its own environments](#give-access-only-to-your-team) get access, and [review](#review-changes-to-the-profile) who joins it.
 
 ### Report a weakness
 
@@ -1738,6 +1768,7 @@ Create an environment for this computer. Also: `user`, `usr`, `u`.
 | `-e`, `--email` | Email |
 | `-t`, `--tags` | A tag. Can be used more than once |
 | `--add` | Also add it to the active profile, [without its binding](#set-up-a-profile-for-your-team) |
+| `--propose` | The same on a branch of its own, so that others can [review it first](#review-changes-to-the-profile) |
 | `-q`, `--ecc` | Kind of key |
 | `--format` | `json` or `yaml` |
 
@@ -1756,6 +1787,7 @@ Create an environment for a machine. Add how its key is kept:
 | `-e`, `--email` | Email, for example of the team |
 | `-t`, `--tags` | A tag. Can be used more than once |
 | `--add` | Also add it to the active profile |
+| `--propose` | The same on a branch of its own, so that others can [review it first](#review-changes-to-the-profile) |
 | `-q`, `--ecc` | Kind of key |
 | `--format` | `json` or `yaml` |
 | `--arn` | AWS: the ARN of the key, required |
@@ -1773,6 +1805,7 @@ Add an environment to the active profile, or change it. Also: `put`.
 |---|---|
 | `-e`, `--env-def` | The definition, `SLV_EDS_…` |
 | `--root` | Make it the [root environment](#the-root-environment) |
+| `--propose` | Put the change on a branch of its own, so that others can [review it first](#review-changes-to-the-profile) |
 
 #### slv env ls
 
@@ -1813,6 +1846,7 @@ Remove environments from the active profile, after a question. This doesn't take
 | Option | Meaning |
 |---|---|
 | `-s`, `-k`, `--env-self`, `--env-k8s` | Which ones, at least one |
+| `--propose` | Put the change on a branch of its own, so that others can [review it first](#review-changes-to-the-profile) |
 | `-y`, `--yes` | Don't ask |
 
 ### slv profile
@@ -1887,7 +1921,7 @@ slv vault get -v shop.slv.yaml -n TLS_KEY > server.key
 
 - `--quiet` leaves out what SLV has done, and the hints. Everything that needs your attention is still there.
 - Colors, the `✓` and shortened public keys are only there in a terminal. Files and other programs get the whole keys.
-- In a terminal, press `y` for yes. `n`, Enter and Esc mean no. Only what nobody can undo needs the whole word `yes`, and Enter behind it. A script can write `y` to the input, but options such as `--force` and `--yes` are clearer.
+- In a terminal, press `y` for yes, and `n` or Esc for no. Enter means what has the capital letter: `[y/N]` is no, and `[Y/n]` is yes. Only what nobody can undo needs the whole word `yes`, and Enter behind it. A script can write `y` to the input, but options such as `--force` and `--yes` are clearer.
 
 ### Data for scripts
 
@@ -2099,7 +2133,8 @@ Every error starts with `error:`, and often there is a line below it that says w
 | `the value of … has a zero byte in it …` | No environment variable can have that. Store it as Base64, or in a vault of its own. |
 | `there is no active profile` (`active profile not set`) | Create a profile, or choose one with `slv profile activate`. |
 | `the profile … can only be read` | It is on a web server, or somebody has added it with `--read-only`. |
-| `the server has refused the change: …` | Maybe the branch is protected and needs a review. The end of the message is what the server says. Up to version 0.34.0, SLV said that the change was made, although nobody else had it. |
+| `the server has refused the change: …` | The end of the message is what the server says. Maybe your team [reviews changes first](#review-changes-to-the-profile), so add `--propose`. Up to version 0.34.0, SLV said that the change was made, although nobody else had it. |
+| `the server has refused the branch …` | It doesn't take every branch, or not from you. Its reason is at the end. Change `environments.yaml` yourself then, on a branch that it takes. |
 | `the active profile can't be removed` | Activate another profile first. |
 | `invalid git URL: …` | The address must end with `.git`. |
 | `reference 'refs/heads/…' not found` | The repository is empty. Add a first commit, then create the profile again. |
