@@ -8,14 +8,16 @@
 //! People keep such scripts in files, some of them for years. So the question and the answer stay
 //! as they are, and `__completeNoDesc` is the same without descriptions.
 
-use crate::Cli;
 use crate::output::{date, one_line};
+use crate::{Cli, name_of};
 use clap::{Arg, ArgAction, Command, CommandFactory, ValueEnum, ValueHint};
+use slv_core::crypto::PublicKey;
+use slv_core::environments::Environment;
 use slv_core::helpers;
 use slv_core::history::{Entry, Event, ItemChangeKind, VaultRepository};
 use slv_core::profiles;
 use slv_core::vaults::{Vault, VaultError};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::sync::mpsc;
 use std::thread;
@@ -312,7 +314,14 @@ impl<'a> Line<'a> {
                 let names = profiles::list().unwrap_or_default().into_iter();
                 names.map(|name| Suggestion::new(name, "")).collect()
             }
-            (_, "env_search") => environments(),
+            (["vault", "access", "rm"], "env_search") => self.readers(names),
+            (["vault", "access", "rm"], "env_pubkey") => {
+                let mut found = self.readers(keys);
+                found.extend(self.strangers());
+                found
+            }
+            (_, "env_search") => names(&environments()),
+            (_, "env_pubkey") => keys(&environments()),
             _ => possible_values(option),
         };
         let delimiter = option.get_value_delimiter();
@@ -416,6 +425,50 @@ impl<'a> Line<'a> {
         })
     }
 
+    /// Those who can read the vault and are in the profile. Nobody else can lose this access.
+    fn readers(&self, suggest: fn(&[Environment]) -> Vec<Suggestion>) -> Vec<Suggestion> {
+        self.ask_vault(move |file| {
+            let readers = Vault::open(file)?.list_accessors()?;
+            let readers: BTreeSet<_> = readers.iter().filter_map(PublicKey::owner).collect();
+            let mut envs = environments();
+            envs.retain(|env| owner_of(env).is_some_and(|owner| readers.contains(&owner)));
+            Ok(suggest(&envs))
+        })
+    }
+
+    /// The keys of those who can read the vault, but are not in the profile. No name finds them there,
+    /// not even if they have been in it before.
+    fn strangers(&self) -> Vec<Suggestion> {
+        self.ask_vault(|file| {
+            let mut others = environments();
+            let profile = profiles::get_active_profile();
+            let has_profile = profile.is_ok();
+            // This one is for emergencies, so nobody should take it away by accident.
+            let root = profile.and_then(|profile| profile.get_known_root());
+            others.extend(root.ok().flatten());
+            others.extend(Environment::get_self());
+            let mut known: BTreeSet<_> = others.iter().filter_map(owner_of).collect();
+            let mut readers = Vault::open(file)?.list_accessors()?;
+            // An environment can have two keys, and loses access with either of them.
+            readers.retain(|reader| reader.owner().is_none_or(|owner| known.insert(owner)));
+            let mut found = Vec::new();
+            for (reader, env) in readers.iter().zip(profiles::find_known_envs(&readers)) {
+                let about = match &env {
+                    Some(env) => format!("{}, no longer in the profile", name_of(env)),
+                    None if has_profile => format!("{}, not in the profile", reader.short()),
+                    None => reader.short(),
+                };
+                found.push((env.is_none(), about, reader.to_slv_string()?));
+            }
+            // First those who have a name
+            found.sort();
+            let found = found.into_iter();
+            Ok(found
+                .map(|(_, about, key)| Suggestion::new(key, about))
+                .collect())
+        })
+    }
+
     /// Asks something about the vault in the line. Without an answer, this ends together with the
     /// program.
     fn ask_vault(
@@ -476,19 +529,57 @@ fn vaults() -> Vec<Suggestion> {
     files.map(|file| Suggestion::new(file, "")).collect()
 }
 
-fn environments() -> Vec<Suggestion> {
+/// The environments of the active profile.
+fn environments() -> Vec<Environment> {
     let profile = profiles::get_active_profile();
     let envs = profile.and_then(|profile| profile.list_known_envs());
-    let envs = envs.unwrap_or_default().into_iter();
+    envs.unwrap_or_default()
+}
+
+fn owner_of(env: &Environment) -> Option<Vec<u8>> {
+    env.get_public_key().ok()?.owner()
+}
+
+fn email_or_type(env: &Environment) -> &str {
+    match env.email.is_empty() {
+        true => &env.env_type,
+        false => &env.email,
+    }
+}
+
+fn names(envs: &[Environment]) -> Vec<Suggestion> {
+    let envs = envs.iter().filter(|env| !env.name.is_empty());
     let mut found: Vec<_> = envs
-        .filter(|env| !env.name.is_empty())
-        .map(|env| match env.email.is_empty() {
-            true => Suggestion::new(env.name, env.env_type),
-            false => Suggestion::new(env.name, env.email),
-        })
+        .map(|env| Suggestion::new(&env.name, email_or_type(env)))
         .collect();
     found.sort_by(|a, b| a.text.cmp(&b.text));
     found.dedup_by(|a, b| a.text == b.text);
+    found
+}
+
+/// A key can be longer than the whole window. So there are only those of environments that a search for
+/// their name doesn't find alone. For your own, there is `--env-self`.
+fn keys(envs: &[Environment]) -> Vec<Suggestion> {
+    let own = Environment::get_self().as_ref().and_then(owner_of);
+    let texts: Vec<_> = envs.iter().map(Environment::search_text).collect();
+    let is_alone = |name: &str| {
+        let name = name.to_lowercase();
+        // For the command, another word begins after a comma.
+        let words: Vec<_> = name.split(',').filter(|word| !word.is_empty()).collect();
+        let is_found = |text: &&String| words.iter().any(|word| text.contains(word));
+        texts.iter().filter(is_found).count() == 1
+    };
+    let envs = envs.iter().filter(|env| {
+        let is_own = own.is_some() && own == owner_of(env);
+        !is_own && !is_alone(&env.name)
+    });
+    let mut found: Vec<_> = envs
+        .map(|env| {
+            let about = format!("{}, {}", name_of(env), email_or_type(env));
+            Suggestion::new(&env.public_key, about)
+        })
+        .collect();
+    found.sort_by(|a, b| a.description.cmp(&b.description));
     found
 }
 

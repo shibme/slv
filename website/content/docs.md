@@ -233,6 +233,8 @@ eval (slv completion elvish | slurp)
 
 `Tab` then completes commands and options, and also names: vaults in this folder and below, the secrets in a vault, the commits that have changed them, environments and profiles. It doesn't need your key for that.
 
+To take access away, it only suggests those who have it. If no name finds somebody alone, such as a person who has already left the profile, type `-k` and press `Tab`. It suggests the public key, along with the name if SLV knows it.
+
 ### Your first vault
 
 **1. Create your own environment,** with your name and email instead of Alice's. SLV asks for a password that protects your key. It needs at least 10 characters with an uppercase letter, a lowercase letter, a digit and a special character.
@@ -1474,7 +1476,7 @@ slv vault access rm -v shop.slv.yaml -s bob@example.com
 slv env rm -s bob@example.com
 ```
 
-Keep this order, because the first command looks for Bob in the profile. Repeat it for every vault that Bob could read.
+Keep this order, because the first command looks for Bob in the profile. If Bob is no longer there, use `-k` with the public key, which [Tab](#complete-commands-with-tab) suggests. Repeat it for every vault that Bob could read.
 
 Then change the secrets in these vaults. Bob may have a copy, and old versions of the vaults in Git still open with Bob's key.
 

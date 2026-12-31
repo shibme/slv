@@ -1304,6 +1304,106 @@ fn access_is_only_taken_from_those_who_have_it() {
     assert_eq!(lab.read("shop.slv.yaml"), before);
 }
 
+/// A name finds everybody whose name, email or tags have it inside, and a key can be longer than the
+/// window. So there are only keys of those that no name finds alone.
+#[test]
+fn tab_suggests_who_can_be_picked() {
+    let lab = Lab::new("tab");
+    // In the order of the alphabet, because the keys are different each time.
+    let suggest = |words: &[&str], option: &str, typed: &str| -> Vec<String> {
+        let answer = lab.ok(&[&["__complete"], words, &[option, typed]].concat());
+        let lines = answer.strip_suffix(":4\n").unwrap().lines();
+        let mut lines: Vec<_> = lines.map(str::to_string).collect();
+        lines.sort();
+        lines
+    };
+    let lines = |lines: &[String]| {
+        let mut lines = lines.to_vec();
+        lines.sort();
+        lines
+    };
+    let stranger = lab.new_env("stranger").0;
+    let readers = [&lab.public_key, &stranger].map(|key| format!("{key}\t{}", short_key(key)));
+    let both = format!("{},{stranger}", lab.public_key);
+    lab.done(&["vault", "new", "-v", "ours", "-k", &both]);
+    let words = ["vault", "access", "rm", "-v", "ours.slv.yaml"];
+    assert_eq!(suggest(&words, "-k", ""), lines(&readers));
+    assert_eq!(suggest(&words, "-s", ""), [""; 0]);
+
+    let new_key = |name: &str| lab.new_env(name).0;
+    let [root, ci, ci_prod, ci_eu, dana, nobody, former] =
+        ["root", "ci", "ci-prod", "ci,eu", "dana", "nobody", "former"].map(new_key);
+    let env = |key: &str, name: &str, email: &str| {
+        format!("{{publicKey: {key}, name: '{name}', email: '{email}', type: service}}\n")
+    };
+    let envs = [
+        format!("root: {}environments:\n", env(&root, "recovery", "")),
+        format!("  {ci}: {}", env(&ci, "ci", "")),
+        format!("  {ci_prod}: {}", env(&ci_prod, "ci-prod", "")),
+        format!("  {ci_eu}: {}", env(&ci_eu, "ci,eu", "")),
+        format!("  {dana}: {}", env(&dana, "Dana", "dana@example.com")),
+        format!("  {nobody}: {}", env(&nobody, "", "nobody@example.com")),
+    ]
+    .concat();
+    let folder = lab.dir.join("app/profiles/team");
+    let data = folder.join("data");
+    fs::create_dir_all(&data).unwrap();
+    let profile = "type: git\nreadOnly: true\nsyncedAt: \"2999-01-01T00:00:00Z\"\n\
+                   syncInterval: 1h0m0s\nconfig:\n    repo: https://127.0.0.1:1/x.git\n";
+    fs::write(folder.join(".profile.yaml"), profile).unwrap();
+    let git = |args: &[&str]| {
+        let who = ["-c", "user.name=x", "-c", "user.email=x@example.com"];
+        lab.git(&[&["-C", data.to_str().unwrap()], &who[..], args].concat());
+    };
+    git(&["init", "--quiet"]);
+    let with_former = format!("{envs}  {former}: {}", env(&former, "Fay", ""));
+    for envs in [with_former, envs] {
+        fs::write(data.join("environments.yaml"), envs).unwrap();
+        git(&["add", "--all"]);
+        git(&["commit", "--quiet", "--message", "x"]);
+    }
+    lab.ok(&["profile", "activate", "--name", "team"]);
+    // The root environment can read it as well.
+    let readers = [&lab.public_key, &ci, &dana, &nobody, &former, &stranger];
+    let readers = readers.map(String::as_str);
+    lab.done(&["vault", "new", "-v", "shop", "-k", &readers.join(",")]);
+
+    // Only who can read the vault can lose that. The root environment should not, so it isn't there.
+    let rm = ["vault", "access", "rm", "-v", "shop.slv.yaml"];
+    let [dana_by_name, ci_by_name] = ["Dana\tdana@example.com", "ci\tservice"];
+    assert_eq!(suggest(&rm, "-s", ""), [dana_by_name, ci_by_name]);
+    let nameless = format!("{nobody}\t{}, nobody@example.com", short_key(&nobody));
+    let not_there = |key: &str| format!("{key}\t{}, not in the profile", short_key(key));
+    let expected = lines(&[
+        nameless.clone(),
+        format!("{former}\tFay, no longer in the profile"),
+        not_there(&lab.public_key),
+        not_there(&stranger),
+    ]);
+    assert_eq!(suggest(&rm, "-k", ""), expected);
+
+    // A search for `ci` also finds the others, and `ci,eu` are two searches. It takes a key to pick only
+    // one of them.
+    let expected = lines(&[
+        nameless,
+        format!("{ci}\tci, service"),
+        format!("{ci_eu}\tci,eu, service"),
+    ]);
+    for words in [
+        &["env", "rm"][..],
+        &["vault", "new", "-v", "new"],
+        &["vault", "access", "grant", "-v", "shop.slv.yaml"],
+    ] {
+        assert_eq!(suggest(words, "-k", ""), expected, "{words:?}");
+        let others = ["ci,eu\tservice", "ci-prod\tservice"];
+        let by_name = [dana_by_name, ci_by_name, others[0], others[1]];
+        assert_eq!(suggest(words, "-s", ""), by_name, "{words:?}");
+    }
+
+    lab.done(&[&rm[..], &["-k", &stranger]].concat());
+    assert_eq!(suggest(&rm, "-k", &stranger[..50]), [""; 0]);
+}
+
 #[test]
 fn credentials_are_not_sent_without_encryption() {
     let lab = Lab::new("exposed");

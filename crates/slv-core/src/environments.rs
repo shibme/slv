@@ -130,15 +130,14 @@ impl Environment {
     }
 
     pub fn search(&self, query: &str) -> bool {
-        let haystack = format!(
-            "{}\n{}\n{}\n{}",
-            self.name,
-            self.email,
-            self.env_type,
-            self.tags.join("\n")
-        )
-        .to_lowercase();
-        haystack.contains(&query.to_lowercase())
+        self.search_text().contains(&query.to_lowercase())
+    }
+
+    /// Everything that a search looks at, in lower case. Whoever has many searches needs it only once.
+    pub fn search_text(&self) -> String {
+        let tags = self.tags.join("\n");
+        let text = [&self.name, &self.email, &self.env_type, &tags].map(String::as_str);
+        text.join("\n").to_lowercase()
     }
 
     pub fn get_self() -> Option<Self> {

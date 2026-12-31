@@ -2,7 +2,7 @@
 
 _slv() {
     local tab=$'\t' line=${COMP_LINE:0:COMP_POINT} words=() names=() descriptions=()
-    local i rest word typed option kept quote program answer last text width=0
+    local i rest word typed option kept quote program answer last text width=0 size differ
     local end_of_quote="'\\''"
 
     # Bash also splits the line at `=` and `:`. What has no space before it belongs together.
@@ -54,8 +54,11 @@ _slv() {
                 text=${text//\`/\\\`}
                 ;;
             *)
-                rest=${text//[A-Za-z0-9_.,\/:=@%+-]/}
-                [[ $rest == *[[:ascii:]]* ]] && printf -v text %q "$text"
+                # Most need nothing for that, and Bash 3 would be slow with a long key.
+                if [[ $text == *[!A-Za-z0-9_.,/:=@%+-]* ]]; then
+                    rest=${text//[A-Za-z0-9_.,\/:=@%+-]/}
+                    [[ $rest == *[[:ascii:]]* ]] && printf -v text %q "$text"
+                fi
                 ;;
         esac
         COMPREPLY+=("$text")
@@ -64,9 +67,19 @@ _slv() {
     # Bash would put the description of a single suggestion into the line, and these two ways to
     # complete (37 and 42) put every suggestion there.
     ((last < 2 || COMP_TYPE == 37 || COMP_TYPE == 42)) && return
+    # Nobody reads a key, and it can be longer than the window. What comes after it has to fit, too.
+    size=$((${COLUMNS:-80} - 1))
+    [[ ${names[0]} == SLV_EPK_* ]] && size=$((size / 2))
+    ((width > size)) && width=$size
+    # Bash puts the part that all suggestions begin with into the line. If that is more than what is
+    # visible of them, they have to stay as they are.
+    for text in "${COMPREPLY[@]}"; do
+        [[ ${text:0:width} == "${COMPREPLY[0]:0:width}" ]] || differ=1
+    done
+    [[ -n $differ ]] || return 0
     for ((i = 0; i < last; i++)); do
         [[ -n ${descriptions[i]} ]] || continue
-        printf -v text "%-${width}s  (%s)" "${COMPREPLY[i]}" "${descriptions[i]}"
+        printf -v text "%-${width}s  (%s)" "${COMPREPLY[i]:0:width}" "${descriptions[i]}"
         COMPREPLY[i]=${text:0:${COLUMNS:-80} - 1}
     done
 }

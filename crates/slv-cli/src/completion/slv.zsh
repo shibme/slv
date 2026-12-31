@@ -3,7 +3,7 @@
 
 _slv() {
     local tab=$'\t' program=${${(Q)words[1]}/#\~\//$HOME/} typed=${(Q)PREFIX} line name
-    local -a before answer names items
+    local -a before answer names items keys shown
     (( $+commands[$program] )) || [[ -x $program && $program == */* ]] || program=slv
 
     # zsh finds out by itself what fits. It only has to be clear what is being typed: an option, or
@@ -21,7 +21,12 @@ _slv() {
         name=${line%%$tab*}
         names+=("${${name//\\/\\\\}//:/\\:}")
         items+=("$names[-1]${${line#"$name"}/$tab/:}")
+        # Nobody reads a key, and it can be longer than the window. What comes after it has to fit, too.
+        [[ $name == SLV_EPK_* ]] || continue
+        keys+=("$name")
+        shown+=("${(r:COLUMNS / 2:)name##*,}${${line#"$name"}/$tab/  -- }")
     done
+    (( $#keys )) && compadd -l -V suggestion -d shown -a keys && return
     # Names with a backslash only stay as they are if they are also in a list of their own.
     _describe -V 'suggestion' items ${${(M)names:#*\\\\*}:+names} && return
     [[ $answer[-1] == :0 ]] && _files

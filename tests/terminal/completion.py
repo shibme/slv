@@ -75,6 +75,24 @@ UNIQUE = [
     ("slv vault get -v $(touch pwned).slv.yaml -n ", None),
     ("slv vault get -v `touch pwned` -n ", None),
 ]
+REMOVE = "slv vault access rm -v team.slv.yaml"
+
+
+def beginning(keys: list[str]) -> str:
+    """What all of them have in common"""
+    return keys[0][: next(i for i, letters in enumerate(zip(*keys)) if len(set(letters)) > 1)]
+
+
+def with_keys(strangers: list[str]) -> list[tuple[str, list[str]]]:
+    """Of people that are not in the profile, there are only keys. They are different each time, and all but
+    the first are longer than many windows."""
+    first, *others = strangers
+    return [
+        (f"{REMOVE} -s ", ["-s", "alice"]),
+        *((f"{REMOVE} -k {key[:30]}", ["-k", key]) for key in strangers),
+        (f"{REMOVE} --env-pubkey={others[0][:30]}", [f"--env-pubkey={others[0]}"]),
+        (f"{REMOVE} -k {first},{others[0][:30]}", ["-k", f"{first},{others[0]}"]),
+    ]
 
 
 def run(slv: pathlib.Path, env: dict[str, str], work: pathlib.Path, *args: str) -> str:
@@ -95,8 +113,9 @@ def commits(env: dict[str, str], work: pathlib.Path) -> list[str]:
     return git(env, work, "log", "--format=%h", "--", "app.slv.yaml").split()
 
 
-def prepare(slv: pathlib.Path, base: pathlib.Path) -> tuple[dict[str, str], pathlib.Path]:
-    """Vaults in a Git repository, two profiles and some files that are no vaults."""
+def prepare(slv: pathlib.Path, base: pathlib.Path) -> tuple[dict[str, str], pathlib.Path, list[str]]:
+    """Vaults in a Git repository, two profiles and some files that are no vaults. The keys belong to people
+    that can read a vault, but are not in the profiles."""
     work, site, programs = base / "work", base / "site", base / "bin"
     for folder in (work / "sub", site, programs, base / "home"):
         folder.mkdir(parents=True)
@@ -113,12 +132,12 @@ def prepare(slv: pathlib.Path, base: pathlib.Path) -> tuple[dict[str, str], path
         "DOTNET_CLI_TELEMETRY_OPTOUT": "1",
     }
 
-    def new_key(name: str) -> str:
-        created = run(slv, env, work, "env", "new", "service", "direct", "--name", name, "--ecc")
+    def new_key(*kind: str) -> str:
+        created = run(slv, env, work, "env", "new", "service", "direct", "--name", "x", *kind)
         return next(line.split(":", 1)[1].strip() for line in created.splitlines() if line.startswith("Public Key"))
 
     names = ["alice", "bob", "Carol Smith", "Dan's laptop", "Jörg", "team:ci", QUOTES, COMMANDS, "evil\x1b]0;hidden\x07", "two\nlines"]
-    environments = {new_key("x"): {"name": name, "type": "service"} for name in names}
+    environments = {new_key("--ecc"): {"name": name, "type": "service"} for name in names}
     for key, environment in environments.items():
         environment["publicKey"] = key
     (site / "environments.yaml").write_text(json.dumps({"environments": environments}))
@@ -148,8 +167,10 @@ def prepare(slv: pathlib.Path, base: pathlib.Path) -> tuple[dict[str, str], path
     change("put", "-v", "app.slv.yaml", "-n", "old_token", "--value", "x")
     change("rm", "-v", "app.slv.yaml", "-n", "old_token")
     change("put", "-v", "app.slv.yaml", "-n", "region", "--value", "y", "--force")
+    strangers = [new_key("--ecc"), new_key(), new_key()]
+    run(slv, env, work, "vault", "new", "-v", "team.slv.yaml", "-s", "alice", "-k", ",".join(strangers))
     (work / "values.yaml").write_text("a: b\n")
-    return env, work
+    return env, work, strangers
 
 
 class Terminal:
@@ -275,7 +296,7 @@ def words_in(terminal: Terminal, work: pathlib.Path, shell: Shell, typed: str) -
     return shown, stored.read_text().splitlines()
 
 
-def test_terminal(name: str, env: dict[str, str], work: pathlib.Path) -> list[str]:
+def test_terminal(name: str, env: dict[str, str], work: pathlib.Path, strangers: list[str]) -> list[str]:
     shell, problems = TERMINALS[name], []
     terminal = Terminal(shell.command, env, work)
     try:
@@ -283,7 +304,7 @@ def test_terminal(name: str, env: dict[str, str], work: pathlib.Path) -> list[st
         for line in shell.setup:
             terminal.send(line + "\r")
             terminal.read(0.5)
-        for typed, expected in UNIQUE + shell.more:
+        for typed, expected in UNIQUE + with_keys(strangers) + shell.more:
             is_harmless = "touch" not in typed
             if is_harmless:
                 _, words = words_in(terminal, work, shell, typed)
@@ -302,10 +323,22 @@ def test_terminal(name: str, env: dict[str, str], work: pathlib.Path) -> list[st
             ("slv ", ["vault", "env", "profile", "tui", "web"], ["__complete", "values.yaml"]),
             ("slv vault get -v app.slv.yaml -n ", ["db_password", "db_user", "region"], ["values.yaml"]),
             ("slv env ls -s ", ["alice", "bob", "Carol"], ["evil", "hidden", "two"]),
+            # A key says nothing, so what comes after it has to fit into the window.
+            (
+                f"{REMOVE} -k {beginning(strangers)}",
+                [f"{key[-4:]}, not in the profile" for key in strangers],
+                ["alice", "values.yaml"],
+            ),
         ]:
             shown, _ = words_in(terminal, work, shell, typed)
             problems += [f"{name}: {typed!r} doesn't show {text}" for text in wanted if text not in shown]
             problems += [f"{name}: {typed!r} shows {text}" for text in unwanted if text in shown]
+        # Behind a comma, most shells add what the other keys have in common, and Elvish opens its menu.
+        # The first key has to stay as it is.
+        first, *others = strangers
+        _, words = words_in(terminal, work, shell, f"{REMOVE} -k {first},")
+        if not words or not words[-1].startswith(f"{first},{beginning(others)}"):
+            problems.append(f"{name}: a second key behind a comma gives {words}")
         ids = commits(env, work)
         shown, _ = words_in(terminal, work, shell, "slv vault get -v app.slv.yaml --commit ")
         # The first one can also be in the line already.
@@ -321,7 +354,9 @@ def test_terminal(name: str, env: dict[str, str], work: pathlib.Path) -> list[st
     return problems
 
 
-def test_installed_for_zsh(slv: pathlib.Path, env: dict[str, str], work: pathlib.Path) -> list[str]:
+def test_installed_for_zsh(
+    slv: pathlib.Path, env: dict[str, str], work: pathlib.Path, strangers: list[str]
+) -> list[str]:
     """Homebrew and others put the script into a folder where zsh looks for a file per command."""
     folder = work.parent / "functions"
     folder.mkdir()
@@ -329,7 +364,7 @@ def test_installed_for_zsh(slv: pathlib.Path, env: dict[str, str], work: pathlib
     source = TERMINALS["zsh"]
     setup = [source.setup[0], f"fpath=({folder} $fpath); autoload -Uz compinit; compinit -u -D"]
     TERMINALS["zsh, as a file"] = Shell(source.command, setup, source.more)
-    return test_terminal("zsh, as a file", env, work)
+    return test_terminal("zsh, as a file", env, work, strangers)
 
 
 # PowerShell can be asked for the result of Tab. An error there means that nothing happens. The program
@@ -358,14 +393,14 @@ foreach ($line in [Console]::In.ReadToEnd() | ConvertFrom-Json) {
 """
 
 
-def test_powershell(env: dict[str, str], work: pathlib.Path, passing: str) -> list[str]:
+def test_powershell(env: dict[str, str], work: pathlib.Path, strangers: list[str], passing: str) -> list[str]:
     lists = [
         "slv ",
         "slv vault get -v app.slv.yaml -n ",
         "slv env ls -s ",
         "slv vault get -v app.slv.yaml --commit ",
     ]
-    unique = [*UNIQUE, ANY_CASE, (ESCAPED[0].replace("\\", "`"), ESCAPED[1]), NO_FILES]
+    unique = [*UNIQUE, *with_keys(strangers), ANY_CASE, (ESCAPED[0].replace("\\", "`"), ESCAPED[1]), NO_FILES]
     lines = [typed for typed, _ in unique] + lists
     command = ["pwsh", "-NoProfile", "-NonInteractive", "-Command", f"$passing = '{passing}'" + POWERSHELL]
     done = subprocess.run(command, cwd=work, env=env, input=json.dumps(lines), capture_output=True, text=True, timeout=300)
@@ -396,14 +431,15 @@ def main() -> int:
     tested = [name for name in wanted or SHELLS if shutil.which(name)]
     for name in tested:
         with tempfile.TemporaryDirectory(prefix="slv-completion-") as folder:
-            env, work = prepare(slv, pathlib.Path(folder).resolve())
+            env, work, strangers = prepare(slv, pathlib.Path(folder).resolve())
             if name == "pwsh":
                 # Up to version 7.2, it leaves out empty arguments.
-                problems += test_powershell(env, work, "Legacy") + test_powershell(env, work, "Standard")
+                for passing in ("Legacy", "Standard"):
+                    problems += test_powershell(env, work, strangers, passing)
                 continue
-            problems += test_terminal(name, env, work)
+            problems += test_terminal(name, env, work, strangers)
             if name == "zsh":
-                problems += test_installed_for_zsh(slv, env, work)
+                problems += test_installed_for_zsh(slv, env, work, strangers)
     print("\n".join(problems), file=sys.stderr, end="\n" if problems else "")
     print(f"completion in {', '.join(tested)}: {'FAILED' if problems else 'ok'}")
     return 1 if problems or not tested else 0
