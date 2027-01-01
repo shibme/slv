@@ -3,6 +3,10 @@
 //! Questions go to stderr, so that they never end up in a file with the result.
 
 use crate::commons;
+pub use crate::terminal::forget_keys;
+#[cfg(not(unix))]
+pub use crate::terminal::has_more_keys;
+use crate::terminal::{HiddenQuestions, read_answer, read_text};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -221,144 +225,12 @@ pub fn get_hidden_input(prompt: &str) -> Result<Vec<u8>, String> {
 
 /// Asks for a text of several lines that stays invisible. Two empty lines end it.
 pub fn get_multi_line_hidden_input(what: &str) -> Result<Vec<u8>, String> {
-    const END: &str = match cfg!(unix) {
-        true => "Press Enter three times to finish, or Ctrl+D:",
-        false => "Press Enter three times to finish:",
+    let prompt = || {
+        show(&format!(
+            "{what} (stays hidden). Press Enter three times to finish, or Ctrl+D:\n"
+        ));
     };
-    let prompt = || show(&format!("{what} (stays hidden). {END}\n"));
-    read_hidden_lines(prompt, is_rest_of_answer).map_err(|error| explain(&error))
-}
-
-#[cfg(unix)]
-pub(crate) use crate::terminal::HiddenQuestions;
-#[cfg(unix)]
-pub use crate::terminal::forget_keys;
-#[cfg(unix)]
-use crate::terminal::{read_answer, read_text as read_hidden_lines};
-#[cfg(not(unix))]
-use crossterm_winapi::{Console, Handle};
-
-/// Windows shows nothing that arrives between two questions, and Ctrl+C always ends SLV there.
-#[cfg(not(unix))]
-pub(crate) struct HiddenQuestions;
-
-#[cfg(not(unix))]
-impl HiddenQuestions {
-    fn begin() -> io::Result<Self> {
-        Ok(Self)
-    }
-
-    fn ask(
-        &mut self,
-        prompt: impl Fn(),
-        is_rest_of_answer: impl Fn(&[u8]) -> bool,
-    ) -> io::Result<Vec<u8>> {
-        loop {
-            prompt();
-            // This also ends the line of the question, but not after Ctrl+D.
-            let line = rpassword::read_password().inspect_err(|_| show("\n"))?;
-            if !is_rest_of_answer(line.as_bytes()) {
-                return Ok(line.into_bytes());
-            }
-        }
-    }
-
-    fn meanwhile<T>(&mut self, work: impl FnOnce() -> T) -> io::Result<T> {
-        Ok(work())
-    }
-}
-
-/// Windows also shows nothing that arrives between two lines, so they can come one by one.
-#[cfg(not(unix))]
-fn read_hidden_lines(
-    prompt: impl FnOnce(),
-    is_rest_of_answer: impl Fn(&[u8]) -> bool,
-) -> io::Result<Vec<u8>> {
-    prompt();
-    let mut input = Vec::new();
-    let mut empty_lines = 0usize;
-    loop {
-        let line = rpassword::read_password()?;
-        let line_bytes = line.into_bytes();
-        if input.is_empty() && empty_lines == 0 && is_rest_of_answer(&line_bytes) {
-            continue;
-        }
-        if line_bytes.is_empty() {
-            empty_lines += 1;
-            if empty_lines == 2 {
-                break;
-            }
-        } else {
-            input.extend(std::iter::repeat_n(b'\n', empty_lines));
-            if !input.is_empty() {
-                input.push(b'\n');
-            }
-            input.extend_from_slice(&line_bytes);
-            empty_lines = 0;
-        }
-    }
-    Ok(input)
-}
-
-/// Forgets everything that was typed until now.
-#[cfg(not(unix))]
-pub fn forget_keys() -> io::Result<()> {
-    Console::from(Handle::current_in_handle()?).read_console_input()?;
-    Ok(())
-}
-
-/// Whether somebody has typed more than what was read until now. Shift alone is a key as well for Windows:
-/// `poll` takes it out of the queue and says that nothing is there, even if other keys follow.
-#[cfg(not(unix))]
-pub fn has_more_keys() -> io::Result<bool> {
-    let console = Console::from(Handle::current_in_handle()?);
-    while console.number_of_console_input_events()? > 0 {
-        if crossterm::event::poll(Duration::ZERO)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-/// Asks with `question`, and waits for the key that answers it. `enter` is what Enter means.
-#[cfg(not(unix))]
-fn read_answer(
-    question: impl FnOnce(),
-    enter: bool,
-    is_rest_of_answer: impl Fn(&[u8]) -> bool,
-) -> io::Result<bool> {
-    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
-    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-
-    let answer = || loop {
-        let Event::Key(key) = event::read()? else {
-            continue;
-        };
-        // Windows also tells when somebody lets go of a key.
-        if key.kind != KeyEventKind::Press {
-            continue;
-        }
-        match key.code {
-            KeyCode::Char('c' | 'C') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                return Ok(None);
-            }
-            KeyCode::Char('y' | 'Y') => return Ok(Some(true)),
-            KeyCode::Enter if is_rest_of_answer(b"") => {}
-            KeyCode::Enter => return Ok(Some(enter)),
-            KeyCode::Char('n' | 'N') | KeyCode::Esc => return Ok(Some(false)),
-            _ => {}
-        }
-    };
-    enable_raw_mode()?;
-    // Nobody could know the question before it was there, so what was typed until now is no answer.
-    let _ = forget_keys();
-    question();
-    let answer: io::Result<Option<bool>> = answer();
-    let _ = disable_raw_mode();
-    answer?.ok_or_else(|| {
-        show("\n");
-        std::process::exit(130)
-    })
+    read_text(prompt, is_rest_of_answer).map_err(|error| explain(&error))
 }
 
 /// Reads everything that is given to SLV. If that is a person, `what` tells them what to type.

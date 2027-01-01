@@ -49,7 +49,6 @@ rustix = { version = "1", features = ["process", "termios"] }
 crossterm = "0.29"
 crossterm_winapi = "0.9"
 keyring-core = "1"
-rpassword = "8"
 windows-native-keyring-store = { version = "1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]

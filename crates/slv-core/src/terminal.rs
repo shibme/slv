@@ -4,20 +4,25 @@
 //! went back to normal after every line, it would show what arrives in between. macOS would even mix
 //! up a long text then: some parts of it would arrive twice, and others never.
 
+#[cfg(unix)]
+mod unix;
+#[cfg(not(unix))]
+mod windows;
+
 use std::cell::Cell;
 use std::collections::VecDeque;
-use std::fs::File;
-use std::io::{self, Read, Write};
 use std::panic::resume_unwind;
 use std::time::Duration;
-use std::{iter, thread};
+use std::{io, iter, thread};
 
-use rustix::io::ioctl_fionread;
-use rustix::process::{Signal, getpid, kill_process};
-use rustix::termios::{
-    InputModes, LocalModes, OptionalActions, QueueSelector, SpecialCodeIndex, Termios, tcflush,
-    tcgetattr, tcsetattr,
-};
+#[cfg(unix)]
+use unix as system;
+#[cfg(not(unix))]
+use windows as system;
+
+pub use system::forget_keys;
+#[cfg(not(unix))]
+pub use system::has_more_keys;
 
 const CTRL_C: u8 = 0x03;
 const CTRL_D: u8 = 0x04;
@@ -27,57 +32,43 @@ const CTRL_W: u8 = 0x17;
 const ESCAPE: u8 = 0x1b;
 const DELETE: u8 = 0x7f;
 
-/// Forgets everything that was typed until now.
-pub fn forget_keys() -> io::Result<()> {
-    tcflush(File::open("/dev/tty")?, QueueSelector::IFlush)?;
-    Ok(())
-}
-
 /// Asks with `prompt`, and returns what was typed or pasted then. Two empty lines end it, and so does
 /// Ctrl+D. `is_rest_of_answer` says if a line only belongs to the question before.
-#[expect(
-    clippy::unbuffered_bytes,
-    reason = "what somebody types after the text is for the next program"
-)]
 pub(crate) fn read_text(
     prompt: impl FnOnce(),
     is_rest_of_answer: impl Fn(&[u8]) -> bool,
 ) -> io::Result<Vec<u8>> {
-    let mut terminal = HiddenTerminal::new(OptionalActions::Now)?;
+    let mut terminal = HiddenTerminal::new(false)?;
     terminal.mark_pasted_text();
     prompt();
-    let keys = Keys::new((&terminal.file).bytes(), || false);
+    let keys = Keys::new(terminal.system.bytes(), || false);
     let lines = Cell::new(0);
     let text = put_together(keys, is_rest_of_answer, || {
-        let _ = (&terminal.file).write_all(b"\n");
+        terminal.system.write("\n");
         lines.set(lines.get() + 1);
     });
     terminal.go_up(lines.get());
     drop(terminal);
-    text?.ok_or_else(interrupt)
+    text?.ok_or_else(system::interrupt)
 }
 
 /// Asks with `question`, and waits for the key that answers it. `enter` is what Enter means.
-#[expect(
-    clippy::unbuffered_bytes,
-    reason = "what somebody types after the answer is for the next question"
-)]
 pub(crate) fn read_answer(
     question: impl FnOnce(),
     enter: bool,
     is_rest_of_answer: impl Fn(&[u8]) -> bool,
 ) -> io::Result<bool> {
     // Nobody could know the question before it was there, so what was typed until now is no answer.
-    let mut terminal = HiddenTerminal::new(OptionalActions::Flush)?;
+    let mut terminal = HiddenTerminal::new(true)?;
     terminal.mark_pasted_text();
     question();
-    let keys = Keys::new((&terminal.file).bytes(), || terminal.is_silent());
+    let keys = Keys::new(terminal.system.bytes(), || terminal.is_silent());
     let answer = find_answer(keys, enter, is_rest_of_answer);
     if matches!(answer, Ok(None)) {
-        let _ = (&terminal.file).write_all(b"\n");
+        terminal.system.write("\n");
     }
     drop(terminal);
-    answer?.ok_or_else(interrupt)
+    answer?.ok_or_else(system::interrupt)
 }
 
 /// Asks for one line after the other. Nothing that somebody types is visible until this is dropped, also
@@ -91,27 +82,23 @@ pub(crate) struct HiddenQuestions {
 impl HiddenQuestions {
     pub(crate) fn begin() -> io::Result<Self> {
         Ok(Self {
-            terminal: HiddenTerminal::new(OptionalActions::Now)?,
+            terminal: HiddenTerminal::new(false)?,
             early: VecDeque::new(),
         })
     }
 
     /// Asks with `prompt`, and returns the line that was typed then.
-    #[expect(
-        clippy::unbuffered_bytes,
-        reason = "what somebody types after the line is for the next question"
-    )]
     pub(crate) fn ask(
         &mut self,
         prompt: impl FnOnce(),
         is_rest_of_answer: impl Fn(&[u8]) -> bool,
     ) -> io::Result<Vec<u8>> {
         prompt();
-        let mut later = (&self.terminal.file).bytes();
+        let mut later = self.terminal.system.bytes();
         let early = &mut self.early;
         let bytes = iter::from_fn(|| early.pop_front().map(Ok).or_else(|| later.next()));
         let line = one_line(Keys::new(bytes, || false), is_rest_of_answer);
-        let _ = (&self.terminal.file).write_all(b"\n");
+        self.terminal.system.write("\n");
         line?.ok_or_else(|| self.interrupt())
     }
 
@@ -122,7 +109,7 @@ impl HiddenQuestions {
             let work = scope.spawn(work);
             loop {
                 let is_finished = work.is_finished();
-                self.early.extend(self.terminal.typed());
+                self.early.extend(self.terminal.system.typed());
                 if self.early.contains(&CTRL_C) {
                     return Err(self.interrupt());
                 }
@@ -136,82 +123,52 @@ impl HiddenQuestions {
 
     fn interrupt(&self) -> io::Error {
         self.terminal.show_again();
-        interrupt()
+        system::interrupt()
     }
-}
-
-/// Ends SLV like Ctrl+C does. So the terminal has to be back to normal before.
-fn interrupt() -> io::Error {
-    let _ = kill_process(getpid(), Signal::INT);
-    io::Error::other("interrupted")
 }
 
 /// A terminal that shows nothing of what is typed, until this is dropped
 struct HiddenTerminal {
-    file: File,
-    before: Termios,
-    /// Knows more than plain text.
+    system: system::Terminal,
     is_modern: bool,
     marks_pasted_text: bool,
 }
 
 impl HiddenTerminal {
-    fn new(when: OptionalActions) -> io::Result<Self> {
-        let file = File::options().read(true).write(true).open("/dev/tty")?;
-        let before = tcgetattr(&file)?;
-        let mut modes = before.clone();
-        // Every key arrives at once and as it is, even Ctrl+C.
-        modes.local_modes -=
-            LocalModes::ECHO | LocalModes::ECHONL | LocalModes::ICANON | LocalModes::ISIG;
-        modes.input_modes -= InputModes::ICRNL;
-        modes.special_codes[SpecialCodeIndex::VMIN] = 1;
-        modes.special_codes[SpecialCodeIndex::VTIME] = 0;
-        tcsetattr(&file, when, &modes)?;
+    fn new(forgets_keys: bool) -> io::Result<Self> {
         Ok(Self {
-            file,
-            before,
-            is_modern: std::env::var_os("TERM").is_some_and(|term| term != "dumb"),
+            system: system::Terminal::hide(forgets_keys)?,
+            is_modern: system::is_modern(),
             marks_pasted_text: false,
         })
     }
 
     fn mark_pasted_text(&mut self) {
         if self.is_modern {
-            let _ = self.file.write_all(b"\x1b[?2004h");
+            self.system.write("\x1b[?2004h");
             self.marks_pasted_text = true;
         }
     }
 
     fn show_again(&self) {
         if self.marks_pasted_text {
-            let _ = (&self.file).write_all(b"\x1b[?2004l");
+            self.system.write("\x1b[?2004l");
         }
-        let _ = tcsetattr(&self.file, OptionalActions::Now, &self.before);
+        self.system.show_again();
     }
 
     /// Whatever comes next belongs right below the question, and not below the lines that Enter has
     /// made since then.
     fn go_up(&self, lines: usize) {
         if self.is_modern && lines > 0 {
-            let _ = write!(&self.file, "\x1b[{lines}A\x1b[J");
+            self.system.write(&format!("\x1b[{lines}A\x1b[J"));
         }
     }
 
     /// Whether nothing else arrives at once.
     fn is_silent(&self) -> bool {
         thread::sleep(Duration::from_millis(30));
-        ioctl_fionread(&self.file).is_ok_and(|waiting| waiting == 0)
-    }
-
-    /// What was typed until now, without waiting for more.
-    fn typed(&self) -> Vec<u8> {
-        let mut bytes = vec![0; ioctl_fionread(&self.file).map_or(0, |waiting| waiting as usize)];
-        let length = match bytes.is_empty() {
-            true => 0,
-            false => (&self.file).read(&mut bytes).unwrap_or(0),
-        };
-        bytes.truncate(length);
-        bytes
+        self.system.waiting() == 0
     }
 }
 
