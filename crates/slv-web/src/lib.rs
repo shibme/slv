@@ -41,6 +41,7 @@ pub fn run(options: Options) -> Result<(), String> {
                 .to_string(),
         );
     }
+    input::check_terminal()?;
     let folder = std::env::current_dir().map_err(|error| error.to_string())?;
     let folder = folder.canonicalize().map_or(folder, simple_path);
     let listener = server::listen(options.port)?;

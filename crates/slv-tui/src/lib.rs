@@ -36,6 +36,7 @@ pub fn run() -> anyhow::Result<()> {
     if !out.is_terminal() {
         return Err(needs_terminal());
     }
+    input::check_terminal().map_err(anyhow::Error::msg)?;
     let mut app = App::new();
     enable_raw_mode().map_err(|_| needs_terminal())?;
     execute!(

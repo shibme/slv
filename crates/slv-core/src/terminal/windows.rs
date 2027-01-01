@@ -2,10 +2,11 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
-use std::io;
+use std::io::{self, IsTerminal};
 use std::iter;
 use std::time::Duration;
 
+use crossterm::tty::IsTty;
 use crossterm_winapi::{Console, ConsoleMode, Handle, InputRecord, KeyEventRecord};
 
 const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
@@ -14,6 +15,21 @@ const ENABLE_ECHO_INPUT: u32 = 0x0004;
 /// Arrow keys and pasted texts arrive like on other systems.
 const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
 const VK_MENU: u16 = 0x12;
+
+/// Git Bash can have a window without a console. What somebody types there arrives in whole lines, as if it came
+/// from a file, so SLV would wait forever for a single key.
+pub(crate) fn check_keys() -> io::Result<()> {
+    fn is_only_a_pipe(stream: &(impl IsTerminal + IsTty)) -> bool {
+        stream.is_terminal() && !stream.is_tty()
+    }
+    match is_only_a_pipe(&io::stdin())
+        || is_only_a_pipe(&io::stdout())
+        || is_only_a_pipe(&io::stderr())
+    {
+        true => Err(io::ErrorKind::Unsupported.into()),
+        false => Ok(()),
+    }
+}
 
 /// Forgets everything that was typed until now.
 pub fn forget_keys() -> io::Result<()> {
@@ -56,6 +72,7 @@ pub(super) struct Terminal {
 impl Terminal {
     /// From now on, every key arrives at once and as it is, even Ctrl+C, and nothing of that is visible.
     pub(super) fn hide(forgets_keys: bool) -> io::Result<Self> {
+        check_keys()?;
         let modes = ConsoleMode::from(Handle::current_in_handle()?);
         let before = modes.mode()?;
         let hidden = before & !(ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT);

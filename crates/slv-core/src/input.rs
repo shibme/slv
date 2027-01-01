@@ -6,7 +6,7 @@ use crate::commons;
 pub use crate::terminal::forget_keys;
 #[cfg(not(unix))]
 pub use crate::terminal::has_more_keys;
-use crate::terminal::{HiddenQuestions, read_answer, read_text};
+use crate::terminal::{HiddenQuestions, check_keys, read_answer, read_text};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,6 +15,8 @@ use std::time::{Duration, Instant};
 pub const NO_TERMINAL: &str = "there is no terminal to ask in";
 /// What they answer if somebody doesn't want to.
 const NO_ANSWER: &str = "nothing was entered";
+/// What they answer in a window that only passes on whole lines.
+const NO_KEYS: &str = "Git Bash doesn't tell programs in this window which keys you press. Put `winpty` in front of the command, or use PowerShell";
 
 pub const PWD_SPECIAL_CHARSET: &str = "!@#$%^&*_-+=?:;,.|\\/[](){}<>";
 pub const PWD_DEFAULT_MIN_LENGTH: u8 = 10;
@@ -167,9 +169,15 @@ fn is_rest_of_answer(line: &[u8]) -> bool {
 fn explain(error: &io::Error) -> String {
     let problem = match error.kind() {
         io::ErrorKind::UnexpectedEof => NO_ANSWER,
+        io::ErrorKind::Unsupported => NO_KEYS,
         _ => NO_TERMINAL,
     };
     problem.to_string()
+}
+
+/// For everything that has a screen of its own in the terminal: whether single keys arrive there.
+pub fn check_terminal() -> Result<(), String> {
+    check_keys().map_err(|error| explain(&error))
 }
 
 fn show(text: &str) {
@@ -235,13 +243,13 @@ pub fn get_multi_line_hidden_input(what: &str) -> Result<Vec<u8>, String> {
 
 /// Reads everything that is given to SLV. If that is a person, `what` tells them what to type.
 pub fn read_buffer_from_stdin(what: &str) -> Vec<u8> {
-    const END: &str = match cfg!(windows) {
-        true => "Ctrl+Z and Enter end it",
-        false => "Ctrl+D ends it",
-    };
     let mut stdin = io::stdin();
     if stdin.is_terminal() {
-        show(&format!("{what}. {END}:\n"));
+        let end = match cfg!(windows) && check_keys().is_ok() {
+            true => "Ctrl+Z and Enter end it",
+            false => "Ctrl+D ends it",
+        };
+        show(&format!("{what}. {end}:\n"));
     }
     let mut input = Vec::new();
     let _ = stdin.read_to_end(&mut input);
@@ -249,15 +257,17 @@ pub fn read_buffer_from_stdin(what: &str) -> Vec<u8> {
 }
 
 /// Asks a question. In a terminal, a single key is enough, and Enter means no. A script can give the
-/// answer as a line.
+/// answer as a line, and so can a person if single keys don't arrive.
 pub fn confirm(question: &str) -> Result<bool, String> {
     if let Some(asker) = asker() {
         return Ok(asker.confirm(question));
     }
-    if io::stdin().is_terminal()
-        && let Ok(answer) = ask_for_key(&format!("{question} [y/N] "), false)
-    {
-        return Ok(answer);
+    if io::stdin().is_terminal() {
+        let question = format!("{question} [y/N] ");
+        if let Ok(answer) = ask_for_key(&question, false) {
+            return Ok(answer);
+        }
+        show(&question);
     }
     let answer = read_line()?;
     Ok(["y", "yes"]

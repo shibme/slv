@@ -10,6 +10,11 @@ use rustix::termios::{
     tcgetattr, tcsetattr,
 };
 
+/// Every terminal passes on single keys here.
+pub(crate) fn check_keys() -> io::Result<()> {
+    Ok(())
+}
+
 /// Forgets everything that was typed until now.
 pub fn forget_keys() -> io::Result<()> {
     tcflush(File::open("/dev/tty")?, QueueSelector::IFlush)?;

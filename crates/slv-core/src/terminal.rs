@@ -20,6 +20,7 @@ use unix as system;
 #[cfg(not(unix))]
 use windows as system;
 
+pub(crate) use system::check_keys;
 pub use system::forget_keys;
 #[cfg(not(unix))]
 pub use system::has_more_keys;
