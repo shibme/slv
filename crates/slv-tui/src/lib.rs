@@ -98,7 +98,7 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
             let _ = terminal.clear();
             let result = match status {
                 Ok(s) if s.success() => Ok(()),
-                Ok(s) => Err(format!("exit status: {}", s)),
+                Ok(s) => Err(s.to_string()),
                 Err(error) => Err(error.to_string()),
             };
             // Ctrl+C was meant for the program, and there it only arrives as a signal.
