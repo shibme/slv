@@ -19,6 +19,7 @@ use output::{
     print_value, print_warning, printable, say, write_error, write_out,
 };
 use show::{Cluster, EnvDetails};
+use slv_core::commons;
 use slv_core::config;
 use slv_core::crypto::{PublicKey, shorten_key};
 use slv_core::environments::{self, Environment, EnvironmentError};
@@ -2054,6 +2055,8 @@ fn run_program(
         (true, None) => {
             let shell = std::env::var("SHELL").unwrap_or_default();
             match shell.split_whitespace().map(str::to_string).collect() {
+                // It can have arguments, but it can also be in a folder such as `Program Files`.
+                _ if commons::file_exists(&shell) => vec![shell],
                 words if words != Vec::<String>::new() => words,
                 _ if cfg!(windows) => vec!["cmd".to_string()],
                 _ => {
@@ -2065,7 +2068,7 @@ fn run_program(
         }
     };
     let (program, args) = words.split_first().expect("at least one word");
-    let mut command = std::process::Command::new(program);
+    let mut command = std::process::Command::new(commons::program(program));
     command.args(args).env_clear().envs(variables);
     if is_shell {
         note!(
@@ -2092,9 +2095,11 @@ fn replace_with(mut command: std::process::Command) -> std::io::Result<i32> {
     Err(std::os::unix::process::CommandExt::exec(&mut command))
 }
 
-/// Windows has no way to do that. SLV waits for the program, and returns its exit code.
+/// Windows has no way to do that. SLV waits for the program, and returns its exit code. Ctrl+C is for both
+/// there, but only the program knows what to do then.
 #[cfg(not(unix))]
 fn replace_with(mut command: std::process::Command) -> std::io::Result<i32> {
+    let _ = ctrlc::set_handler(|| {});
     Ok(command.status()?.code().unwrap_or(1))
 }
 

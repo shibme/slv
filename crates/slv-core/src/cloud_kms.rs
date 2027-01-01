@@ -1,6 +1,6 @@
 //! Cloud KMS clients: AWS SDK (pure Rust), GCP/Azure REST with pure-Rust auth.
 
-use crate::commons::describe;
+use crate::commons::{self, describe};
 use crate::download;
 use crate::envproviders::ProviderError;
 use aws_sdk_kms::error::{ProvideErrorMetadata, SdkError};
@@ -828,7 +828,7 @@ fn parse_azure_powershell_token(body: &str) -> Result<(String, Instant), String>
 }
 
 fn run_azure_token_command(program: &str, args: &[&str]) -> Result<String, String> {
-    let output = Command::new(program)
+    let output = Command::new(commons::program(program))
         .args(args)
         .output()
         .map_err(|e| format!("failed to execute {program}: {e}"))?;
@@ -1705,18 +1705,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let fake_az = dir.join("az");
-        std::fs::write(
-            &fake_az,
-            "#!/bin/sh\nprintf '%s' '{\"accessToken\":\"fake-az\",\"expires_on\":4102444800}'\n",
-        )
-        .unwrap();
+        let answer = r#"{"accessToken":"fake-az","expires_on":4102444800}"#;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&fake_az, format!("#!/bin/sh\nprintf '%s' '{answer}'\n")).unwrap();
             std::fs::set_permissions(&fake_az, std::fs::Permissions::from_mode(0o755)).unwrap();
-            let token = azure_cli_token_with_program(fake_az.to_str().unwrap()).unwrap();
-            assert_eq!(token.0, "fake-az");
         }
+        // There, it is a script that Windows itself doesn't find.
+        #[cfg(windows)]
+        std::fs::write(dir.join("az.cmd"), format!("@echo {answer}\r\n")).unwrap();
+        let token = azure_cli_token_with_program(fake_az.to_str().unwrap()).unwrap();
+        assert_eq!(token.0, "fake-az");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

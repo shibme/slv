@@ -4553,6 +4553,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "clap",
+ "ctrlc",
  "serde",
  "serde_json",
  "slv-core",

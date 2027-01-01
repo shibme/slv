@@ -21,6 +21,7 @@ use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, SetTitle, disable_raw_mode, enable_raw_mode,
 };
+use slv_core::commons;
 use slv_core::input;
 use std::io::{IsTerminal, stdout};
 use std::process::{Command, Stdio};
@@ -75,7 +76,7 @@ fn run_loop<B: ratatui::backend::Backend + std::io::Write>(
             mark_pasted_text(terminal.backend_mut(), false);
             let _ = disable_raw_mode();
             let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen, Show);
-            let status = Command::new(&pending.program)
+            let status = Command::new(commons::program(&pending.program))
                 .args(&pending.args)
                 .env_clear()
                 .envs(pending.envs)
@@ -414,7 +415,7 @@ mod tests {
         let second = dir.join("second.slv.yaml");
         fs::write(&first, "x").unwrap();
         fs::write(&second, "y").unwrap();
-        let place = |file| slv_core::commons::simple_path(fs::canonicalize(file).unwrap());
+        let place = |file| commons::simple_path(fs::canonicalize(file).unwrap());
         let (first, second) = (place(&first), place(&second));
         let recent_file = dir.join("tui-recent.json");
         support::recent::add_to(&recent_file, first.to_str().unwrap());

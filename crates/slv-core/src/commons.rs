@@ -10,6 +10,7 @@ use flate2::write::ZlibEncoder;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::ffi::OsString;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -40,6 +41,41 @@ pub fn simple_path(path: PathBuf) -> PathBuf {
         Some(simple) => PathBuf::from(simple),
         None => path,
     }
+}
+
+/// What starts a program with this name. Windows itself only finds those that end with `.exe`, but
+/// many tools come as a script there, such as `npm.cmd`.
+pub fn program(name: &str) -> OsString {
+    #[cfg(windows)]
+    if let Some(file) = find_program(name) {
+        return file;
+    }
+    name.into()
+}
+
+/// Looks for a program like the command prompt does, but not in the current folder.
+#[cfg(windows)]
+fn find_program(name: &str) -> Option<OsString> {
+    const ENDS: [&str; 4] = [".com", ".exe", ".bat", ".cmd"];
+    let lowercase = name.to_ascii_lowercase();
+    let ends = match ENDS.iter().any(|end| lowercase.ends_with(end)) {
+        true => vec![""],
+        false => ENDS.to_vec(),
+    };
+    let folders: Vec<PathBuf> = match name.contains(['/', '\\', ':']) {
+        true => vec![PathBuf::new()],
+        false => std::env::split_paths(&std::env::var_os("PATH")?)
+            .filter(|folder| folder.is_absolute())
+            .collect(),
+    };
+    // Programs from the Microsoft Store are links that only Windows itself can follow.
+    let is_there = |place: &PathBuf| fs::symlink_metadata(place).is_ok_and(|found| !found.is_dir());
+    let places = |folder: &PathBuf| {
+        ends.iter()
+            .map(|end| folder.join(format!("{name}{end}")))
+            .find(is_there)
+    };
+    folders.iter().find_map(places).map(Into::into)
 }
 
 /// Base32 (RFC 4648) with uppercase letters and without padding.
