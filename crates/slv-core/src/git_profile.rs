@@ -39,6 +39,40 @@ enum GitAuth {
     SshAgent,
 }
 
+impl GitAuth {
+    /// What a server gets if it asks.
+    fn answer(&self, allowed: CredentialType) -> Result<Cred, git2::Error> {
+        let fail = |problem: String| Err(git2::Error::from_str(&problem));
+        match self {
+            Self::None => fail(self.refusal().to_string()),
+            Self::Basic { username, token } => {
+                match allowed.contains(CredentialType::USER_PASS_PLAINTEXT) {
+                    true => Cred::userpass_plaintext(username, token),
+                    false => fail("remote requested unsupported credential type".to_string()),
+                }
+            }
+            Self::SshKey { key } => Cred::ssh_key_from_memory("git", None, key, None)
+                .or_else(|error| fail(format!("failed to parse SSH key: {error}"))),
+            Self::SshAgent => Cred::ssh_key_from_agent("git")
+                .or_else(|error| fail(format!("SSH agent authentication failed: {error}"))),
+        }
+    }
+
+    /// What it means if a server doesn't take the answer.
+    fn refusal(&self) -> &'static str {
+        match self {
+            Self::None => {
+                "the server asks for a user name and a token. Either the repository is private, or there is none"
+            }
+            Self::Basic { .. } => "the server has refused the user name or the token",
+            Self::SshKey { .. } => "the server has refused the SSH key",
+            Self::SshAgent => {
+                "the SSH agent has no key that the server accepts, or it isn't running"
+            }
+        }
+    }
+}
+
 /// Without this, a server that never answers would stop SLV forever.
 #[allow(unsafe_code)]
 fn prepare_network() {
@@ -189,22 +223,14 @@ fn validate_ssh_private_key(key: &str) -> Result<(), String> {
 fn callbacks(auth: &GitAuth) -> RemoteCallbacks<'static> {
     prepare_network();
     let auth = auth.clone();
+    let mut last_url = None;
     let mut callbacks = RemoteCallbacks::new();
-    callbacks.credentials(move |_url, _username, allowed| match &auth {
-        GitAuth::Basic { username, token } => {
-            if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) {
-                Cred::userpass_plaintext(username, token)
-            } else {
-                Err(git2::Error::from_str(
-                    "remote requested unsupported credential type",
-                ))
-            }
+    callbacks.credentials(move |url, _name, allowed| {
+        // A server only asks again if it has refused the answer, and many lock somebody out after a few of those.
+        match last_url.replace(url.to_string()).as_deref() == Some(url) {
+            true => Err(git2::Error::from_str(auth.refusal())),
+            false => auth.answer(allowed),
         }
-        GitAuth::SshKey { key } => Cred::ssh_key_from_memory("git", None, key, None)
-            .map_err(|e| git2::Error::from_str(&format!("failed to parse SSH key: {e}"))),
-        GitAuth::SshAgent => Cred::ssh_key_from_agent("git")
-            .map_err(|e| git2::Error::from_str(&format!("SSH agent authentication failed: {e}"))),
-        GitAuth::None => Err(git2::Error::from_str("authentication required")),
     });
     callbacks
 }
@@ -218,6 +244,9 @@ fn map_git_error(err: git2::Error) -> String {
         format!("non-fast-forward push rejected; pull before pushing: {message}")
     } else if lower.contains("ssh") && lower.contains("connect") {
         format!("SSH connection failed: {message}")
+    } else if lower.contains("unknown remote ssh hostkey") {
+        "SSH doesn't know this server yet, or it has another key now. Connect to it once with `ssh`, which says more"
+            .to_string()
     } else {
         message
     }

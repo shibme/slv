@@ -2147,6 +2147,10 @@ Every error starts with `error:`, and often there is a line below it that says w
 | `… is a link that leads out of the repository` | Somebody has put a link in place of a file in the profile. It could lead to any file on your computer, so SLV doesn't follow it. Find out who has changed the repository. |
 | `… can't be reached: …`, `… timed out` | The server doesn't answer. Check the address and your network. |
 | `SSH agent not available: …` | Start an SSH agent, or pass a key with `--ssh-key`. |
+| `SSH doesn't know this server yet …` | Connect to it once, for example with `ssh git@github.com`, and compare the fingerprint that `ssh` shows with the one that the server has published. If `ssh` warns that the key has changed, ask somebody who looks after the server first. |
+| `the server has refused the SSH key`, `the SSH agent has no key that the server accepts …` | Add your public key to your account on the server. Start the agent and add your key with `ssh-add`, or pass it with `--ssh-key`. |
+| `the server has refused the user name or the token` | Maybe the token has expired, or it is for something else. Add the profile under another name with a new token, activate it, and remove the old one. |
+| `the server asks for a user name and a token …` | Pass both with `--username` and `--token`. If the repository is public, check the address. |
 | `please configure AWS access: …` | The machine has no valid credentials for AWS, or its role may not use the key. The end of the message says what AWS has answered. |
 | `there are no credentials for Google Cloud …` | SLV has found none in the [usual places](#a-machine-with-a-cloud-key). |
 | `… no root certificates …`, `… UnknownIssuer` | The system doesn't know whom to trust. Install the package `ca-certificates`, or copy the certificates [from the SLV image](#containers). |
