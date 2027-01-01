@@ -4596,6 +4596,7 @@ dependencies = [
  "keyring",
  "keyring-core",
  "kube",
+ "libc",
  "libssh2-sys",
  "pem",
  "percent-encoding",

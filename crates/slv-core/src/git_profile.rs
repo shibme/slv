@@ -41,13 +41,17 @@ enum GitAuth {
 
 /// Without this, a server that never answers would stop SLV forever.
 #[allow(unsafe_code)]
-fn set_timeouts() {
+fn prepare_network() {
     static DONE: Once = Once::new();
     // SAFETY: These are global settings, which nobody may read at the same time. Every use of the
     // network by libgit2 is in this module, and waits for this first.
     DONE.call_once(|| unsafe {
         let _ = git2::opts::set_server_connect_timeout_in_milliseconds(CONNECT_TIMEOUT_MS);
         let _ = git2::opts::set_server_timeout_in_milliseconds(SERVER_TIMEOUT_MS);
+        // The library for SSH opens the list of known servers with a function that is from a time
+        // before Unicode. So it wouldn't find the one of somebody with the name Jörg.
+        #[cfg(windows)]
+        libc::setlocale(libc::LC_CTYPE, c".UTF8".as_ptr());
     });
 }
 
@@ -181,9 +185,9 @@ fn validate_ssh_private_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whoever wants to use the network needs these, so this is also the place for the timeouts.
+/// Whoever wants to use the network needs these, so this is also the place for what has to come first.
 fn callbacks(auth: &GitAuth) -> RemoteCallbacks<'static> {
-    set_timeouts();
+    prepare_network();
     let auth = auth.clone();
     let mut callbacks = RemoteCallbacks::new();
     callbacks.credentials(move |_url, _username, allowed| match &auth {
