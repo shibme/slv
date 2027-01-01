@@ -414,8 +414,8 @@ mod tests {
         let second = dir.join("second.slv.yaml");
         fs::write(&first, "x").unwrap();
         fs::write(&second, "y").unwrap();
-        let first = fs::canonicalize(&first).unwrap();
-        let second = fs::canonicalize(&second).unwrap();
+        let place = |file| slv_core::commons::simple_path(fs::canonicalize(file).unwrap());
+        let (first, second) = (place(&first), place(&second));
         let recent_file = dir.join("tui-recent.json");
         support::recent::add_to(&recent_file, first.to_str().unwrap());
         support::recent::add_to(&recent_file, second.to_str().unwrap());
@@ -429,6 +429,13 @@ mod tests {
             ]
         );
         let _ = fs::remove_file(&second);
+        assert_eq!(
+            support::recent::load_from(&recent_file),
+            vec![first.to_string_lossy().to_string()]
+        );
+        // On Windows, this is the way in which older versions have written it.
+        let list = serde_json::json!({ "recent": [fs::canonicalize(&first).unwrap(), first] });
+        fs::write(&recent_file, list.to_string()).unwrap();
         assert_eq!(
             support::recent::load_from(&recent_file),
             vec![first.to_string_lossy().to_string()]

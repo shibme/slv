@@ -20,9 +20,9 @@ mod tests;
 
 use crate::shared::Shared;
 use crate::terminal::{Handle, Message};
+use slv_core::commons::simple_path;
 use slv_core::input;
 use std::io::IsTerminal;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ pub fn run(options: Options) -> Result<(), String> {
         );
     }
     let folder = std::env::current_dir().map_err(|error| error.to_string())?;
-    let folder: PathBuf = folder.canonicalize().unwrap_or(folder);
+    let folder = folder.canonicalize().map_or(folder, simple_path);
     let listener = server::listen(options.port)?;
     let port = listener
         .local_addr()

@@ -9,7 +9,7 @@ use chrono::{DateTime, Local, TimeZone};
 use clap::ValueEnum;
 use serde::Serialize;
 use slv_core::commons;
-use slv_tui::support::terminal_width;
+use slv_tui::support::{shows_colors, terminal_width};
 use std::io::{ErrorKind, IsTerminal, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
@@ -213,7 +213,7 @@ fn in_color(text: &str, color: u8, is_wanted: bool) -> String {
 
 pub fn colors_enabled(out: &impl IsTerminal) -> bool {
     let setting = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
-    use_colors(setting, out.is_terminal())
+    use_colors(setting, out.is_terminal() && shows_colors())
 }
 
 fn use_colors(setting: impl Fn(&str) -> Option<String>, is_terminal: bool) -> bool {

@@ -6,6 +6,7 @@
 //!
 //! Whoever makes a commit chooses its name and date, so nothing here is a proof.
 
+use crate::commons::simple_path;
 use crate::crypto::{PublicKey, SealedSecret, SecretKey, WrappedKey};
 use crate::keystore::shell_quote;
 use crate::profiles;
@@ -632,19 +633,6 @@ fn real_path(file: &Path) -> Option<(PathBuf, PathBuf)> {
     }
     let missing = file.strip_prefix(place).ok()?;
     Some((real.join(missing), real))
-}
-
-/// Windows has a second way to write a path, which starts with `\\?\` and is only for programs
-/// that ask for it.
-fn simple_path(path: PathBuf) -> PathBuf {
-    let text = path.to_str().unwrap_or("");
-    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{share}"));
-    }
-    match text.strip_prefix(r"\\?\") {
-        Some(simple) => PathBuf::from(simple),
-        None => path,
-    }
 }
 
 /// Finds a file in a commit.

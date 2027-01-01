@@ -23,6 +23,18 @@ pub fn mark_pasted_text(out: &mut impl Write, on: bool) {
     }
 }
 
+/// Whether the terminal shows colors, and not the codes for them. A window on Windows only does that after a
+/// program has asked for it.
+#[cfg(windows)]
+pub fn shows_colors() -> bool {
+    ratatui::crossterm::ansi_support::supports_ansi()
+}
+
+#[cfg(not(windows))]
+pub fn shows_colors() -> bool {
+    true
+}
+
 /// How many characters fit into one line of the terminal, if it says so.
 pub fn terminal_width() -> Option<usize> {
     let (width, _) = terminal::size().ok()?;
@@ -123,16 +135,16 @@ pub mod recent {
         let mut seen = std::collections::BTreeSet::new();
         let mut out = Vec::new();
         for item in items {
-            let Some(path_str) = item.as_str() else {
+            let Some(path) = item.as_str() else {
                 continue;
             };
-            if path_str.is_empty() || !seen.insert(path_str.to_string()) {
+            // Older versions for Windows have not written them like people do.
+            let path = commons::simple_path(path.into());
+            let path_str = path.to_string_lossy().into_owned();
+            if !path.is_file() || !seen.insert(path_str.clone()) {
                 continue;
             }
-            if !Path::new(path_str).is_file() {
-                continue;
-            }
-            out.push(path_str.to_string());
+            out.push(path_str);
             if out.len() >= MAX_RECENT {
                 break;
             }
@@ -145,7 +157,8 @@ pub mod recent {
         if trimmed.is_empty() {
             return;
         }
-        let path_buf = fs::canonicalize(trimmed).unwrap_or_else(|_| PathBuf::from(trimmed));
+        let path_buf =
+            fs::canonicalize(trimmed).map_or_else(|_| PathBuf::from(trimmed), commons::simple_path);
         let path_str = path_buf.to_string_lossy().into_owned();
         if !path_buf.is_file() {
             return;

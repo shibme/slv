@@ -12,7 +12,7 @@ use serde_json::Value;
 use std::cmp::Ordering;
 use std::fs;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const SLV_YAML_NOTICE: &str =
     "# This file is managed by SLV. Please avoid editing this file manually.\n";
@@ -27,6 +27,19 @@ pub fn file_exists(path: impl AsRef<Path>) -> bool {
 /// `os.Stat(path)`: exists and is a directory.
 pub fn dir_exists(path: impl AsRef<Path>) -> bool {
     fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+/// Windows has a second way to write a path, which starts with `\\?\` and is only for programs
+/// that ask for it, or for the place of a file without any links.
+pub fn simple_path(path: PathBuf) -> PathBuf {
+    let text = path.to_str().unwrap_or("");
+    if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{share}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        Some(simple) => PathBuf::from(simple),
+        None => path,
+    }
 }
 
 /// Base32 (RFC 4648) with uppercase letters and without padding.
