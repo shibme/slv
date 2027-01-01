@@ -49,6 +49,9 @@ rustix = { version = "1", features = ["process", "termios"] }
 crossterm = "0.29"
 crossterm_winapi = "0.9"
 keyring-core = "1"
+# Part of git2. Without OpenSSL, it would use what Windows has for SSH. That knows neither the most common keys nor
+# the ways in which newer servers encrypt a connection.
+libssh2-sys = { version = "0.3", features = ["openssl-on-win32", "vendored-openssl"] }
 windows-native-keyring-store = { version = "1", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]

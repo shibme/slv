@@ -186,6 +186,10 @@ for spec in "${TARGET_SPECS[@]}"; do
     echo "Invalid target spec: $spec" >&2
     exit 1
   fi
+  if [ "$triple" = "aarch64-pc-windows-gnullvm" ]; then
+    settings="$("$ROOT/scripts/build-openssl.sh" "$ROOT/target/$triple")"
+    while IFS= read -r setting; do export "${setting?}"; done <<< "$settings"
+  fi
   if [ "${SLV_SKIP_APP:-0}" != "1" ]; then build_app "$os" "$arch" "$triple"; fi
   if [ "${SLV_SKIP_SHARED:-0}" != "1" ]; then build_shared "$os" "$arch" "$triple"; fi
   if [ "${SLV_NFPM:-0}" = "1" ]; then build_nfpm "$os" "$arch"; fi
