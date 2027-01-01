@@ -21,7 +21,7 @@ const MAX_EXPLANATION: usize = 500;
 /// The folder for branches with a change that somebody has to look at first.
 const OWN_BRANCHES: &str = "slv";
 
-const GIT_URL_REGEX_PATTERN: &str = r"(?i)^(?:(https?|git|ssh)://[A-Za-z0-9_.@\-~:/]+\.git|git@[A-Za-z0-9_.\-]+:[A-Za-z0-9_./~\-]+\.git)$";
+const GIT_URL_REGEX_PATTERN: &str = r"(?i)^(?:(https?|git|ssh)://[A-Za-z0-9_.@\-~:/]+\.git|[A-Za-z0-9_.\-]+@[A-Za-z0-9_.\-]+:[A-Za-z0-9_./~\-]+\.git)$";
 
 const CONFIG_REPO_KEY: &str = "repo";
 const CONFIG_BRANCH_KEY: &str = "branch";
@@ -40,8 +40,8 @@ enum GitAuth {
 }
 
 impl GitAuth {
-    /// What a server gets if it asks.
-    fn answer(&self, allowed: CredentialType) -> Result<Cred, git2::Error> {
+    /// What a server gets if it asks. `name` is the one in the address.
+    fn answer(&self, name: &str, allowed: CredentialType) -> Result<Cred, git2::Error> {
         let fail = |problem: String| Err(git2::Error::from_str(&problem));
         match self {
             Self::None => fail(self.refusal().to_string()),
@@ -51,9 +51,9 @@ impl GitAuth {
                     false => fail("remote requested unsupported credential type".to_string()),
                 }
             }
-            Self::SshKey { key } => Cred::ssh_key_from_memory("git", None, key, None)
+            Self::SshKey { key } => Cred::ssh_key_from_memory(name, None, key, None)
                 .or_else(|error| fail(format!("failed to parse SSH key: {error}"))),
-            Self::SshAgent => Cred::ssh_key_from_agent("git")
+            Self::SshAgent => Cred::ssh_key_from_agent(name)
                 .or_else(|error| fail(format!("SSH agent authentication failed: {error}"))),
         }
     }
@@ -225,11 +225,17 @@ fn callbacks(auth: &GitAuth) -> RemoteCallbacks<'static> {
     let auth = auth.clone();
     let mut last_url = None;
     let mut callbacks = RemoteCallbacks::new();
-    callbacks.credentials(move |url, _name, allowed| {
+    callbacks.credentials(move |url, name, allowed| {
+        // Most servers know everybody by this name, and by their keys.
+        let name = name.unwrap_or("git");
+        // SSH wants to know it first if the address has none.
+        if allowed.contains(CredentialType::USERNAME) {
+            return Cred::username(name);
+        }
         // A server only asks again if it has refused the answer, and many lock somebody out after a few of those.
         match last_url.replace(url.to_string()).as_deref() == Some(url) {
             true => Err(git2::Error::from_str(auth.refusal())),
-            false => auth.answer(allowed),
+            false => auth.answer(name, allowed),
         }
     });
     callbacks
@@ -923,6 +929,9 @@ mod tests {
             GitAuth::Basic { .. }
         ));
 
+        for url in ["git@example.com:a/b.git", "alice@example.com:b.git"] {
+            assert!(validate_git_url(url, false).is_ok(), "{url}");
+        }
         let config = git_config("ssh://git@example.com/repo.git");
         let err = auth_for(&config, false, None).unwrap_err();
         assert!(err.contains("SSH_AUTH_SOCK is not set"));
