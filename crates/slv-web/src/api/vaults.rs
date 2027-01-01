@@ -413,7 +413,7 @@ pub fn show(shared: &Shared, secret: Secret) -> Outcome {
 /// Puts a text into the clipboard without the page. If the user sits at another computer, only the
 /// page can reach the right one, and also if this system has no program for that.
 pub fn copy_text(text: &str) -> Value {
-    match !browser::is_remote() && clipboard::write_with_program(text) {
+    match !browser::is_remote() && clipboard::write_here(text) {
         true => json!({ "isCopied": true }),
         false => json!({ "isCopied": false, "value": text }),
     }

@@ -9,6 +9,7 @@ use slv_core::config;
 use std::fs;
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
+#[cfg(not(windows))]
 use std::process::{Command, Stdio};
 
 /// Lets the terminal say which text was pasted, instead of sending it like single keys. The library
@@ -44,12 +45,11 @@ pub fn terminal_width() -> Option<usize> {
 pub mod clipboard {
     use super::*;
 
-    /// With a program of this system. Returns whether it has worked.
-    pub fn write_with_program(text: &str) -> bool {
+    /// Without the help of the terminal. Returns whether it has worked.
+    #[cfg(not(windows))]
+    pub fn write_here(text: &str) -> bool {
         let candidates: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
             &[("pbcopy", &[])]
-        } else if cfg!(target_os = "windows") {
-            &[("clip", &[])]
         } else {
             &[
                 ("wl-copy", &[]),
@@ -76,11 +76,10 @@ pub mod clipboard {
         false
     }
 
-    fn run_paste_cmd() -> Option<String> {
+    #[cfg(not(windows))]
+    pub fn read() -> Option<String> {
         let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
             ("pbpaste", &[])
-        } else if cfg!(target_os = "windows") {
-            ("powershell", &["-NoProfile", "-Command", "Get-Clipboard"])
         } else {
             ("xclip", &["-selection", "clipboard", "-o"])
         };
@@ -91,9 +90,21 @@ pub mod clipboard {
             .then(|| String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
+    /// Windows also has the programs `clip` and `Get-Clipboard` for that. But they change letters
+    /// like `ä`, and add a line break at the end.
+    #[cfg(windows)]
+    pub fn write_here(text: &str) -> bool {
+        clipboard_win::set_clipboard_string(text).is_ok()
+    }
+
+    #[cfg(windows)]
+    pub fn read() -> Option<String> {
+        clipboard_win::get_clipboard_string().ok()
+    }
+
     /// Returns whether there is a way to the clipboard. Not every terminal says if it has worked.
     pub fn write(text: &str) -> bool {
-        write_with_program(text) || emit_osc52(text)
+        write_here(text) || emit_osc52(text)
     }
 
     /// Asks the terminal to do it. That also works over SSH.
@@ -107,10 +118,6 @@ pub mod clipboard {
             seq = format!("\x1bPtmux;\x1b{seq}\x1b\\");
         }
         write!(io::stderr(), "{seq}").is_ok()
-    }
-
-    pub fn read() -> Option<String> {
-        run_paste_cmd()
     }
 }
 

@@ -1905,7 +1905,7 @@ impl App {
                 }
                 let mut close_cancel = false;
                 let mut submit = false;
-                let mut accept_text = false;
+                let mut wants_clipboard = false;
                 if let Some(Overlay::Form(form)) = self.overlay.as_mut() {
                     match key.code {
                         KeyCode::Esc => close_cancel = true,
@@ -1973,7 +1973,7 @@ impl App {
                             if key.modifiers.contains(KeyModifiers::CONTROL)
                                 && matches!(ch, 'v' | 'V')
                             {
-                                accept_text = true;
+                                wants_clipboard = true;
                             } else if !key.modifiers.contains(KeyModifiers::CONTROL)
                                 && let Some(field) = form.current_field()
                                 && !field.disabled
@@ -1991,14 +1991,9 @@ impl App {
                         }
                         _ => {}
                     }
-                    if accept_text
-                        && let Some(text) = clipboard::read()
-                        && let Some(field) = form.current_field()
-                        && !field.disabled
-                        && field.kind != FieldKind::Checkbox
-                    {
-                        field.value.push_str(&text);
-                    }
+                }
+                if wants_clipboard && let Some(text) = clipboard::read() {
+                    self.paste(&text);
                 }
                 if let Some(Overlay::Form(form)) = self.overlay.as_mut() {
                     // What will be encrypted is a secret, and so is what has been encrypted.
