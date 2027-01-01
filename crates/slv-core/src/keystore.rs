@@ -305,37 +305,6 @@ impl KeyringBackend for OsKeyring {
     }
 }
 
-/// The value of an entry, which can be UTF-16 if another Windows program has written it.
-#[cfg(target_os = "windows")]
-fn decode_windows_credential_blob(blob: &[u8]) -> Vec<u8> {
-    if blob.is_empty()
-        || !blob.len().is_multiple_of(2)
-        || (!blob.contains(&0) && std::str::from_utf8(blob).is_ok())
-    {
-        return blob.to_vec();
-    }
-    let (pairs, _) = blob.as_chunks::<2>();
-    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-    let mut index = 0usize;
-    while index < units.len() {
-        let unit = units[index];
-        if (0xd800..0xdc00).contains(&unit)
-            && index + 1 < units.len()
-            && (0xdc00..0xe000).contains(&units[index + 1])
-        {
-            index += 2;
-        } else if (0xd800..0xe000).contains(&unit) {
-            return blob.to_vec();
-        } else {
-            index += 1;
-        }
-    }
-    match String::from_utf16(&units) {
-        Ok(text) => text.into_bytes(),
-        Err(_) => blob.to_vec(),
-    }
-}
-
 #[cfg(target_os = "windows")]
 fn ensure_windows_store() -> Result<(), KeyringError> {
     static INIT: std::sync::OnceLock<Result<(), String>> = std::sync::OnceLock::new();
@@ -367,8 +336,7 @@ impl KeyringBackend for OsKeyring {
 
     fn get(&self, store_id: &str) -> Result<Vec<u8>, KeyringError> {
         let entry = windows_entry(store_id)?;
-        let blob = entry.get_secret().map_err(map_windows_keyring_error)?;
-        Ok(decode_windows_credential_blob(&blob))
+        entry.get_secret().map_err(map_windows_keyring_error)
     }
 }
 
@@ -587,6 +555,21 @@ mod tests {
             get_with_backend(&failing, &store_dir, b"absent", true),
             Err(ERR_NOT_FOUND.to_string())
         );
+    }
+
+    /// Other programs save text as UTF-16 there, and many random keys look like that.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn the_credential_manager_returns_exactly_what_was_saved() {
+        // It's the one of whoever runs the tests.
+        if std::env::var("CI").as_deref() != Ok("true") {
+            return;
+        }
+        let key = [&[2, 0][..], &[b'a'; 64]].concat();
+        OsKeyring.set("test", &key).unwrap();
+        let saved = OsKeyring.get("test");
+        windows_entry("test").unwrap().delete_credential().unwrap();
+        assert_eq!(saved, Ok(key));
     }
 
     #[test]
