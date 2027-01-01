@@ -512,7 +512,7 @@ If the name exists, SLV asks before it replaces the value. Press `y` for yes. Ev
 Use letters, digits and underscores for names, so that they work as environment variables. Dots and hyphens are possible too, because Kubernetes needs names such as `tls.crt`. Nothing else is. If a vault from an older version has other names, you can still read, change and remove them.
 
 > [!NOTE]
-> A value that comes through `--value -` is stored exactly as it arrives, including a line break at the end. That is right for files, but not for passwords. `tr -d '\n'` removes it, and `printf %s` doesn't add one, unlike `echo`.
+> A value that comes through `--value -` is stored exactly as it arrives, including a line break at the end. That is right for files, but not for passwords. `tr -d '\n'` removes it, and `printf %s` doesn't add one, unlike `echo`. [PowerShell](#in-powershell) changes more than that.
 
 #### Import many at once
 
@@ -590,6 +590,24 @@ The program gets every value of the vault as an environment variable, next to th
 - SLV itself prints nothing, so another program can read the output. Up to version 0.32.0, there was a line before and after it.
 - Without a command, SLV starts your shell with the secrets in it. Leave it with `exit`.
 - For pipes and variables, start a shell yourself: `slv vault run -v shop.slv.yaml -- sh -c 'echo "$REGION" | tr a-z A-Z'`. The short form `-c "npm start"` only splits at spaces.
+
+### In PowerShell
+
+PowerShell changes text on its way from one program to another, and SLV can't notice that. It adds a line break at the end. The version that comes with Windows also turns letters such as `ä` into `?`, and many programs can't read the files that it writes with `>`. `cmd` leaves everything as it is, so give it every command with a `<`, `>` or `|`:
+
+```powershell
+cmd /c "slv vault put -v shop.slv.yaml -n TLS_KEY --value - < server.key"
+cmd /c "slv vault get -v shop.slv.yaml --format envar > .env"
+```
+
+If you need a value in a variable, tell PowerShell first that SLV writes UTF-8. Without that, it reads every letter wrongly that isn't an English one:
+
+```powershell
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+$key = slv vault get -v shop.slv.yaml -n API_KEY
+```
+
+With `slv vault run`, and when SLV asks for a value, nothing gets lost.
 
 ### Keep secrets out of configuration files
 
