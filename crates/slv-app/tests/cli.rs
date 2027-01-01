@@ -1263,11 +1263,9 @@ fn everything_that_scripts_look_at_can_be_data() {
     let vaults = json(&["vault", "list", "-r"]);
     assert_eq!(vaults[1]["file"], "v.slv.yaml");
     assert_eq!(vaults[1]["secrets"], vault["secrets"]);
-    let names = [&vaults[0]["file"], &vaults[0]["error"]];
-    assert_eq!(
-        names,
-        ["sub/broken.slv.yaml", "the vault has no public key"]
-    );
+    let file = Path::new("sub").join("broken.slv.yaml");
+    assert_eq!(vaults[0]["file"], file.to_str().unwrap());
+    assert_eq!(vaults[0]["error"], "the vault has no public key");
     let version = json(&["version"]);
     assert!(version["version"].as_str().unwrap().starts_with('v'));
     let yaml = lab.ok(&["vault", "-v", "v.slv.yaml", "--format", "YAML"]);

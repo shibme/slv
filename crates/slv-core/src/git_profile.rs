@@ -610,11 +610,18 @@ mod tests {
         config
     }
 
+    /// The usual settings of Git for Windows change the end of every line.
+    fn read(file: impl AsRef<Path>) -> String {
+        fs::read_to_string(file).unwrap().replace("\r\n", "\n")
+    }
+
     /// A repository with a first commit on its branch `main`. Returns its address.
     fn new_remote(work: &Path) -> String {
         let bare_path = work.join("remote.git");
         Repository::init_bare(&bare_path).unwrap();
-        let bare_url = format!("file://{}", bare_path.to_str().unwrap());
+        let folder = std::path::absolute(&bare_path).unwrap();
+        let folder = folder.to_str().unwrap().replace('\\', "/");
+        let bare_url = format!("file:///{}", folder.trim_start_matches('/'));
         let seed_path = work.join("seed");
         let mut init_opts = git2::RepositoryInitOptions::new();
         init_opts.initial_head("main").unwrap();
@@ -650,9 +657,10 @@ mod tests {
             setup_impl(&dir, &config, true, None).unwrap();
             dir
         });
+        // No commit may be the same as one before. Windows can't replace the file that is made of it.
         let change = |dir: &str, content: &str| {
             fs::write(Path::new(dir).join("environments.yaml"), content).unwrap();
-            commit_impl(dir, &config, "Change").unwrap();
+            commit_impl(dir, &config, &format!("{content} in {dir}")).unwrap();
             push_impl(dir, &config, true, None).unwrap()
         };
         let pull = |dir: &str| pull_impl(dir, &config, true, None).unwrap();
@@ -678,7 +686,7 @@ mod tests {
         assert_eq!((pull(&mine), pull(&mine)), (2, 0));
         assert_eq!(read(&mine).unwrap(), "one");
         // Nobody has to ask the server for that.
-        change(&mine, "two").unwrap();
+        change(&mine, "two again").unwrap();
         undo(&mine).unwrap();
         assert_eq!(read(&mine).unwrap(), "one");
         assert_eq!(pull(&mine), 0);
@@ -848,10 +856,7 @@ mod tests {
                 .checkout_head(Some(CheckoutBuilder::new().force()))
                 .unwrap();
         }
-        assert_eq!(
-            fs::read_to_string(profile2.join("environments.yaml")).unwrap(),
-            "root: {}\n"
-        );
+        assert_eq!(read(profile2.join("environments.yaml")), "root: {}\n");
 
         // Update from profile1, push, then pull in profile2.
         fs::write(
@@ -863,7 +868,7 @@ mod tests {
         push_impl(profile1.to_str().unwrap(), &config, true, None).unwrap();
         pull_impl(profile2.to_str().unwrap(), &config, true, None).unwrap();
         assert_eq!(
-            fs::read_to_string(profile2.join("environments.yaml")).unwrap(),
+            read(profile2.join("environments.yaml")),
             "root: {updated: true}\n"
         );
 
@@ -898,7 +903,7 @@ mod tests {
             assert_eq!(result.is_err(), is_protected);
             set_mode(0o700);
             pull_impl(profile2.to_str().unwrap(), &config, true, None).unwrap();
-            let content = fs::read_to_string(profile2.join("environments.yml")).unwrap();
+            let content = read(profile2.join("environments.yml"));
             assert_eq!(content, "root: {newest: true}\n");
             assert!(profile2.join("README.md").is_file());
         }
@@ -933,8 +938,10 @@ mod tests {
             assert!(validate_git_url(url, false).is_ok(), "{url}");
         }
         let config = git_config("ssh://git@example.com/repo.git");
-        let err = auth_for(&config, false, None).unwrap_err();
+        let err = check_ssh_agent(None, false).unwrap_err();
         assert!(err.contains("SSH_AUTH_SOCK is not set"));
+        // Windows has other ways to find the agent.
+        assert_eq!(auth_for(&config, false, None).is_ok(), cfg!(windows));
         let err = auth_for(&config, false, Some("/no/such/socket")).unwrap_err();
         assert!(err.contains("missing socket"));
         let mut config = git_config("git@example.com:org/repo.git");

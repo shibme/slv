@@ -1,2 +1,4 @@
+# Git for Windows would change the end of every line. Some tests compare files byte by byte.
+* text=auto eol=lf
 # Built with `npm run app` in the folder `website`. A test compares it with its source, byte by byte.
 crates/slv-web/page/** linguist-generated -text

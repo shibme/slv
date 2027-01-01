@@ -1,6 +1,8 @@
 """Puts the output of a program together to what a person sees in the terminal."""
 from __future__ import annotations
 
+import unicodedata
+
 
 class Screen:
     def __init__(self, width: int, height: int) -> None:
@@ -17,13 +19,44 @@ class Screen:
         return "\n".join("".join(row).rstrip() for row in self.rows)
 
 
+def _width(ch: str) -> int:
+    """How many columns it takes. Most emojis, flags, and the characters of some languages take two."""
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    is_part_of_flag = "\U0001f1e6" <= ch <= "\U0001f1ff"
+    return 2 if is_part_of_flag or unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
 def _put(screen: Screen, ch: str) -> None:
-    if 0 <= screen.row < screen.height and 0 <= screen.col < screen.width:
-        screen.rows[screen.row][screen.col] = ch
-    screen.col += 1
-    if screen.col >= screen.width:
+    width = _width(ch)
+    row = screen.rows[screen.row]
+    if not width:
+        # It only changes the character before. This one makes an emoji of it, which takes two columns.
+        if screen.col and ch == "\ufe0f" and row[screen.col - 1]:
+            before = row[screen.col - 1]
+            screen.col -= 1
+            _take(screen, before + ch, 2)
+        elif screen.col:
+            row[screen.col - 1] += ch
+        return
+    # The cursor stays at the end of a full line until something else comes, so a new line after that is only one.
+    if screen.col + width > screen.width:
         screen.col = 0
         screen.row = min(screen.row + 1, screen.height - 1)
+    _take(screen, ch, width)
+
+
+def _take(screen: Screen, text: str, width: int) -> None:
+    """Puts a character at the cursor. Its second column is empty here."""
+    row = screen.rows[screen.row]
+    end = min(screen.col + width, screen.width)
+    # Nothing is left of another character if this one takes half of it.
+    if not row[screen.col]:
+        row[screen.col - 1] = " "
+    if end < screen.width and not row[end]:
+        row[end] = " "
+    row[screen.col : end] = [text, ""][: end - screen.col]
+    screen.col = end
 
 
 def _params(values: str) -> list[int]:
@@ -91,6 +124,9 @@ def feed(screen: Screen, raw: bytes) -> None:
                     else:
                         start, end = screen.col, screen.width
                     for c in range(start, min(end, screen.width)):
+                        screen.rows[screen.row][c] = " "
+                elif final == "X":
+                    for c in range(screen.col, min(screen.col + p(0), screen.width)):
                         screen.rows[screen.row][c] = " "
                 elif final in ("m", "h", "l", "r", "s", "u", "n", "c", "q", "t", "i", "g"):
                     pass

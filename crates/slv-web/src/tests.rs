@@ -911,6 +911,15 @@ fn there_is_no_way_out_of_the_folder() {
             symlink(folder, project.join("way-out")).unwrap();
             symlink(folder.join("private.yaml"), project.join("linked.yaml")).unwrap();
         }
+        // Only an administrator can make links like those on Windows, but everybody can make this one.
+        #[cfg(windows)]
+        {
+            let mut link = Command::new("cmd");
+            link.args(["/c", "mklink", "/J"]);
+            link.arg(project.join("way-out")).arg(folder);
+            assert!(link.status().unwrap().success());
+            assert!(project.join("way-out/outside.slv.yaml").exists());
+        }
         let absolute = outside.to_str().unwrap();
         let key = key.to_slv_string().unwrap();
         for path in [

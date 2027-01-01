@@ -25,6 +25,7 @@ SLV is implemented as a single Rust workspace at the repository root.
 - `tests/git` — uses profiles on servers that it starts itself: over SSH with every kind of key, and over HTTP
   with a token.
 - `tests/macos` — does the same with `slv` for Mac, but on Linux, see [below](#macos-builds).
+- `tests/windows` — does the same with `slv` for Windows, see [below](#windows-builds).
 - `tests/web` — uses `slv web` like a person with a browser, and with the terminal next to it.
 - `tests/c-library` — a C program that uses the shared library.
 - `tests/k8s` — the operator and the jobs in a real cluster.
@@ -204,3 +205,22 @@ the latest release on one, start the Test Action workflow by hand:
 ```bash
 gh workflow run test-action.yaml
 ```
+
+## Windows builds
+
+CI builds the Windows artifacts on Linux too. For SSH, SLV uses OpenSSL on
+Windows, because what Windows has for that knows neither Ed25519 keys nor many
+newer servers. On ARM, `scripts/build-openssl.sh` builds it, because the crate
+that does it elsewhere doesn't know that target. To build SLV on a Windows
+machine, you need Strawberry Perl for OpenSSL. The Perl of Git can't do it. If
+it comes first, put the path of the other one into `OPENSSL_SRC_PERL`.
+
+`tests/windows/terminal.py` then uses `slv.exe` in a terminal of a real Windows
+machine. The tests in `tests/terminal` need functions that Windows doesn't have,
+so this is mostly about what SLV does in another way there: how it reads keys
+and starts programs, Tab in PowerShell, the window of Git Bash, the clipboard,
+the Credential Manager, and the browser.
+
+It saves a password in the Credential Manager of whoever runs it, so it only
+runs with `CI=true`. What goes wrong is also on the page of the workflow run,
+because only those who are signed in can read the log.
