@@ -22,6 +22,8 @@ SLV is implemented as a single Rust workspace at the repository root.
 - `pages/scripts` — the install scripts, which the website serves.
 - `tests/fixtures` — vaults, keys and profiles of older versions, which have to stay readable.
 - `tests/terminal` — uses `slv` like a person in a terminal: questions, the TUI, and Tab in all shells.
+- `tests/git` — uses profiles on servers that it starts itself: over SSH with every kind of key, and over HTTP
+  with a token.
 - `tests/macos` — does the same with `slv` for Mac, but on Linux, see [below](#macos-builds).
 - `tests/web` — uses `slv web` like a person with a browser, and with the terminal next to it.
 - `tests/c-library` — a C program that uses the shared library.
@@ -54,6 +56,7 @@ In a terminal, and from C:
 python3 tests/terminal/cli.py target/debug/slv
 python3 tests/terminal/tui.py target/debug/slv
 python3 tests/terminal/completion.py target/debug/slv   # all shells that are installed
+python3 tests/git/profile.py target/debug/slv           # needs `sshd`
 tests/c-library/run.sh
 ```
 

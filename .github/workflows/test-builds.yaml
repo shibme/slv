@@ -88,6 +88,10 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -yq --no-install-recommends zsh fish elvish
           python3 tests/terminal/completion.py target/debug/slv bash zsh fish elvish pwsh
+      - name: Test profiles on servers
+        run: |
+          sudo apt-get install -yq --no-install-recommends openssh-server
+          python3 tests/git/profile.py target/debug/slv
       - name: Test the C library
         run: tests/c-library/run.sh
 
